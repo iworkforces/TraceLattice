@@ -58,7 +58,7 @@ The File backend keeps the last snapshot it read or published in memory, so an u
 
 ## SQLite v2
 
-SQLite persistence accepts only the exact v2 tables, indexes, constraints, and one `schema_version` row containing `(singleton, version) = (1, 2)`. A non-empty database with missing, extra, or structurally different schema objects is rejected, and so is a file that is not a SQLite database or that SQLite reports as damaged. The check runs before anything is written, so a rejected file keeps its content and its journal mode.
+SQLite persistence accepts only the exact v2 tables, indexes, constraints, and one `schema_version` row containing `(singleton, version) = (1, 2)`. A non-empty database with missing, extra, or structurally different schema objects is rejected, and so is a file that is not a SQLite database or whose schema or version row SQLite reports as damaged. The check runs before anything is written, so a rejected file keeps its content and its journal mode. It does not read the stored rows: damage in their pages is found by the restore, which then fails the start with the error of SQLite.
 
 Startup creates the directory of `dbPath` when it is missing. In-memory names create nothing, and the directory of a `file:` URI must already exist. The busy timeout is set first. An empty database is then checked again and initialized inside one immediate transaction, so several processes can start together on the same missing path: one creates the schema and the others validate it. WAL is switched on last. SQLite can report a busy database at once at this step, so startup waits for the lock and tries again, up to 20 times. A lock that another process never releases ends startup with the driver's busy error, after at most two busy timeouts.
 
