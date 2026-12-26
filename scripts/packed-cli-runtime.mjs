@@ -28,6 +28,12 @@ const INITIALIZE_PARAMS = {
 	capabilities: {},
 	clientInfo: { name: 'packed-artifact-verifier', version: '1.0.0' },
 };
+const STDERR_FAILED = 'PACKED_STDERR_FAILED';
+const UNREAD_CALLS = 3000;
+const UNREAD_CALLS_PER_SESSION = 100;
+const UNREAD_THOUGHT = 'Verify the installed CLI while nobody reads its log. '.repeat(80);
+const DROP_NOTICE = 'Log lines were dropped because stderr was not read';
+const LONG_ERROR_LENGTH = 400_000;
 
 function runtimeError(code, message) {
 	return new PackedCliError(code, message, STAGE);
@@ -610,19 +616,21 @@ async function reserveLoopbackPort() {
 	return port;
 }
 
-async function waitForStderr(running, marker) {
+/** Waits until a running CLI has logged `marker`. A CLI that closes first is a failure. */
+async function waitForStderr(running, marker, { code, label }) {
 	const found = Promise.withResolvers();
 	const check = () => {
 		if (running.stderr().includes(marker)) found.resolve();
 	};
 	running.child.stderr.on('data', check);
 	running.closed.then(
-		() => found.reject(httpError(`HTTP CLI closed during startup: ${running.stderr().trim()}`)),
+		() =>
+			found.reject(runtimeError(code, `CLI closed before ${label}: ${running.stderr().trim()}`)),
 		found.reject
 	);
 	check();
 	try {
-		await deadline(found.promise, OPERATION_TIMEOUT_MS, 'HTTP CLI startup');
+		await deadline(found.promise, OPERATION_TIMEOUT_MS, label);
 	} finally {
 		running.child.stderr.off('data', check);
 	}
@@ -639,7 +647,7 @@ async function startHttpCli(artifact, extraEnv) {
 		...extraEnv,
 	});
 	try {
-		await waitForStderr(running, HTTP_READY);
+		await waitForStderr(running, HTTP_READY, { code: HTTP_FAILED, label: 'HTTP CLI startup' });
 	} catch (error) {
 		await terminate(running);
 		throw error;
@@ -796,11 +804,95 @@ async function verifyHttpSessions(artifact) {
 	};
 }
 
+/** Thousands of long debug lines and a ping while this process does not read the stderr pipe. */
+async function exerciseUnreadStderr(artifact) {
+	const running = captureProcess(artifact.binaryPath, [], artifact.consumerRoot, {
+		TRACELATTICE_LOG_LEVEL: 'debug',
+	});
+	running.child.stderr.pause();
+	const client = new ProtocolClient(running);
+	try {
+		await initializeProtocol(client);
+		for (let call = 0; call < UNREAD_CALLS; call += 1) {
+			const id = `unread-${call}`;
+			const session = `packed-unread-${Math.floor(call / UNREAD_CALLS_PER_SESSION)}`;
+			const response = await callThought(client, id, {
+				thought: UNREAD_THOUGHT,
+				thought_number: (call % UNREAD_CALLS_PER_SESSION) + 1,
+				total_thoughts: UNREAD_CALLS_PER_SESSION,
+				next_thought_needed: true,
+				session_id: session,
+			});
+			requireSessionPayload(requireResult(response, id), session, STDERR_FAILED);
+		}
+		const ping = { jsonrpc: '2.0', id: 'unread-ping', method: 'ping' };
+		requireResult(await client.request(ping), ping.id);
+		const noticed = waitForStderr(running, DROP_NOTICE, {
+			code: STDERR_FAILED,
+			label: 'log line with the number of dropped lines',
+		});
+		running.child.stderr.resume();
+		await noticed;
+		running.child.stdin.end();
+		const status = await deadline(running.closed, OPERATION_TIMEOUT_MS, 'close after unread log');
+		if (client.failure) throw client.failure;
+		if (status.code !== 0 || status.signal !== null) {
+			throw runtimeError(STDERR_FAILED, `CLI exited ${status.code ?? status.signal}`);
+		}
+	} finally {
+		client.close();
+		await terminate(running);
+	}
+}
+
+/** The refused config file is quoted in the fatal error, which is longer than a pipe holds. */
+async function exerciseLongStartupError(artifact, root) {
+	const refused = `<begin>${'x'.repeat(LONG_ERROR_LENGTH)}<end>`;
+	const configPath = join(root, 'refused.json');
+	await writeFile(configPath, JSON.stringify({ features: { dagEdges: refused } }));
+	const running = captureProcess(artifact.binaryPath, [], artifact.consumerRoot, {
+		TRACELATTICE_CONFIG: configPath,
+	});
+	try {
+		const status = await deadline(running.closed, OPERATION_TIMEOUT_MS, 'refused start');
+		const stderr = running.stderr();
+		if (status.code !== 1 || !stderr.includes(refused)) {
+			throw runtimeError(
+				STDERR_FAILED,
+				`refused start exited ${status.code ?? status.signal} with ${stderr.length} characters of a longer error`
+			);
+		}
+	} finally {
+		await terminate(running);
+	}
+}
+
+async function verifyStderr(artifact) {
+	const root = await mkdtemp(join(tmpdir(), 'tracelattice-packed-stderr-'));
+	let primary = null;
+	try {
+		await exerciseUnreadStderr(artifact);
+		await exerciseLongStartupError(artifact, root);
+	} catch (error) {
+		primary = runtimeError(STDERR_FAILED, `stderr check failed: ${String(error)}`);
+	}
+	const cleanupErrors = await removeTemporaryRoots([root]);
+	if (primary) throw appendCleanupDiagnostics(primary, cleanupErrors);
+	if (cleanupErrors.length > 0) {
+		throw appendCleanupDiagnostics(
+			runtimeError('PACKED_STDERR_CLEANUP_FAILED', 'stderr temporary root removal failed'),
+			cleanupErrors
+		);
+	}
+	return { unreadCalls: UNREAD_CALLS, dropsReported: true, startupErrorComplete: true };
+}
+
 export async function verifyPackedRuntime(artifact) {
 	const version = await verifyVersion(artifact);
 	const exercised = await exerciseProtocol(artifact);
 	const sqliteCheck = await verifySqliteRoundTrip(artifact);
 	const fileLockCheck = await verifyFileLockRecovery(artifact);
 	const httpCheck = await verifyHttpSessions(artifact);
-	return { version, ...exercised, sqliteCheck, fileLockCheck, httpCheck };
+	const stderrCheck = await verifyStderr(artifact);
+	return { version, ...exercised, sqliteCheck, fileLockCheck, httpCheck, stderrCheck };
 }

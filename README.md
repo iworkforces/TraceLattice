@@ -116,6 +116,11 @@ never written at `info`. At `debug`, the log adds the full formatted text of eac
 the messages for branch registration, session reset, and history and branch trimming, so treat a debug
 log as sensitive.
 
+Log lines go to stderr, and the server never waits for a reader of it. While stderr is not read, the
+process keeps up to 1 MiB of lines and drops later ones, so lines can be missing; once stderr is read
+again, one line reports how many were dropped. Before it exits, the CLI gives a reader up to two
+seconds, and never longer than the shutdown deadline, to take the lines that are left.
+
 Supported environment variables override values from configuration files. The defaults below describe
 `ServerConfig` when no file or environment override is present; `.example.env` contains explicit example
 overrides, not another set of defaults.

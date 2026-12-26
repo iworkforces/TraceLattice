@@ -14,6 +14,7 @@ import { defineConfig } from '@rsbuild/core';
  * - lib, the HTTP transport and the logger → externalized (resolve to rslib output in dist/). They
  *   share the request context of src/context/RequestContext.ts: the transport sets the owner and the
  *   core reads it. A copy inside cli.js would be a second context that the core never sees.
+ *   The logger also owns the one bounded writer for stderr, which has to know the lines of both.
  * - Other local files → bundled into cli.js, so they must not hold state that dist/lib.js shares
  *
  * A local external is matched by the specifier in the source and emitted unchanged, so it must be

@@ -12,6 +12,7 @@ Vitest under `src/__tests__/` (path-alias parity). Thresholds: branches 90 / fun
 |----------|-----------|
 | Shared doubles | `helpers/factories.ts` (extend; don't clone) |
 | Fake clock; real event loop turns for a drain (`advanceTimeAsync`, `eventLoopTurns`) | `helpers/timers.ts` |
+| Lines a real logger writes to stderr | `helpers/stderrLines.ts` |
 | One core class / facet | `core/…` (`HistoryManager.ownership.test.ts`) |
 | Compression unit | `compression/` |
 | Pure `decide()` / scoring | `strategies/` + register in `StrategyContract` |

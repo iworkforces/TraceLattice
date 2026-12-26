@@ -123,7 +123,10 @@ function serveHttp() {
   });
   server.listen(Number(process.env.TRACELATTICE_STREAMABLE_HTTP_PORT), '127.0.0.1', () => console.error('running on Streamable HTTP transport'));
 }
-if (process.argv.includes('--version')) {
+if (config.features?.dagEdges) {
+  console.error('Fatal error running server ' + config.features.dagEdges);
+  process.exitCode = 1;
+} else if (process.argv.includes('--version')) {
   console.log('tracelattice v1.2.3');
 } else if (process.env.TRACELATTICE_TRANSPORT_TYPE === 'streamable-http') {
   serveHttp();
@@ -136,6 +139,7 @@ if (process.argv.includes('--version')) {
     const request = JSON.parse(line);
     if (request.method === 'notifications/initialized') return;
     let result;
+    if (request.method === 'ping') console.error('Log lines were dropped because stderr was not read');
     if (request.method === 'initialize') result = initializeResult;
     else if (request.method === 'tools/list') result = { tools: [{ name: 'sequentialthinking_tools' }] };
     else {
@@ -480,6 +484,33 @@ const cases: readonly FixtureCase[] = [
 					"request.headers['mcp-session-id'] : undefined",
 					"request.headers['mcp-session-id'] : {}"
 				)
+			),
+	},
+	{
+		label: 'packed CLI that stops answering when nobody reads its stderr',
+		code: 'PACKED_STDERR_FAILED: stderr check failed: PackedCliError: tools/call response timed out',
+		mutate: async (root) =>
+			writeFile(
+				join(root, 'dist/cli.js'),
+				cliBody.replace(
+					"if (request.method === 'notifications/initialized') return;",
+					"if (request.method === 'notifications/initialized' || request.id === 'unread-1500') return;"
+				)
+			),
+	},
+	{
+		label: 'packed CLI that hides how many log lines it dropped',
+		code: 'PACKED_STDERR_FAILED: stderr check failed: PackedCliError: log line with the number of dropped lines timed out',
+		mutate: async (root) =>
+			writeFile(join(root, 'dist/cli.js'), cliBody.replace('Log lines were dropped', 'Dropped')),
+	},
+	{
+		label: 'packed CLI that cuts a long startup error',
+		code: 'PACKED_STDERR_FAILED: stderr check failed: PackedCliError: refused start exited 1',
+		mutate: async (root) =>
+			writeFile(
+				join(root, 'dist/cli.js'),
+				cliBody.replace('+ config.features.dagEdges', '+ config.features.dagEdges.slice(0, 65536)')
 			),
 	},
 	{
@@ -931,6 +962,11 @@ describe('packed CLI artifact contract', () => {
 				ownerHistoryKept: true,
 				perOwnerLimit: true,
 				statelessChain: true,
+			});
+			expect(receipt).toHaveProperty('stderrCheck', {
+				unreadCalls: 3000,
+				dropsReported: true,
+				startupErrorComplete: true,
 			});
 		},
 		120_000

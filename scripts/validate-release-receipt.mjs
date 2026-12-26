@@ -179,6 +179,17 @@ function validateHttpCheck(httpCheck) {
 	}
 }
 
+function validateStderrCheck(stderrCheck) {
+	if (
+		!Number.isSafeInteger(stderrCheck.unreadCalls) ||
+		stderrCheck.unreadCalls < 1000 ||
+		stderrCheck.dropsReported !== true ||
+		stderrCheck.startupErrorComplete !== true
+	) {
+		fail('stderrCheck failed');
+	}
+}
+
 function validateReceiptContract(receipt, expectedSourceSha) {
 	if (!isRecord(receipt)) fail('receipt must be an object');
 	const {
@@ -190,6 +201,7 @@ function validateReceiptContract(receipt, expectedSourceSha) {
 		sqliteCheck,
 		fileLockCheck,
 		httpCheck,
+		stderrCheck,
 		cleanup,
 		manifest,
 	} = receipt;
@@ -202,6 +214,7 @@ function validateReceiptContract(receipt, expectedSourceSha) {
 		sqliteCheck,
 		fileLockCheck,
 		httpCheck,
+		stderrCheck,
 		cleanup,
 		manifest,
 	];
@@ -214,6 +227,7 @@ function validateReceiptContract(receipt, expectedSourceSha) {
 	validateSqliteCheck(sqliteCheck);
 	validateFileLockCheck(fileLockCheck);
 	validateHttpCheck(httpCheck);
+	validateStderrCheck(stderrCheck);
 	return { version, tarball };
 }
 

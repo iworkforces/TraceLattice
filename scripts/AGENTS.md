@@ -55,4 +55,5 @@ Policy locks live in `src/__tests__/release/` (see that AGENTS.md): pack artifac
 - Installed omit-dev Bun CLI checks SQLite restoration across two processes, with a missing verification target as a negative control.
 - File lock check: poll `snapshot.json` (bounded) until the thought is durable, require the lock, require a competitor to exit 1 naming the lock path and the owner pid, SIGKILL the owner, then restart on the same data dir and prove the restored thought.
 - HTTP check: two clients on one stateful server with `TRACELATTICE_SESSION_MAX_PER_OWNER=1`, then a stateless server. Only the bundle can break ownership, so source tests do not replace it. Reuse `withHttpCli`, `openHttpClient`, `postMcp` and `sendHttpThought` for further HTTP checks.
+- `stderrCheck` (unreadCalls, dropsReported, startupErrorComplete): this Node process pauses the stderr pipe of the installed CLI and sends thousands of long thoughts at level `debug`, then a ping. A Bun parent would drain the pipe by itself and hide a blocked CLI.
 - Keep `packed-cli-*.mjs` free of `src/` imports. Tests reach them by filesystem path.

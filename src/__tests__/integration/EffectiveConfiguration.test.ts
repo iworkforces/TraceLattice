@@ -21,6 +21,7 @@ import { ToolRegistry } from '../../registry/ToolRegistry.js';
 import { SEQUENTIAL_THINKING_TOOL } from '../../schema.js';
 import { ServerConfig } from '../../ServerConfig.js';
 import { hideHostSettings } from '../helpers/factories.js';
+import { captureLogLines } from '../helpers/stderrLines.js';
 import { advanceTimeAsync } from '../helpers/timers.js';
 
 const SuspendedResponseSchema = v.object({
@@ -260,7 +261,7 @@ describe('effective runtime configuration', () => {
 		});
 		liveServers.add(server);
 		const logger = server.getContainer().resolve('Logger');
-		const output = vi.spyOn(console, 'error').mockImplementation(() => {});
+		const output = captureLogLines();
 
 		logger.info('logged from raw file config');
 		logger.warn('from raw file config');
@@ -286,7 +287,7 @@ describe('effective runtime configuration', () => {
 		vi.stubEnv('TRACELATTICE_CONFIG', path);
 		vi.stubEnv('TRACELATTICE_LOG_LEVEL', 'warn');
 		vi.stubEnv('TRACELATTICE_PRETTY_LOG', 'false');
-		const output = vi.spyOn(console, 'error').mockImplementation(() => {});
+		const output = captureLogLines();
 		const server = await initializeServer();
 		liveServers.add(server);
 		const logger = server.getContainer().resolve('Logger');

@@ -4,6 +4,7 @@ import { asSessionId, type SessionId } from '../../contracts/ids.js';
 import { SessionManager, type SessionLike } from '../../core/SessionManager.js';
 import { StructuredLogger, type Logger } from '../../logger/StructuredLogger.js';
 import { hideHostSettings } from '../helpers/factories.js';
+import { captureLogLines } from '../helpers/stderrLines.js';
 
 interface TestSession extends SessionLike {
 	readonly id: string;
@@ -411,7 +412,7 @@ describe('SessionManager TTL candidates and timer', () => {
 
 	it('writes why the cleanup failed through the real logger', async () => {
 		// Given
-		const output = vi.spyOn(console, 'error').mockImplementation(() => {});
+		const output = captureLogLines();
 		const manager = makeManager({ logger: new StructuredLogger({ level: 'info', pretty: false }) });
 		const sessions = new Map<SessionId, TestSession>([[asSessionId('stale'), session('stale', 0)]]);
 		const failure = Object.assign(new Error('snapshot rename failed'), { code: 'ENOSPC' });
@@ -430,7 +431,7 @@ describe('SessionManager TTL candidates and timer', () => {
 				error: { name: 'Error', message: 'snapshot rename failed', code: 'ENOSPC' },
 			},
 		});
-		output.mockRestore();
+		vi.restoreAllMocks();
 	});
 });
 

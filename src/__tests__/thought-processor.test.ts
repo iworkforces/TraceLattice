@@ -33,6 +33,7 @@ import { DEFAULT_FLAGS } from '../contracts/features.js';
 import { PersistenceDrainError } from '../core/PersistenceBufferErrors.js';
 import { MemoryPersistence } from '../persistence/MemoryPersistence.js';
 import { StallingPersistence } from './helpers/StallingPersistence.js';
+import { captureLogLines } from './helpers/stderrLines.js';
 import { eventLoopTurns, useFakeTimers, useRealTimers } from './helpers/timers.js';
 
 describe('ThoughtProcessor', () => {
@@ -2027,7 +2028,7 @@ describe('ThoughtProcessor log levels', () => {
 	/** Real logger, history and formatter; the log is everything they write to stderr. */
 	function createLoggedHarness(level: LogLevel) {
 		const lines: Array<{ level: LogLevel; message: string; meta?: Record<string, unknown> }> = [];
-		vi.spyOn(console, 'error').mockImplementation((line: string) => {
+		captureLogLines().mockImplementation((line: string) => {
 			lines.push(JSON.parse(line));
 		});
 		const logger = new StructuredLogger({ level, context: 'Test', pretty: false });

@@ -10,12 +10,17 @@ import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { McpServer } from 'tmcp';
-import { CliLifecycle, createCliShutdownHandler, stopWithin } from './CliLifecycle.js';
+import {
+	CLI_SHUTDOWN_DEADLINE_MS,
+	CliLifecycle,
+	createCliShutdownHandler,
+	stopWithin,
+} from './CliLifecycle.js';
 import { parseCliTransportConfig } from './config/CliTransportConfig.js';
 import type { CliHttpTransportConfig } from './config/CliTransportConfig.js';
 import type { ToolAwareSequentialThinkingServer } from './lib.js';
 import { initializeServer } from './lib.js';
-import { StructuredLogger } from './logger/StructuredLogger.js';
+import { flushLogs, StructuredLogger } from './logger/StructuredLogger.js';
 import { getErrorMessage } from './errors.js';
 import { HealthChecker } from './health/HealthChecker.js';
 import { SEQUENTIAL_THINKING_TOOL, SequentialThinkingSchema } from './schema.js';
@@ -28,6 +33,8 @@ const package_json = JSON.parse(readFileSync(join(__dirname, '../package.json'),
 const { version } = package_json;
 // Orchestrators poll /ready often; one settled probe serves every poll inside this window.
 const READINESS_PROBE_FRESHNESS_MS = 1000;
+// Longest wait at exit for a reader of stderr. The shutdown deadline can end it earlier.
+const EXIT_FLUSH_MS = 2000;
 // Handle CLI arguments
 const args = process.argv.slice(2);
 const shouldShowVersion = args.includes('--version') || args.includes('-v');
@@ -77,7 +84,10 @@ async function main() {
 		}
 		registerShutdownHandlers(lifecycle, thinkingServer, transportConfig.kind === 'stdio');
 	} catch (error) {
-		await (lifecycle ?? new CliLifecycle(thinkingServer)).rollbackStartup(error);
+		const owner = lifecycle ?? new CliLifecycle(thinkingServer);
+		await owner
+			.rollbackStartup(error)
+			.catch((failure: unknown) => exitAfterStartupFailure(failure, () => owner.remainingMs()));
 	}
 }
 /**
@@ -153,10 +163,14 @@ function registerShutdownHandlers(
 	shutdownOnStdinEnd: boolean
 ): void {
 	const shutdown = createCliShutdownHandler(lifecycle, {
-		reportFailure: (error) => {
+		reportFailure: async (error) => {
+			await flushBeforeExit(lifecycle.remainingMs());
 			thinkingServer['_logger'].error('CLI shutdown failed', failureMetadata(error));
 		},
-		exit: (code) => process.exit(code),
+		exit: async (code) => {
+			await flushBeforeExit(lifecycle.remainingMs());
+			process.exit(code);
+		},
 	});
 	const requestShutdown = (): void => {
 		void shutdown();
@@ -173,12 +187,22 @@ function failureMetadata(error: unknown): Record<string, unknown> {
 		causes: error.errors.map((cause) => getErrorMessage(cause)),
 	};
 }
-main().catch((error) => {
+
+/** Gives a reader of stderr the lines it has not taken yet, but never waits past the deadline. */
+function flushBeforeExit(remainingMs: number): Promise<void> {
+	return flushLogs(Math.min(EXIT_FLUSH_MS, remainingMs));
+}
+
+async function exitAfterStartupFailure(error: unknown, remainingMs: () => number): Promise<void> {
+	// Lines held back so far could leave no room for the report.
+	await flushBeforeExit(remainingMs());
 	const logger = new StructuredLogger({
 		level: 'error',
 		context: 'SequentialThinking',
 		pretty: true,
 	});
 	logger.error('Fatal error running server', failureMetadata(error));
+	await flushBeforeExit(remainingMs());
 	process.exit(1);
-});
+}
+main().catch((error) => exitAfterStartupFailure(error, () => CLI_SHUTDOWN_DEADLINE_MS));

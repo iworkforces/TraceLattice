@@ -13,8 +13,8 @@ export interface CliTransportResource {
 }
 
 export interface CliShutdownBoundary {
-	reportFailure(error: unknown): void;
-	exit(code: 0 | 1): void;
+	reportFailure(error: unknown): void | Promise<void>;
+	exit(code: 0 | 1): void | Promise<void>;
 }
 
 export interface CliLifecycleOptions {
@@ -132,6 +132,7 @@ export class CliLifecycle {
 	private readonly _clock: CliLifecycleClock;
 	private _transport: CliTransportResource | null = null;
 	private _shutdownPromise: Promise<void> | null = null;
+	private _expiresAt: number | null = null;
 
 	constructor(server: CliOwnedResource, options: CliLifecycleOptions = {}) {
 		this._server = server;
@@ -146,10 +147,17 @@ export class CliLifecycle {
 
 	shutdown(): Promise<void> {
 		if (this._shutdownPromise) return this._shutdownPromise;
+		this._expiresAt = performance.now() + this._deadlineMs;
 		const completion = Promise.withResolvers<void>();
 		this._shutdownPromise = completion.promise;
 		void this._stopAll().then(completion.resolve, completion.reject);
 		return this._shutdownPromise;
+	}
+
+	/** What is left of the deadline of a started shutdown, else the whole deadline. */
+	remainingMs(): number {
+		if (this._expiresAt === null) return this._deadlineMs;
+		return Math.max(0, this._expiresAt - performance.now());
 	}
 
 	async rollbackStartup(startupFailure: unknown): Promise<never> {
@@ -212,9 +220,9 @@ export function createCliShutdownHandler(
 		if (handlerPromise) return handlerPromise;
 		handlerPromise = lifecycle.shutdown().then(
 			() => boundary.exit(0),
-			(error: unknown) => {
-				boundary.reportFailure(error);
-				boundary.exit(1);
+			async (error: unknown) => {
+				await boundary.reportFailure(error);
+				await boundary.exit(1);
 			}
 		);
 		return handlerPromise;

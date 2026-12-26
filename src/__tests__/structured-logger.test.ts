@@ -5,10 +5,11 @@ vi.mock('../context/RequestContext.js', () => ({
 }));
 
 import { ServerStopTimeoutError } from '../errors.js';
-import { StructuredLogger } from '../logger/StructuredLogger.js';
+import { flushLogs, StructuredLogger } from '../logger/StructuredLogger.js';
 import type { LogEntry, LogLevel } from '../logger/StructuredLogger.js';
 import { NullLogger } from '../logger/NullLogger.js';
 import { getRequestId } from '../context/RequestContext.js';
+import { captureLogLines, type HeldWrite, holdLogLines } from './helpers/stderrLines.js';
 
 const mockGetRequestId = vi.mocked(getRequestId);
 
@@ -17,12 +18,12 @@ describe('StructuredLogger', () => {
 	let consoleSpy: ReturnType<typeof vi.spyOn>;
 
 	beforeEach(() => {
-		consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+		consoleSpy = captureLogLines();
 		mockGetRequestId.mockReturnValue(undefined);
 	});
 
 	afterEach(() => {
-		consoleSpy.mockRestore();
+		vi.restoreAllMocks();
 	});
 
 	describe('defaults', () => {
@@ -598,17 +599,169 @@ describe('StructuredLogger', () => {
 	});
 });
 
+describe('a stderr that nobody reads', () => {
+	const LIMIT_BYTES = 1024 * 1024;
+	let held: HeldWrite[];
+	let logger: StructuredLogger;
+
+	beforeEach(() => {
+		mockGetRequestId.mockReturnValue(undefined);
+		held = holdLogLines();
+		logger = new StructuredLogger({ level: 'debug', pretty: false });
+	});
+
+	afterEach(() => {
+		readEverything();
+		vi.restoreAllMocks();
+		vi.useRealTimers();
+	});
+
+	/** Reads one line after the other, including the ones that reading itself sets free. */
+	function readEverything(): string[] {
+		const lines: string[] = [];
+		for (let next = held.shift(); next; next = held.shift()) {
+			lines.push(next.text);
+			next.written();
+		}
+		return lines;
+	}
+
+	const heldBytes = () => held.reduce((sum, { text }) => sum + Buffer.byteLength(text), 0);
+	const messagesOf = (lines: string[]) => lines.map((line) => JSON.parse(line).message);
+
+	it('should drop lines over the limit, then log how many before the next line', () => {
+		const stdout = vi.spyOn(process.stdout, 'write');
+		const filler = 'x'.repeat(1000);
+		for (let index = 0; index < 3000; index++) logger.info(`line ${index}`, { filler });
+		const kept = held.length;
+
+		expect(kept).toBeGreaterThan(500);
+		expect(kept).toBeLessThan(3000);
+		expect(heldBytes()).toBeLessThanOrEqual(LIMIT_BYTES);
+		expect(heldBytes()).toBeGreaterThan(LIMIT_BYTES - 2000);
+
+		const drained = readEverything();
+		logger.info('after the gap');
+		const lines = [...drained, ...readEverything()].map((line) => JSON.parse(line));
+
+		expect(lines.map(({ message }) => message)).toEqual([
+			...Array.from({ length: kept }, (_, index) => `line ${index}`),
+			'Log lines were dropped because stderr was not read',
+			'after the gap',
+		]);
+		expect(lines[kept]).toMatchObject({ level: 'warn', meta: { dropped: 3000 - kept } });
+		expect(stdout).not.toHaveBeenCalled();
+	});
+
+	it('should measure the limit in bytes, not in characters', () => {
+		const filler = '\u20ac'.repeat(10_000);
+		for (let index = 0; index < 200; index++) logger.debug(`line ${index}`, { filler });
+
+		expect(heldBytes()).toBeLessThanOrEqual(LIMIT_BYTES);
+		expect(held.length).toBeLessThan(36);
+	});
+
+	it('should drop every line inside a gap, also one that would fit', () => {
+		const filler = 'x'.repeat(100_000);
+		for (let index = 0; index < 20; index++) logger.info(`long ${index}`, { filler });
+		const kept = held.length;
+		logger.info('short');
+
+		const messages = messagesOf(readEverything());
+
+		expect(messages).not.toContain('short');
+		expect(messages).toHaveLength(kept + 1);
+	});
+
+	it('should count the lines of every gap from zero', () => {
+		const filler = 'x'.repeat(100_000);
+		const droppedIn = (count: number): number => {
+			for (let index = 0; index < count; index++) logger.info('long', { filler });
+			const lines = readEverything().map((line) => JSON.parse(line));
+			return lines.at(-1).meta.dropped;
+		};
+
+		expect(droppedIn(20)).toBe(10);
+		expect(droppedIn(13)).toBe(3);
+	});
+
+	it('should drop a line that is larger than the limit and say so at once', () => {
+		logger.info('huge', { filler: 'x'.repeat(LIMIT_BYTES) });
+		logger.info('next');
+
+		expect(messagesOf(readEverything())).toEqual([
+			'Log lines were dropped because stderr was not read',
+			'next',
+		]);
+	});
+
+	it('should write the count in the format and at the level of the logger that lost lines', () => {
+		const pretty = new StructuredLogger({ level: 'error', context: 'Quiet' });
+		pretty.error('huge', { filler: 'x'.repeat(LIMIT_BYTES) });
+
+		expect(readEverything()).toEqual([
+			expect.stringMatching(
+				/^\[\S+\] \[ERROR\] \[Quiet\] Log lines were dropped because stderr was not read \{"dropped":1\}\n$/
+			),
+		]);
+	});
+
+	it('should go on after the reader closed its end', () => {
+		const closed = Object.assign(new Error('write EPIPE'), { code: 'EPIPE' });
+		const filler = 'x'.repeat(100_000);
+		for (let round = 0; round < 3; round++) {
+			for (let index = 0; index < 10; index++) logger.info('lost', { filler });
+			expect(held).toHaveLength(10);
+			for (const { written } of held.splice(0)) written(closed);
+			expect(process.stderr.emit('error', closed)).toBe(true);
+		}
+	});
+
+	it('should resolve a flush when the last line went out', async () => {
+		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+		let flushed = false;
+		logger.info('first');
+		logger.info('second');
+		const flush = flushLogs(1000).then(() => (flushed = true));
+
+		held.shift()?.written();
+		await vi.advanceTimersByTimeAsync(999);
+		expect(flushed).toBe(false);
+
+		held.shift()?.written();
+		await flush;
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
+	it('should end a flush after its timeout when nobody reads', async () => {
+		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+		let flushed = false;
+		logger.info('unread');
+		void flushLogs(1000).then(() => (flushed = true));
+
+		await vi.advanceTimersByTimeAsync(999);
+		expect(flushed).toBe(false);
+		await vi.advanceTimersByTimeAsync(1);
+		expect(flushed).toBe(true);
+	});
+
+	it('should not wait when no line is held', async () => {
+		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+		await flushLogs(1000);
+		expect(vi.getTimerCount()).toBe(0);
+	});
+});
 describe('NullLogger', () => {
 	let nullLogger: NullLogger;
 	let consoleSpy: ReturnType<typeof vi.spyOn>;
 
 	beforeEach(() => {
-		consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+		consoleSpy = captureLogLines();
 		nullLogger = new NullLogger();
 	});
 
 	afterEach(() => {
-		consoleSpy.mockRestore();
+		vi.restoreAllMocks();
 	});
 
 	it('should not output for debug', () => {
