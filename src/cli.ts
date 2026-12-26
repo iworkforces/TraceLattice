@@ -258,6 +258,7 @@ function exitWithFailure(): never {
 		} catch {
 			// Refused, for example under `--permission`. The failure that ends the process is already
 			// reported, and a plain exit is enough unless a read hangs.
+			process.exit(1);
 		}
 	}
 	process.exit(1);
