@@ -18,6 +18,7 @@
  */
 
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { LoggedPersistenceCause } from '../core/PersistenceBufferErrors.js';
 import { MaxSessionsReachedError, PoolTerminatedError } from '../errors.js';
 import type { Logger } from '../logger/StructuredLogger.js';
 import { asSessionId, type SessionId } from '../contracts/ids.js';
@@ -64,6 +65,12 @@ export interface SessionOptions {
 	 * @default 60000 (1 minute)
 	 */
 	cleanupInterval?: number;
+}
+
+/** Closing drains the session's writes, so the error can carry thoughts: only its causes are named. */
+function logTimeoutCloseFailure(logger: Logger, sessionId: SessionId, reason: unknown): void {
+	const error = LoggedPersistenceCause.from(reason);
+	logger.error(`Error closing timed out session ${sessionId}`, { error });
 }
 
 /**
@@ -222,8 +229,8 @@ export class Session {
 				if (this._onTimeout) {
 					this._onTimeout(this._id);
 				} else {
-					this.close().catch((err) => {
-						this._logger.error(`Error closing timed out session ${this._id}:`, err);
+					this.close().catch((reason: unknown) => {
+						logTimeoutCloseFailure(this._logger, this._id, reason);
 					});
 				}
 			}
@@ -484,8 +491,8 @@ export class ConnectionPool implements IConnectionPool {
 		const attempt = generation
 			? this._coordinateCleanup(sessionId, generation)
 			: this._coordinateCleanup(sessionId);
-		void attempt.catch((err) => {
-			this._logger.error(`Error closing timed out session ${sessionId}:`, err);
+		void attempt.catch((reason: unknown) => {
+			logTimeoutCloseFailure(this._logger, sessionId, reason);
 		});
 	}
 
@@ -546,8 +553,8 @@ export class ConnectionPool implements IConnectionPool {
 
 		for (const [sessionId, session] of this._ownedSessions.entries()) {
 			if (session.isTimedOut()) {
-				this._coordinateCleanup(sessionId).catch((err) => {
-					this._logger.error(`Error closing timed out session ${sessionId}:`, err);
+				this._coordinateCleanup(sessionId).catch((reason: unknown) => {
+					logTimeoutCloseFailure(this._logger, sessionId, reason);
 				});
 				cleaned++;
 			}
