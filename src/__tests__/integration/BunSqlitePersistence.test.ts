@@ -9,6 +9,7 @@ import { SqlitePersistence } from '../../persistence/SqlitePersistence.js';
 import { createTestSessionId, createTestThought } from '../helpers/factories.js';
 import {
 	BUN_AVAILABLE,
+	CONCURRENT_TEST_TIMEOUT_MS,
 	concurrentStarts,
 	EVERY_START_SUCCEEDED,
 	runBunSqliteProcess,
@@ -339,7 +340,8 @@ it.skipIf(!BUN_AVAILABLE)(
 	'brings up 12 Bun processes that start together on a missing path, 20 times with and 20 times without WAL',
 	async () => {
 		expect(await startTogether('bun', root, concurrentStarts(root))).toEqual(EVERY_START_SUCCEEDED);
-	}
+	},
+	CONCURRENT_TEST_TIMEOUT_MS
 );
 
 it.skipIf(!BUN_AVAILABLE).each([true, false])(

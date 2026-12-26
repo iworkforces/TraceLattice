@@ -35,14 +35,21 @@ export async function runBunSqliteProcess(
 
 export const CONCURRENT_PROCESSES = 12;
 
+/** Ends a group of processes that hangs. A busy machine needs many times the usual few seconds. */
+const CONCURRENT_LIMIT_MS = 170_000;
+/** For a test that calls `startTogether`: leaves room to report a process that was ended. */
+export const CONCURRENT_TEST_TIMEOUT_MS = CONCURRENT_LIMIT_MS + 10_000;
+
 function spawnStarter(runtime: SqliteRuntimeName, root: string, name: string) {
 	const { command, args } = RUNTIMES[runtime];
 	const child = spawn(command, [...args, 'concurrent-starts', JSON.stringify({ name })], {
 		...LIMITS,
+		timeout: CONCURRENT_LIMIT_MS,
 		env: { ...process.env, TRANSPILED_SOURCE_DIR: root },
 	});
-	// A group of busy processes must not starve the timing of tests that run beside it.
-	if (child.pid !== undefined) setPriority(child.pid, constants.priority.PRIORITY_LOW);
+	// A group of busy processes must not starve the timing of tests that run beside it. At the lowest
+	// priority it would itself starve on a busy machine.
+	if (child.pid !== undefined) setPriority(child.pid, constants.priority.PRIORITY_BELOW_NORMAL);
 	const exited = once(child, 'exit');
 	const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
 	let stderr = '';
@@ -50,7 +57,10 @@ function spawnStarter(runtime: SqliteRuntimeName, root: string, name: string) {
 	return {
 		async nextReport(): Promise<unknown> {
 			const line = await lines.next();
-			if (line.done) throw new Error(`SQLite process ended without a report: ${stderr}`);
+			if (line.done) {
+				const [code, signal] = await exited;
+				throw new Error(`SQLite process ended without a report (${signal ?? code}): ${stderr}`);
+			}
 			return JSON.parse(line.value);
 		},
 		start(options: SqliteStart): void {

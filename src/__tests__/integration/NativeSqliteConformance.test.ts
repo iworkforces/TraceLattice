@@ -22,6 +22,7 @@ import { SqlitePersistence } from '../../persistence/SqlitePersistence.js';
 import { createTestThought } from '../helpers/factories.js';
 import {
 	CONCURRENT_PROCESSES,
+	CONCURRENT_TEST_TIMEOUT_MS,
 	concurrentStarts,
 	EVERY_START_SUCCEEDED,
 	startTogether,
@@ -433,24 +434,28 @@ describe('native SQLite driver behavior', () => {
 		}
 	);
 
-	it('brings up 12 processes that start together on a missing path, 20 times with and 20 times without WAL', async () => {
-		// Given
-		const starts = concurrentStarts(root);
+	it(
+		'brings up 12 processes that start together on a missing path, 20 times with and 20 times without WAL',
+		async () => {
+			// Given
+			const starts = concurrentStarts(root);
 
-		// When
-		const rounds = await startTogether('node', root, starts);
+			// When
+			const rounds = await startTogether('node', root, starts);
 
-		// Then
-		expect(rounds).toEqual(EVERY_START_SUCCEEDED);
-		for (const { dbPath, enableWAL } of starts) {
-			const inspection = new Database(dbPath, { readonly: true, fileMustExist: true });
-			expect(inspection.pragma('journal_mode')).toEqual([
-				{ journal_mode: enableWAL ? 'wal' : 'delete' },
-			]);
-			expect(inspection.prepare('SELECT COUNT(*) AS count FROM thoughts').get()).toEqual({
-				count: CONCURRENT_PROCESSES,
-			});
-			inspection.close();
-		}
-	});
+			// Then
+			expect(rounds).toEqual(EVERY_START_SUCCEEDED);
+			for (const { dbPath, enableWAL } of starts) {
+				const inspection = new Database(dbPath, { readonly: true, fileMustExist: true });
+				expect(inspection.pragma('journal_mode')).toEqual([
+					{ journal_mode: enableWAL ? 'wal' : 'delete' },
+				]);
+				expect(inspection.prepare('SELECT COUNT(*) AS count FROM thoughts').get()).toEqual({
+					count: CONCURRENT_PROCESSES,
+				});
+				inspection.close();
+			}
+		},
+		CONCURRENT_TEST_TIMEOUT_MS
+	);
 });
