@@ -256,6 +256,66 @@ describe('CompressionService', () => {
 		expect(h.store.size()).toBe(1);
 	});
 
+	it('returns the summary that already covers the root of a branch', () => {
+		for (const [index, id] of ['a', 'b', 'c'].entries()) {
+			h.hm.addThought(makeThought(id, `covered topic ${id}`, index + 1));
+		}
+		addSeqEdge(h.edges, 'a', 'b');
+		const first = h.svc.compressBranch(SESSION, BRANCH, asThoughtId('a'));
+
+		expect(h.svc.compressBranch(SESSION, BRANCH, asThoughtId('b'))).toBe(first);
+		expect(h.store.size()).toBe(1);
+
+		const uncovered = h.svc.compressBranch(SESSION, BRANCH, asThoughtId('c'));
+		expect(uncovered.coveredIds).toEqual(['c']);
+		expect(first.coveredIds).toEqual(['a', 'b']);
+	});
+
+	it('does not count a summary of another branch as cover', () => {
+		h.hm.addThought(makeThought('a', 'shared topic alpha', 1));
+		h.hm.addThought(makeThought('b', 'shared topic beta', 2));
+		addSeqEdge(h.edges, 'a', 'b');
+		const other = h.svc.compressBranch(SESSION, asBranchId('b2'), asThoughtId('a'));
+
+		const own = h.svc.compressBranch(SESSION, BRANCH, asThoughtId('b'));
+
+		expect(own.id).not.toBe(other.id);
+		expect(own.branchId).toBe(BRANCH);
+	});
+
+	it('prefers the summary made for a root over an older one that covers it', () => {
+		h.hm.addThought(makeThought('b', 'overlapping topic', 2));
+		const summaries = (['a', 'b'] as const).map((root, index) => ({
+			id: `summary-${root}`,
+			sessionId: SESSION,
+			branchId: BRANCH,
+			rootThoughtId: asThoughtId(root),
+			coveredIds: [asThoughtId('a'), asThoughtId('b')].slice(index),
+			coveredRange: [index + 1, 2] as const,
+			topics: [],
+			aggregateConfidence: 0,
+			createdAt: index,
+		}));
+		for (const summary of summaries) h.store.add(summary);
+
+		expect(h.svc.compressBranch(SESSION, BRANCH, asThoughtId('b')).id).toBe('summary-b');
+		expect(h.store.size()).toBe(2);
+	});
+
+	it('covers the later thoughts of a branch that all start at the fork', () => {
+		h.hm.addThought(makeThought('fork', 'fork topic', 1));
+		h.hm.addBranch(BRANCH, [
+			makeThought('x', 'first branch step', 2),
+			makeThought('y', 'second branch step', 3),
+			makeThought('z', 'third branch step', 4),
+		]);
+		for (const id of ['x', 'y', 'z']) addSeqEdge(h.edges, 'fork', id);
+
+		const summary = h.svc.compressBranch(SESSION, BRANCH, asThoughtId('y'));
+
+		expect(summary.coveredIds).toEqual(['y', 'z']);
+	});
+
 	it('filters stopwords from topic extraction', () => {
 		h.hm.addThought(makeThought('root', 'this that with from have will would could should', 1));
 		const summary = h.svc.compressBranch(SESSION, BRANCH, asThoughtId('root'));

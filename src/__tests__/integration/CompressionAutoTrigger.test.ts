@@ -413,6 +413,58 @@ describe('Compression Auto-Trigger Integration', () => {
 		expect(summaries[0]?.id).toBe(firstSummary?.id);
 	});
 
+	it.each([
+		['continues from its previous thought', (step: number) => step],
+		['repeats the thought it forked from', () => 1],
+	] as const)('keeps a handful of summaries for a long branch that %s', async (_shape, from) => {
+		// Given
+		const branchId = asBranchId('long');
+		const history = new HistoryManager({
+			logger: deps.logger,
+			edgeStore: deps.edgeStore,
+			dagEdges: true,
+			maxBranchSize: 100,
+		});
+		const created: string[] = [];
+		const processor = new ThoughtProcessor(
+			history,
+			deps.formatter,
+			deps.evaluator,
+			deps.logger,
+			new TerminateStrategy(),
+			new CompressionService({
+				historyManager: history,
+				edgeStore: deps.edgeStore,
+				summaryStore: deps.summaryStore,
+				onSummaryCreated: (summary) => created.push(summary.id),
+			})
+		);
+		await processor.process(createTestThought({ thought_number: 1, total_thoughts: 401 }));
+
+		// When
+		for (let step = 1; step <= 400; step++) {
+			const result = await processor.process(
+				createTestThought({
+					thought_number: step + 1,
+					total_thoughts: 401,
+					branch_from_thought: from(step),
+					branch_id: branchId,
+				})
+			);
+			expect(result.isError).toBeUndefined();
+		}
+
+		// Then
+		const summaries = deps.summaryStore.forBranch(COMPRESSION_SESSION, branchId);
+		expect(summaries.length).toBeLessThanOrEqual(4);
+		expect(summaries.map((summary) => summary.id)).toEqual(created);
+		const covered = new Set(summaries.flatMap((summary) => summary.coveredIds));
+		const dropped = history.getHistory(COMPRESSION_SESSION).slice(1, -100);
+		expect(history.getBranches(COMPRESSION_SESSION)[branchId]).toHaveLength(100);
+		expect(dropped).toHaveLength(300);
+		expect(dropped.filter((thought) => !thought.id || !covered.has(thought.id))).toEqual([]);
+	});
+
 	it('contains compression failure after a ToT depth-cap termination', async () => {
 		// Given
 		const compressBranch = vi.spyOn(deps.compression, 'compressBranch').mockImplementation(() => {

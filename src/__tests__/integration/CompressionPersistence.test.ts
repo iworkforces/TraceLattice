@@ -15,8 +15,7 @@ import { asBranchId, asSessionId, type ThoughtId } from '../../contracts/ids.js'
  * SQLite: skipped at module level when `better-sqlite3` is unavailable.
  */
 
-
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -59,9 +58,7 @@ function makeThought(num: number, overrides?: Partial<ThoughtData>): ThoughtData
 		thought_number: num,
 		total_thoughts: 10,
 		thought:
-			'compression candidate thought number ' +
-			num +
-			' discussing cache lookup latency tradeoffs',
+			'compression candidate thought number ' + num + ' discussing cache lookup latency tradeoffs',
 		next_thought_needed: true,
 		session_id: SESSION,
 		...overrides,
@@ -236,6 +233,55 @@ describe('Compression persistence integration', () => {
 				const reloaded = await reopened.loadSummaries(SESSION);
 				expect(reloaded).toHaveLength(0);
 
+				await reopened.close();
+			}
+		);
+
+		it.skipIf(skip)(
+			`starts no new series of summaries after reopening the ${kind} backend`,
+			async () => {
+				const backend = await makeBackend(kind);
+				const open = (persistence: PersistenceBackend) => {
+					const edgeStore = new EdgeStore();
+					const summaryStore = new InMemorySummaryStore();
+					const manager = new HistoryManager({
+						edgeStore,
+						summaryStore,
+						dagEdges: true,
+						persistence,
+						maxBranchSize: 3,
+						persistenceFlushInterval: 60_000,
+						persistenceBufferSize: 1000,
+					});
+					const saved = vi.fn(() =>
+						manager.bufferSummaries(SESSION, summaryStore.forSession(SESSION))
+					);
+					const compression = new CompressionService({
+						historyManager: manager,
+						edgeStore,
+						summaryStore,
+						onSummaryCreated: saved,
+					});
+					return { manager, summaryStore, compression, saved };
+				};
+				const before = open(backend.persistence);
+				const { branchRootId } = seedBranchedSession(before.manager);
+				const summary = before.compression.compressBranch(SESSION, BRANCH, branchRootId);
+				before.manager.addThought(makeThought(7, { branch_from_thought: 2, branch_id: BRANCH }));
+				await before.manager.shutdown();
+				await backend.persistence.close();
+
+				const reopened = await backend.reopen();
+				const after = open(reopened);
+				await after.manager.loadFromPersistence();
+				const root = after.manager.getBranches(SESSION)[BRANCH]?.[0]?.id;
+				if (root === undefined) throw new TypeError('Expected a restored branch');
+				expect(root).not.toBe(branchRootId);
+
+				expect(after.compression.compressBranch(SESSION, BRANCH, root).id).toBe(summary.id);
+				expect(after.summaryStore.forBranch(SESSION, BRANCH)).toHaveLength(1);
+				expect(after.saved).not.toHaveBeenCalled();
+				await after.manager.shutdown();
 				await reopened.close();
 			}
 		);

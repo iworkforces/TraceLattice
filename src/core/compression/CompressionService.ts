@@ -7,8 +7,9 @@
  * Topic extraction is unigram frequency with stopword filtering; aggregate
  * confidence is the arithmetic mean of per-thought calibrated (or raw)
  * confidence values. The covered set is identified via
- * {@link GraphView.descendants}. Compression is **additive**: original
- * thoughts are never mutated or deleted.
+ * {@link GraphView.descendants} plus the thoughts the branch keeps after the
+ * root. Compression is **additive**: original thoughts are never mutated or
+ * deleted.
  *
  * @module core/compression/CompressionService
  */
@@ -72,13 +73,20 @@ export class CompressionService {
 	 * Idempotency: if a summary for the same `(branchId, rootThoughtId)` already
 	 * exists in the store, the existing summary is returned unchanged — same
 	 * inputs always yield the same Summary identity.
+	 *
+	 * A branch longer than its limit gets a new first thought, and so a new root,
+	 * with every step. While a summary of this branch covers that root, it is
+	 * returned instead of adding one that overlaps it.
 	 */
 	compressBranch(sessionId: SessionId, branchId: BranchId, rootThoughtId: ThoughtId): Summary {
 		const existing = this._findExistingForRoot(sessionId, branchId, rootThoughtId);
 		if (existing) return existing;
 
 		const snapshot = this._deps.historyManager.inspectSession(sessionId);
-		const candidateIds = this._collectCovered(sessionId, rootThoughtId);
+		const candidateIds = [
+			...this._collectCovered(sessionId, rootThoughtId),
+			...this._laterInBranch(snapshot, branchId, rootThoughtId),
+		];
 		const thoughts = this._resolveThoughts(snapshot, candidateIds);
 		const coveredIds = thoughts.flatMap((thought) =>
 			thought.id === undefined ? [] : [thought.id]
@@ -107,22 +115,41 @@ export class CompressionService {
 		return summary;
 	}
 
-	/** Look up an existing summary on this branch with a matching root. */
+	/** Look up the summary made for this root, or else the first on this branch that covers it. */
 	private _findExistingForRoot(
 		sessionId: SessionId,
 		branchId: BranchId,
 		rootThoughtId: ThoughtId
 	): Summary | undefined {
+		let covering: Summary | undefined;
 		for (const s of this._deps.summaryStore.forBranch(sessionId, branchId)) {
 			if (s.rootThoughtId === rootThoughtId) return s;
+			if (covering === undefined && s.coveredIds.includes(rootThoughtId)) covering = s;
 		}
-		return undefined;
+		return covering;
 	}
 
 	/** Collect the root and all of its descendants (chronological BFS). */
 	private _collectCovered(sessionId: SessionId, rootThoughtId: ThoughtId): readonly ThoughtId[] {
 		const descendants = this._graph.descendants(sessionId, rootThoughtId);
 		return [rootThoughtId, ...descendants];
+	}
+
+	/**
+	 * The thoughts this branch keeps after its root. Most are descendants already, but a branch
+	 * whose thoughts all name the fork as their origin has no edges between them.
+	 */
+	private _laterInBranch(
+		snapshot: HistorySessionSnapshot,
+		branchId: BranchId,
+		rootThoughtId: ThoughtId
+	): ThoughtId[] {
+		const branch = snapshot.branches[branchId] ?? [];
+		const root = branch.findIndex((thought) => thought.id === rootThoughtId);
+		if (root === -1) return [];
+		return branch
+			.slice(root + 1)
+			.flatMap((thought) => (thought.id === undefined ? [] : [thought.id]));
 	}
 
 	/**
