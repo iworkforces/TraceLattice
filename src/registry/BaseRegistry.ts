@@ -294,6 +294,19 @@ export abstract class BaseRegistry<T extends { name: string }> {
 	}
 
 	/**
+	 * Tells whether discovery reads files of this type.
+	 *
+	 * @param fileName - Name of a file directly in a configured directory
+	 * @returns true if the name is one that discovery reads
+	 */
+	public readsFile(fileName: string): boolean {
+		return (
+			!this._shouldSkipFile(fileName) &&
+			this._fileExtensions.some((extension) => fileName.endsWith(extension))
+		);
+	}
+
+	/**
 	 * Asynchronously discovers items from the configured directories.
 	 *
 	 * Multiple concurrent calls share the same discovery promise.
@@ -389,8 +402,7 @@ export abstract class BaseRegistry<T extends { name: string }> {
 			if (!existsSync(directory)) return;
 			const entries = await readdir(directory, { withFileTypes: true });
 			for (const entry of entries) {
-				if (this._shouldSkipFile(entry.name) || !entry.isFile()) continue;
-				if (!this._fileExtensions.some((extension) => entry.name.endsWith(extension))) continue;
+				if (!entry.isFile() || !this.readsFile(entry.name)) continue;
 				await this._scanFile(join(directory, entry.name), scan);
 			}
 		} catch (error) {

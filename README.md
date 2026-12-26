@@ -217,7 +217,10 @@ All feature flags default to enabled in `ServerConfig`. Set a boolean flag to `f
 The default skill paths include project-local `.claude/skills` and `.agents/skills` plus both paths
 under the user's home directory. The default tool paths include only `.claude/tools` and its home
 directory counterpart. Setting either root variable replaces its entire default list; `~` in an
-environment value is not expanded by `ConfigLoader`. `TRACELATTICE_DISCOVERY_CACHE_TTL=300` means
+environment value is not expanded by `ConfigLoader`. Empty entries, as in `/a::/b`, are ignored in
+these variables and in the `skillDirs` and `toolDirs` lists of a configuration file. A variable that is
+set but empty means no directories. Discovery reads and watches only the files directly in each
+directory: subdirectories are not watched. `TRACELATTICE_DISCOVERY_CACHE_TTL=300` means
 300 seconds and becomes `discoveryCache.ttl: 300000` milliseconds. The interleave environment
 variables ending in `_MS` and the corresponding YAML fields use milliseconds.
 

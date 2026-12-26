@@ -359,6 +359,120 @@ describe('Discovery refresh integration', () => {
 		});
 	});
 
+	describe.each([
+		{
+			kind: 'skill',
+			extension: '.md',
+			document: skillDocument,
+			open: (directory: string) => {
+				const registry = new SkillRegistry({ skillDirs: [directory] });
+				return { registry, watcher: new SkillWatcher(registry, undefined, [directory]) };
+			},
+		},
+		{
+			kind: 'tool',
+			extension: '.tool.md',
+			document: toolDocument,
+			open: (directory: string) => {
+				const registry = new ToolRegistry({ toolDirs: [directory] });
+				return { registry, watcher: new ToolWatcher(registry, undefined, [directory]) };
+			},
+		},
+	])('scope of the $kind watcher', ({ extension, document, open }) => {
+		/** Rewrites a file until a refresh has read it: a new directory has the same delivery gap. */
+		async function writeUntilRead(
+			registry: SkillRegistry | ToolRegistry,
+			nextRefresh: (isIntended: () => boolean) => Promise<number>,
+			directory: string,
+			name: string
+		): Promise<void> {
+			let writing = true;
+			const refreshed = nextRefresh(() => registry.has(name));
+			const writer = (async () => {
+				while (writing) await writeFile(join(directory, name + extension), document(name, 'x'));
+			})();
+			try {
+				await withDeadline(refreshed, `refresh for ${name}`);
+			} finally {
+				writing = false;
+				await writer;
+			}
+		}
+
+		it('rescans for direct files only', async () => {
+			// Given
+			const directory = join(rootDir, 'scoped');
+			const nested = join(directory, 'nested');
+			const nestedPath = join(nested, `old${extension}`);
+			await mkdir(nested, { recursive: true });
+			await writeFile(nestedPath, document('old', 'first'));
+			const { registry, watcher } = open(directory);
+			activeWatchers.push(watcher);
+			await withDeadline(watcher.ready(), 'scoped watcher readiness');
+			await awaitDelivery();
+			const refresh = vi.spyOn(registry, 'refreshAsync');
+
+			// When: an observer opened later than the watcher sees every one of these files
+			await withObserver(watch(directory, { ignoreInitial: true }), async (observer) => {
+				await observerReady(observer);
+				await proveDelivery(observer, nested);
+				const observed = waitForAdd(observer, (path) => basename(path) === 'last.txt');
+				await writeFile(nestedPath, document('old', 'second'));
+				await writeFile(join(nested, `new${extension}`), document('new', 'first'));
+				await mkdir(join(directory, 'later'));
+				await writeFile(join(directory, 'later', `late${extension}`), document('late', 'first'));
+				await writeFile(join(directory, 'last.txt'), 'not a type that discovery reads');
+				await withDeadline(observed, 'the last unread file');
+			});
+
+			// Then
+			expect(refresh).not.toHaveBeenCalled();
+			refresh.mockRestore();
+			const refreshed = observeRefreshes(registry)(() => registry.has('direct'));
+			await writeFile(join(directory, `direct${extension}`), document('direct', 'first'));
+			await withDeadline(refreshed, 'direct file refresh');
+			expect(registry.getNames()).toEqual(['direct']);
+		});
+
+		it('discovers files in a directory that was missing at the start', async () => {
+			// Given
+			const directory = join(rootDir, 'missing', 'parents', 'scoped');
+			const { registry, watcher } = open(directory);
+			activeWatchers.push(watcher);
+			await withDeadline(watcher.ready(), 'missing directory watcher readiness');
+			await awaitDelivery();
+			const nextRefresh = observeRefreshes(registry);
+
+			// When
+			await mkdir(directory, { recursive: true });
+			await writeUntilRead(registry, nextRefresh, directory, 'created');
+
+			// Then
+			expect(registry.getNames()).toEqual(['created']);
+		});
+
+		it('discovers files in a directory that was deleted and recreated', async () => {
+			// Given
+			const directory = join(rootDir, 'scoped');
+			await mkdir(directory);
+			await writeFile(join(directory, `known${extension}`), document('known', 'first'));
+			const { registry, watcher } = open(directory);
+			await registry.discoverAsync();
+			activeWatchers.push(watcher);
+			await withDeadline(watcher.ready(), 'recreated directory watcher readiness');
+			await awaitDelivery();
+			const nextRefresh = observeRefreshes(registry);
+
+			// When
+			await rm(directory, { recursive: true });
+			await mkdir(directory);
+			await writeUntilRead(registry, nextRefresh, directory, 'recreated');
+
+			// Then
+			expect(registry.getNames()).toEqual(['recreated']);
+		});
+	});
+
 	it('refreshes both configured registries through a real server watcher lifecycle', async () => {
 		const skillDir = join(rootDir, 'factory-skills');
 		const toolDir = join(rootDir, 'factory-tools');

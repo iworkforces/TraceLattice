@@ -1,5 +1,5 @@
 import { watch, type FSWatcher, type ChokidarOptions } from 'chokidar';
-import { resolve, sep } from 'node:path';
+import { dirname, resolve, sep } from 'node:path';
 import { getErrorMessage } from '../errors.js';
 import type { Logger } from '../logger/StructuredLogger.js';
 
@@ -7,12 +7,6 @@ const READY_TIMEOUT_MS = 5_000;
 const STOP_CLOSE_TIMEOUT_MS = 2_000;
 const RESTART_BASE_DELAY_MS = 1_000;
 const RESTART_MAX_DELAY_MS = 30_000;
-
-const WATCH_OPTIONS: ChokidarOptions = {
-	ignored: [/node_modules/, /\.DS_Store$/],
-	persistent: true,
-	ignoreInitial: true,
-};
 
 const WATCHED_EVENTS = ['add', 'change', 'unlink'] as const;
 
@@ -27,6 +21,27 @@ export interface RecoverableWatcherConfig {
 	readonly onEvent: (event: WatchedEvent, path: string) => Promise<void>;
 	readonly onRecovered: () => void;
 	readonly onFault?: WatcherFaultHandler | undefined;
+}
+
+/**
+ * Options that keep chokidar to what discovery reads: the files directly in a configured
+ * directory. Ignoring everything else is not enough by itself, because the default backend may
+ * subscribe to whole directory trees; `native` opens one subscription per watched directory.
+ * `depth: 0` would do that too, but it misses files in a directory that is created or recreated
+ * while the watcher runs.
+ */
+function watchOptions(directories: readonly string[]): ChokidarOptions {
+	const roots = new Set(directories.map((directory) => resolve(directory)));
+	return {
+		backend: 'native',
+		ignored: (path, stats) => {
+			const target = resolve(path);
+			if (roots.has(target)) return false;
+			return !roots.has(dirname(target)) || (stats !== undefined && !stats.isFile());
+		},
+		persistent: true,
+		ignoreInitial: true,
+	};
 }
 
 function toError(value: unknown): Error {
@@ -92,9 +107,10 @@ export class RecoverableWatcher {
 	}
 
 	private _open(replacement: boolean): void {
+		const { directories } = this._config;
 		let watcher: FSWatcher;
 		try {
-			watcher = watch([...this._config.directories], WATCH_OPTIONS);
+			watcher = watch([...directories], watchOptions(directories));
 		} catch (error) {
 			this._fault(toError(error));
 			return;

@@ -30,3 +30,8 @@ export function assertNever(value: never, message?: string): never {
 
 /** Longest delay Node and Bun timers hold; they turn anything above it into 1 ms. */
 export const MAX_TIMER_DELAY_MS = 2_147_483_647;
+
+/** @returns The directories without empty entries, which would mean the working directory. */
+export function withoutEmptyEntries(directories: readonly string[]): string[] {
+	return directories.filter((directory) => directory !== '');
+}

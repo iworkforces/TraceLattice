@@ -12,7 +12,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { ConfigurationError } from './errors.js';
 import type { PersistenceConfig } from './contracts/PersistenceBackend.js';
-import { MAX_TIMER_DELAY_MS } from './utils.js';
+import { MAX_TIMER_DELAY_MS, withoutEmptyEntries } from './utils.js';
 
 /**
  * Configuration options for creating a `ServerConfig` instance.
@@ -351,12 +351,12 @@ export class ServerConfig {
 			'.agents/skills',
 			join(homedir(), '.agents/skills'),
 		];
-		return value === undefined ? defaultValue : [...value];
+		return value === undefined ? defaultValue : withoutEmptyEntries(value);
 	}
 
 	private validateToolDirs(value?: string[]): string[] {
 		const defaultValue = ['.claude/tools', join(homedir(), '.claude/tools')];
-		return value === undefined ? defaultValue : [...value];
+		return value === undefined ? defaultValue : withoutEmptyEntries(value);
 	}
 
 	/**

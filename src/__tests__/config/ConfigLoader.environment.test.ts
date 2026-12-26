@@ -139,4 +139,39 @@ describe('ConfigLoader environment contract', () => {
 		vi.stubEnv('TRACELATTICE_PRETTY_LOG', 'false');
 		expect(new ConfigLoader().applyEnvironmentOverrides({ prettyLog: true }).prettyLog).toBe(false);
 	});
+
+	describe.each([
+		['TRACELATTICE_SKILL_DIRS', 'skillDirs'],
+		['TRACELATTICE_TOOL_DIRS', 'toolDirs'],
+	] as const)('%s', (variable, option) => {
+		it.each([
+			['at the start', ':/b:/a', ['/b', '/a']],
+			['in the middle', '/b::/a', ['/b', '/a']],
+			['at the end', '/b:/a:', ['/b', '/a']],
+			['everywhere', '::/b:::/a::', ['/b', '/a']],
+			['only', ':', []],
+			['as the whole value', '', []],
+		])('drops empty entries %s', (_position, value, expected) => {
+			vi.stubEnv(variable, value);
+
+			const loader = new ConfigLoader();
+			const config = loader.applyEnvironmentOverrides({ [option]: ['/file'] });
+
+			expect(config[option]).toEqual(expected);
+			expect(new ServerConfig(loader.toServerConfigOptions(config))[option]).toEqual(expected);
+		});
+
+		it('drops empty entries of a list from a file or an option', () => {
+			vi.stubEnv(variable, undefined);
+			const list = ['', '/b', '', '/a', ''];
+
+			expect(new ConfigLoader().applyEnvironmentOverrides({ [option]: list })[option]).toEqual([
+				'/b',
+				'/a',
+			]);
+			expect(new ServerConfig({ [option]: list })[option]).toEqual(['/b', '/a']);
+			expect(new ServerConfig({ [option]: [''] })[option]).toEqual([]);
+			expect(new ServerConfig({})[option]).not.toEqual([]);
+		});
+	});
 });

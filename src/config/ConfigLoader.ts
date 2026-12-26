@@ -17,6 +17,7 @@ import type { PersistenceConfig } from '../contracts/PersistenceBackend.js';
 import { ConfigurationError, getErrorMessage } from '../errors.js';
 import type { FeatureFlags } from '../contracts/features.js';
 import type { ServerConfigOptions } from '../ServerConfig.js';
+import { withoutEmptyEntries } from '../utils.js';
 import { parseEnvironmentInteger } from './EnvironmentInteger.js';
 
 /**
@@ -362,16 +363,10 @@ export class ConfigLoader {
 			result.prettyLog = false;
 		}
 		if (process.env.TRACELATTICE_SKILL_DIRS !== undefined) {
-			result.skillDirs =
-				process.env.TRACELATTICE_SKILL_DIRS === ''
-					? []
-					: process.env.TRACELATTICE_SKILL_DIRS.split(':');
+			result.skillDirs = withoutEmptyEntries(process.env.TRACELATTICE_SKILL_DIRS.split(':'));
 		}
 		if (process.env.TRACELATTICE_TOOL_DIRS !== undefined) {
-			result.toolDirs =
-				process.env.TRACELATTICE_TOOL_DIRS === ''
-					? []
-					: process.env.TRACELATTICE_TOOL_DIRS.split(':');
+			result.toolDirs = withoutEmptyEntries(process.env.TRACELATTICE_TOOL_DIRS.split(':'));
 		}
 		if (process.env.TRACELATTICE_DISCOVERY_CACHE_TTL !== undefined) {
 			const seconds = parseEnvironmentInteger(
@@ -420,8 +415,10 @@ export class ConfigLoader {
 	private cloneConfig(config: ConfigFileOptions): Mutable<ConfigFileOptions> {
 		return {
 			...config,
-			...(config.skillDirs === undefined ? {} : { skillDirs: [...config.skillDirs] }),
-			...(config.toolDirs === undefined ? {} : { toolDirs: [...config.toolDirs] }),
+			...(config.skillDirs === undefined
+				? {}
+				: { skillDirs: withoutEmptyEntries(config.skillDirs) }),
+			...(config.toolDirs === undefined ? {} : { toolDirs: withoutEmptyEntries(config.toolDirs) }),
 			...(config.discoveryCache === undefined
 				? {}
 				: { discoveryCache: { ...config.discoveryCache } }),

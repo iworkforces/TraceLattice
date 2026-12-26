@@ -9,8 +9,9 @@ vi.mock('chokidar', async () => {
 
 vi.mock('node:os', () => ({ homedir: () => '/mock/home' }));
 
+import { join, resolve } from 'node:path';
 import { watch } from 'chokidar';
-import { emitOn, latestWatcher, resetChokidarMock } from './helpers/chokidar-mock.js';
+import { emitOn, isWatched, latestWatcher, resetChokidarMock } from './helpers/chokidar-mock.js';
 import { describeWatcherFaultRecovery } from './helpers/watcher-fault-suite.js';
 import type { Logger, LogLevel } from '../logger/StructuredLogger.js';
 import { SkillRegistry } from '../registry/SkillRegistry.js';
@@ -95,6 +96,74 @@ describe('SkillWatcher', () => {
 		expect(refresh).toHaveBeenCalledTimes(1);
 		await watcher.stop();
 	});
+
+	it('stays out of every subdirectory of a watched directory', async () => {
+		// Given/When
+		const watcher = new SkillWatcher(registry, logger, ['/skills', 'relative/skills']);
+
+		// Then
+		expect(watch).toHaveBeenCalledWith(
+			['/skills', 'relative/skills'],
+			// The default backend subscribes to the whole tree on some systems, whatever is ignored.
+			expect.objectContaining({ backend: 'native' })
+		);
+		for (const root of ['/skills', 'relative/skills', resolve('relative/skills')]) {
+			expect(isWatched(root)).toBe(true);
+			expect(isWatched(root, 'directory')).toBe(true);
+			expect(isWatched(join(root, 'example.md'))).toBe(true);
+			expect(isWatched(join(root, 'example.md'), 'file')).toBe(true);
+			expect(isWatched(join(root, 'nested'), 'directory')).toBe(false);
+			expect(isWatched(join(root, 'named.md'), 'directory')).toBe(false);
+			expect(isWatched(join(root, 'nested/example.md'))).toBe(false);
+			expect(isWatched(join(root, 'nested/example.md'), 'file')).toBe(false);
+		}
+		await watcher.stop();
+	});
+
+	it('watches a configured directory that lies inside another one', async () => {
+		// Given/When
+		const watcher = new SkillWatcher(registry, logger, ['/skills', '/skills/team']);
+
+		// Then
+		expect(isWatched('/skills/team', 'directory')).toBe(true);
+		expect(isWatched('/skills/team/example.md', 'file')).toBe(true);
+		expect(isWatched('/skills/other/example.md', 'file')).toBe(false);
+		await watcher.stop();
+	});
+
+	it.each(['example.md', 'example.yml', 'example.yaml'])(
+		'refreshes the registry for %s, a type discovery reads',
+		async (fileName) => {
+			// Given
+			const watcher = new SkillWatcher(registry, logger);
+
+			// When
+			await handler('change')(`/skills/${fileName}`);
+
+			// Then
+			expect(refresh).toHaveBeenCalledTimes(1);
+			await watcher.stop();
+		}
+	);
+
+	it.each(['script.py', 'notes.txt', 'data.json', 'md', '.DS_Store'])(
+		'neither refreshes nor logs for %s, which discovery does not read',
+		async (fileName) => {
+			// Given
+			process.env.TRACELATTICE_WATCHER_VERBOSE = 'true';
+			const watcher = new SkillWatcher(registry, logger);
+
+			// When
+			for (const event of ['add', 'change', 'unlink']) {
+				await handler(event)(`/skills/${fileName}`);
+			}
+
+			// Then
+			expect(refresh).not.toHaveBeenCalled();
+			expect(logger.debug).not.toHaveBeenCalled();
+			await watcher.stop();
+		}
+	);
 
 	it('coalesces duplicate events while preserving one trailing refresh', async () => {
 		// Given
