@@ -116,21 +116,28 @@ function readSchemaObject(row: unknown, sourcePath: string): SchemaObject {
 	return { type, name, tableName, sql };
 }
 
-function selectSchemaRows(database: SqliteDatabase, sourcePath: string): unknown[] {
+/** What SQLite reports for a file that is no database, or only a part of one. */
+const UNREADABLE_DATABASE = new Map<unknown, string>([
+	['SQLITE_NOTADB', 'file is not a SQLite database'],
+	['SQLITE_CORRUPT', 'SQLite database is damaged'],
+]);
+
+function selectRows(database: SqliteDatabase, sourcePath: string, sql: string): unknown[] {
 	try {
-		return database
-			.prepare(
-				"SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name"
-			)
-			.all();
+		return database.prepare(sql).all();
 	} catch (error) {
-		if (sqliteErrorCode(error) !== 'SQLITE_NOTADB') throw error;
-		throw new PersistenceCompatibilityError(sourcePath, 'file is not a SQLite database', error);
+		const reason = UNREADABLE_DATABASE.get(sqliteErrorCode(error));
+		if (reason === undefined) throw error;
+		throw new PersistenceCompatibilityError(sourcePath, reason, error);
 	}
 }
 
 export function sqliteSchemaObjects(database: SqliteDatabase, sourcePath: string): SchemaObject[] {
-	return selectSchemaRows(database, sourcePath).map((row) => readSchemaObject(row, sourcePath));
+	return selectRows(
+		database,
+		sourcePath,
+		"SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name"
+	).map((row) => readSchemaObject(row, sourcePath));
 }
 
 export function validateSqliteV2Schema(database: SqliteDatabase, sourcePath: string): void {
@@ -147,7 +154,11 @@ export function validateSqliteV2Schema(database: SqliteDatabase, sourcePath: str
 			);
 		}
 	}
-	const versionRows = database.prepare('SELECT singleton, version FROM schema_version').all();
+	const versionRows = selectRows(
+		database,
+		sourcePath,
+		'SELECT singleton, version FROM schema_version'
+	);
 	const versionRow = versionRows[0];
 	if (
 		versionRows.length !== 1 ||

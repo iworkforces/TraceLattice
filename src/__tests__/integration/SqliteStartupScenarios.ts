@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs';
-import { readFile, writeFile } from 'node:fs/promises';
+import { readFile, truncate, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { asSessionId } from '../../contracts/ids.js';
 import type { SqliteDatabase, SqliteDatabaseConstructor } from '../../persistence/SqliteDriver.js';
@@ -185,6 +185,21 @@ export const STARTUP_SCENARIOS: Readonly<Record<string, StartupScenario>> = {
 			return { code, unchanged: (await readFile(dbPath, 'utf8')) === content };
 		},
 		expected: { code: 'PERSISTENCE_COMPATIBILITY', unchanged: true },
+	},
+	'refuses a database that was cut off and leaves it unchanged': {
+		run: async (root) => {
+			const outcomes = [];
+			for (const pages of [1, 2, 6]) {
+				const dbPath = join(root, `cut-${pages}.db`);
+				await saveAndLoad(await SqlitePersistence.create({ dbPath }));
+				await truncate(dbPath, pages * 4096);
+				const before = await readFile(dbPath);
+				const code = await failureCode(SqlitePersistence.create({ dbPath }));
+				outcomes.push({ code, unchanged: before.equals(await readFile(dbPath)) });
+			}
+			return outcomes;
+		},
+		expected: Array(3).fill({ code: 'PERSISTENCE_COMPATIBILITY', unchanged: true }),
 	},
 	'validates the schema of the process that created it first': {
 		run: async (root) => {
