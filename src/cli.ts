@@ -201,7 +201,8 @@ function registerShutdownSignals(
 		},
 		exit: async (code) => {
 			await flushBeforeExit(lifecycle);
-			process.exit(code);
+			if (code === 0) process.exit(0);
+			exitAfterFailedShutdown();
 		},
 	});
 	const requestShutdown = (): void => {
@@ -240,6 +241,21 @@ function failureMetadata(error: unknown): Record<string, unknown> {
 		error: error.message,
 		causes: error.errors.map((cause) => getErrorMessage(cause)),
 	};
+}
+
+/**
+ * Ends the process after a failed shutdown, also while a disk read hangs. On Node, `process.exit()`
+ * waits for the threads of such reads, so the process is replaced by one that only exits. Bun does
+ * not wait for them, and Windows cannot replace a process.
+ */
+function exitAfterFailedShutdown(): never {
+	const canReplaceProcess = process.versions.bun === undefined && process.platform !== 'win32';
+	if (canReplaceProcess && process.execve !== undefined) {
+		// The preloads and flags of this process must not run again.
+		const env = { ...process.env, NODE_OPTIONS: '' };
+		process.execve(process.execPath, [process.execPath, '--eval', 'process.exit(1)'], env);
+	}
+	process.exit(1);
 }
 
 /** Gives a reader of stderr the lines it has not taken yet, but never waits past the deadline. */
