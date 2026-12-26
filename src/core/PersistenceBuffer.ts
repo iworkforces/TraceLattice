@@ -65,6 +65,9 @@ export interface SessionEvictionBarrierOptions {
 	readonly retry?: boolean;
 }
 
+/** Resolves after the event loop had a turn, so due timers and requests are served first. */
+export type PersistenceYield = () => Promise<void>;
+
 /** Time source for background retry backoff. */
 export interface PersistenceClock {
 	now(): number;
@@ -88,6 +91,12 @@ export interface PersistenceBufferConfig {
 	 * @default Date.now
 	 */
 	readonly clock?: PersistenceClock;
+	/**
+	 * Gives the event loop a turn after each write of a drain. A resolved promise or a microtask is
+	 * not enough: a backend may write synchronously, and then timers would wait for the whole drain.
+	 * @default One event loop iteration, timers included
+	 */
+	readonly yieldTurn?: PersistenceYield;
 	readonly durableHistorySize?: number;
 	readonly persistBranches?: boolean;
 	/**
@@ -103,6 +112,16 @@ export interface PersistenceBufferConfig {
 const DEFAULT_MAX_PENDING_THOUGHTS_PER_SESSION = 10_000;
 const MAX_BACKGROUND_RETRY_BACKOFF_MS = 60_000;
 const SYSTEM_CLOCK: PersistenceClock = Object.freeze({ now: () => Date.now() });
+/** Taken at load, so a drain also advances while the global timers are replaced. */
+const scheduleImmediate = setImmediate;
+/**
+ * Waits for two immediates. After one, a drain that was started by a timer or by I/O would go on
+ * before the event loop has looked at its timers again.
+ */
+const eventLoopTurn: PersistenceYield = () =>
+	new Promise((resolve) => {
+		scheduleImmediate(() => scheduleImmediate(resolve));
+	});
 
 function backgroundRetrySchedule(
 	clock: PersistenceClock,
@@ -160,6 +179,7 @@ export class PersistenceBuffer {
 	private readonly _maxPendingThoughtsPerSession: number;
 	private readonly _queue: PersistenceWorkQueue;
 	private readonly _writer: PersistenceWriter;
+	private readonly _yieldTurn: PersistenceYield;
 	private _eventEmitter: PersistenceEventEmitter | null;
 	private readonly _logger: Logger;
 
@@ -196,6 +216,7 @@ export class PersistenceBuffer {
 			config.maxPendingThoughtsPerSession ?? DEFAULT_MAX_PENDING_THOUGHTS_PER_SESSION;
 		this._eventEmitter = config.eventEmitter ?? null;
 		this._logger = config.logger ?? new NullLogger();
+		this._yieldTurn = config.yieldTurn ?? eventLoopTurn;
 		this._writer = new PersistenceWriter({
 			persistence: config.persistence,
 			maxRetries: config.maxRetries,
@@ -767,7 +788,17 @@ export class PersistenceBuffer {
 			this._acknowledge(generation, work, result);
 			generation.inFlightWork = null;
 			this._notifySessionProgress();
+			// A clear, a stall or the shutdown seal may begin in this turn: the next pass checks again.
+			if (this._hasMoreToSend(generation)) await this._yieldTurn();
 		}
+	}
+
+	/** The last write needs no turn after it: the generation closes without another selection. */
+	private _hasMoreToSend(generation: ActiveDrain): boolean {
+		return (
+			!this._dispatchBlocked() &&
+			this._queue.hasEligibleWork(generation.selectedTokens, generation.mode)
+		);
 	}
 
 	private _acknowledge(

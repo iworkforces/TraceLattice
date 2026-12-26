@@ -32,7 +32,7 @@ import { InMemorySuspensionStore } from '../core/tools/InMemorySuspensionStore.j
 import { DEFAULT_FLAGS } from '../contracts/features.js';
 import { PersistenceDrainError } from '../core/PersistenceBufferErrors.js';
 import { StallingPersistence } from './helpers/StallingPersistence.js';
-import { useFakeTimers, useRealTimers } from './helpers/timers.js';
+import { eventLoopTurns, useFakeTimers, useRealTimers } from './helpers/timers.js';
 
 describe('ThoughtProcessor', () => {
 	let processor: ThoughtProcessor;
@@ -2375,6 +2375,7 @@ describe('ThoughtProcessor persistence backlog limit', () => {
 		// When
 		const attemptsBeforeRetry = harness.persistence.thoughtAttempts;
 		const whileRetained = await harness.processor.process(verificationInput());
+		await eventLoopTurns();
 		const attemptsStartedByRejection = harness.persistence.thoughtAttempts - attemptsBeforeRetry;
 		await harness.history.drainSession(BACKLOG_SESSION);
 		const retried = await harness.processor.process(verificationInput());
@@ -2431,6 +2432,7 @@ describe('ThoughtProcessor persistence backlog limit', () => {
 		const outageDrainAttempts = harness.persistence.thoughtAttempts - attemptsBeforeOutageDrain;
 		const attemptsBeforeRetry = harness.persistence.thoughtAttempts;
 		const stillRetained = await harness.processor.process(observation);
+		await eventLoopTurns();
 		const attemptsStartedByRejection = harness.persistence.thoughtAttempts - attemptsBeforeRetry;
 		await harness.history.drainSession(BACKLOG_SESSION);
 		const retried = await harness.processor.process(observation);

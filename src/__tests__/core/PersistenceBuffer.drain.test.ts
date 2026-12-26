@@ -19,6 +19,7 @@ import {
 	PersistenceBuffer,
 	type PersistenceClock,
 	type PersistenceEventEmitter,
+	type PersistenceYield,
 } from '../../core/PersistenceBuffer.js';
 import { PersistenceWorkQueue } from '../../core/PersistenceWorkQueue.js';
 import { PersistenceWriter, type PersistenceDelay } from '../../core/PersistenceWriter.js';
@@ -26,10 +27,12 @@ import type { ThoughtData } from '../../core/thought.js';
 import {
 	PersistenceBacklogFullError,
 	PersistenceSessionBarrierReentrancyError,
+	PersistenceWriteTimeoutError,
 } from '../../core/PersistenceBufferErrors.js';
 import { NullLogger } from '../../logger/NullLogger.js';
 import type { Logger } from '../../logger/StructuredLogger.js';
 import { createTestThought } from '../helpers/factories.js';
+import { eventLoopTurns } from '../helpers/timers.js';
 
 interface Deferred {
 	readonly promise: Promise<void>;
@@ -205,8 +208,15 @@ interface HarnessOptions {
 	readonly logger?: Logger;
 	readonly clock?: PersistenceClock;
 	readonly writeTimeout?: number;
+	/**
+	 * Scheduler between two writes, or `production` for the default one. Most cases count microtasks,
+	 * so without this option a drain stays inside them.
+	 */
+	readonly yieldTurn?: PersistenceYield | 'production';
 }
 
+/** Taken before any test replaces the global timers. */
+const realSetImmediate = setImmediate;
 const activeBuffers: PersistenceBuffer[] = [];
 const deferredReleases: Array<() => void> = [];
 const TEST_SESSION_ID = asSessionId('test-session');
@@ -232,6 +242,10 @@ function createHarness(options: HarnessOptions): Harness {
 		logger: options.logger,
 		clock: options.clock,
 		writeTimeout: options.writeTimeout,
+		yieldTurn:
+			options.yieldTurn === 'production'
+				? undefined
+				: (options.yieldTurn ?? (() => Promise.resolve())),
 	});
 	activeBuffers.push(buffer);
 	return { buffer };
@@ -331,7 +345,9 @@ function settlementProbe(promise: Promise<void>): () => boolean {
 	return () => settled;
 }
 
+/** Enough for a drain to acknowledge one write, take its turn and send the next one. */
 async function flushMicrotasks(): Promise<void> {
+	await Promise.resolve();
 	await Promise.resolve();
 	await Promise.resolve();
 	await Promise.resolve();
@@ -3303,5 +3319,156 @@ describe('PersistenceBuffer queue bookkeeping', () => {
 		expect(queue['_sessions'].size).toBe(0);
 		expect(queue.pendingWorkCount).toBe(0);
 		expect(queue.pendingThoughtCount).toBe(0);
+	});
+});
+
+describe('PersistenceBuffer event loop turns', () => {
+	const WRITES = 99;
+	const [A, B] = [asSessionId('turn-a'), asSessionId('turn-b')];
+
+	/** Scheduler whose turns end only when the test ends them. */
+	function heldTurns(): { readonly yieldTurn: () => Promise<void>; readonly turns: Deferred[] } {
+		const turns: Deferred[] = [];
+		const yieldTurn = (): Promise<void> => {
+			const turn = createDeferred();
+			turns.push(turn);
+			return turn.promise;
+		};
+		return { yieldTurn, turns };
+	}
+
+	it.each([
+		{ timers: 'real', install: () => vi.useRealTimers() },
+		{ timers: 'fake', install: () => vi.useFakeTimers() },
+	])(
+		'lets work scheduled before a drain of synchronous writes run during it ($timers timers)',
+		async ({ install }) => {
+			// Given
+			install();
+			const persistence = new RecordingPersistence();
+			const harness = createHarness({ persistence, bufferSize: 1_000, yieldTurn: 'production' });
+			for (let n = 1; n <= WRITES; n += 1) acceptThought(harness, A, n);
+			const writesBeforeImmediate = new Promise<number>((resolve) => {
+				realSetImmediate(() => resolve(persistence.thoughtWrites.length));
+			});
+
+			// When
+			await drain(harness.buffer);
+			const seen = await writesBeforeImmediate;
+			vi.useFakeTimers();
+
+			// Then
+			expect(persistence.thoughtWrites).toHaveLength(WRITES);
+			expect(seen).toBeLessThan(WRITES);
+		}
+	);
+
+	it('lets a whole event loop iteration pass between two writes', async () => {
+		// Given: an immediate set by another immediate runs after the loop has looked at its timers
+		const order: string[] = [];
+		const persistence = new RecordingPersistence({
+			thought: async ({ thought: { thought_number: n } }) => {
+				order.push(`write ${n}`);
+				realSetImmediate(() => {
+					realSetImmediate(() => order.push(`iteration after ${n}`));
+				});
+			},
+		});
+		const harness = createHarness({ persistence, yieldTurn: 'production' });
+		for (const n of [1, 2, 3]) acceptThought(harness, A, n);
+
+		// When
+		await drain(harness.buffer);
+		await eventLoopTurns();
+
+		// Then: a timer that came due during a write runs before the next one
+		expect(order).toEqual([
+			'write 1',
+			'iteration after 1',
+			'write 2',
+			'iteration after 2',
+			'write 3',
+			'iteration after 3',
+		]);
+	});
+	it('takes one turn per write, after waiters heard of it and before the next write', async () => {
+		// Given
+		const { yieldTurn, turns } = heldTurns();
+		const persistence = new RecordingPersistence();
+		const harness = createHarness({ persistence, yieldTurn });
+		acceptThought(harness, A, 1);
+		acceptThought(harness, B, 2);
+		const barrierOfA = settlementProbe(harness.buffer.withSessionBarrier(A, async () => undefined));
+
+		// When: the first write is acknowledged and its turn has not ended
+		await vi.advanceTimersByTimeAsync(0);
+
+		// Then
+		expect(turns).toHaveLength(1);
+		expect(persistence.thoughtWrites.map(({ sessionId }) => sessionId)).toEqual([A]);
+		expect(harness.buffer.pendingThoughtCount).toBe(1);
+		expect(barrierOfA()).toBe(true);
+
+		turns[0]?.resolve();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(persistence.thoughtWrites.map(({ sessionId }) => sessionId)).toEqual([A, B]);
+	});
+
+	it('sends nothing after a turn in which a reset started, until its clear has ended', async () => {
+		// Given
+		const { yieldTurn, turns } = heldTurns();
+		const clear = createDeferred();
+		const persistence = new RecordingPersistence({ clearSession: () => clear.promise });
+		const harness = createHarness({ persistence, yieldTurn });
+		acceptThought(harness, A, 1);
+		acceptThought(harness, B, 2);
+		const draining = settle(drain(harness.buffer));
+		await vi.advanceTimersByTimeAsync(0);
+
+		// When: A is reset while the drain is between two writes
+		const reset = harness.buffer.withSessionResetBarrier(A, () => persistence.clearSession(A));
+		await vi.advanceTimersByTimeAsync(0);
+		turns[0]?.resolve();
+		await vi.advanceTimersByTimeAsync(0);
+		const writesDuringClear = persistence.thoughtWrites.length;
+		clear.resolve();
+		await reset;
+		await vi.advanceTimersByTimeAsync(0);
+		turns[1]?.resolve();
+
+		// Then
+		expect(writesDuringClear).toBe(1);
+		expect(await draining).toEqual({ status: 'fulfilled' });
+		expect(persistence.thoughtWrites.map(({ sessionId }) => sessionId)).toEqual([A, B]);
+	});
+
+	it('sends nothing after a turn in which the write gate closed', async () => {
+		// Given
+		const { yieldTurn, turns } = heldTurns();
+		const persistence = new RecordingPersistence();
+		const harness = createHarness({ persistence, yieldTurn });
+		acceptThought(harness, A, 1);
+		acceptThought(harness, B, 2);
+		const draining = settle(drain(harness.buffer));
+		await vi.advanceTimersByTimeAsync(0);
+		const lateOutcome = Promise.withResolvers<{ kind: 'fulfilled' }>();
+		const stalledClear = new PersistenceWriteTimeoutError(
+			10,
+			{ kind: 'clearSession', sessionId: A },
+			lateOutcome.promise
+		);
+
+		// When: a reset clear outlives its deadline while the drain is between two writes
+		const reset = settle(
+			harness.buffer.withSessionResetBarrier(A, () => Promise.reject(stalledClear))
+		);
+		await vi.advanceTimersByTimeAsync(0);
+		turns[0]?.resolve();
+
+		// Then
+		expect(await draining).toEqual({ status: 'rejected', reason: stalledClear });
+		expect(await reset).toEqual({ status: 'rejected', reason: stalledClear });
+		expect(persistence.thoughtWrites.map(({ sessionId }) => sessionId)).toEqual([A]);
+		lateOutcome.resolve({ kind: 'fulfilled' });
 	});
 });

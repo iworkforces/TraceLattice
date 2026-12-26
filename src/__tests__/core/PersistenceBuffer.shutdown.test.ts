@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SessionId } from '../../contracts/ids.js';
-import { PersistenceBuffer } from '../../core/PersistenceBuffer.js';
+import { PersistenceBuffer, type PersistenceYield } from '../../core/PersistenceBuffer.js';
 import { SessionLifecycleClosedError } from '../../core/SessionErrors.js';
 import type { ThoughtData } from '../../core/thought.js';
 import { ServerStopTimeoutError } from '../../errors.js';
@@ -27,6 +27,7 @@ function createHarness(
 		readonly writeTimeout?: number;
 		readonly bufferSize?: number;
 		readonly maxRetries?: number;
+		readonly yieldTurn?: PersistenceYield;
 	} = {}
 ): Harness {
 	const persistence = new StallingPersistence();
@@ -36,6 +37,7 @@ function createHarness(
 		flushInterval: 60_000,
 		maxRetries: options.maxRetries ?? 0,
 		writeTimeout: options.writeTimeout,
+		yieldTurn: options.yieldTurn,
 	});
 	const harness = { persistence, buffer };
 	harnesses.add(harness);
@@ -231,6 +233,49 @@ describe('PersistenceBuffer shutdown seal', () => {
 		expect(vi.getTimerCount()).toBe(0);
 	});
 
+	it('stops a drain of synchronous writes within its bound plus one write', async () => {
+		// Given: a write blocks the event loop for 50 ms, so timers fire only in the turn after it
+		const writeMs = 50;
+		const { persistence, buffer } = createHarness({ yieldTurn: () => advanceTimeAsync(writeMs) });
+		const writes = 99;
+		for (let n = 1; n <= writes; n += 1) buffer.bufferThought(A, thought(A, n));
+
+		// When
+		const abandoned = track(buffer.drain());
+		const closed = track(buffer.closeForShutdown(FLUSH_BOUND_MS + writeMs / 2));
+		await buffer.drain().catch(() => undefined);
+
+		// Then: the ninth write was under way when the bound of 425 ms passed
+		expect(reasonOf(closed())).toBeInstanceOf(ServerStopTimeoutError);
+		expect(reasonOf(closed())).toMatchObject({ phase: 'flush', pending: writes - 9 });
+		expect(persistence.thoughtAttempts).toBe(9);
+		expect(reasonOf(abandoned())).toBeInstanceOf(SessionLifecycleClosedError);
+		await advanceTimeAsync(10 * FLUSH_BOUND_MS);
+		expect(persistence.thoughtAttempts).toBe(9);
+		expect(buffer.isFlushing).toBe(false);
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
+	it('counts the first write against the bound when it blocks the event loop', async () => {
+		// Given: every write keeps the event loop busy for 50 ms before it returns
+		const { persistence, buffer } = createHarness({ yieldTurn: () => Promise.resolve() });
+		const writes = 99;
+		const saveThought = persistence.saveThoughtForSession.bind(persistence);
+		vi.spyOn(persistence, 'saveThoughtForSession').mockImplementation((sessionId, value) => {
+			vi.advanceTimersByTime(50);
+			return saveThought(sessionId, value);
+		});
+		for (let n = 1; n <= writes; n += 1) buffer.bufferThought(A, thought(A, n));
+
+		// When
+		const closed = track(buffer.closeForShutdown(425));
+		await buffer.drain().catch(() => undefined);
+
+		// Then: the bound passes in the ninth write, which still counts as pending
+		expect(reasonOf(closed())).toMatchObject({ phase: 'flush', pending: writes - 8 });
+		expect(persistence.thoughtAttempts).toBe(9);
+		expect(vi.getTimerCount()).toBe(0);
+	});
 	it('refuses a reset clear that waited behind another clear across the seal', async () => {
 		// Given
 		const { persistence, buffer } = createHarness();

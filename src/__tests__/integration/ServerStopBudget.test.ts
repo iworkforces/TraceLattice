@@ -9,6 +9,7 @@ import { ServerConfig } from '../../ServerConfig.js';
 import { SkillWatcher } from '../../watchers/SkillWatcher.js';
 import { ToolWatcher } from '../../watchers/ToolWatcher.js';
 import { StallingPersistence } from '../helpers/StallingPersistence.js';
+import { advanceTimeAsync } from '../helpers/timers.js';
 
 const ownedBackend = vi.hoisted(() => ({ current: null as StallingPersistence | null }));
 
@@ -262,7 +263,7 @@ describe('bounded server stop', () => {
 		await server.processThought(thoughtInput(HELD, 2));
 		persistence.holdClears = true;
 		const fresh = server.processThought({ ...thoughtInput(HELD, 1), reset_state: true });
-		await vi.advanceTimersByTimeAsync(0);
+		await advanceTimeAsync(0);
 
 		// When
 		const stopping = trackStop(server.stop(SHORT_BUDGET_MS));

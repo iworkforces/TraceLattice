@@ -35,15 +35,20 @@ export function callWithinDeadline(
 	call: () => Promise<void>,
 	timeoutMs: number
 ): Promise<PersistenceDeadlineOutcome> {
-	const settled = new Promise<void>((resolve) => resolve(call())).then(
-		(): PersistenceCallOutcome => FULFILLED,
-		(reason: unknown): PersistenceCallOutcome => ({ kind: 'rejected', reason })
-	);
 	return new Promise((resolve) => {
-		const timer = setTimeout(() => resolve({ kind: 'timedOut', lateOutcome: settled }), timeoutMs);
-		void settled.then((outcome) => {
+		const settled = Promise.withResolvers<PersistenceCallOutcome>();
+		// Armed before the call starts, so the time a synchronous backend blocks counts as well.
+		const timer = setTimeout(
+			() => resolve({ kind: 'timedOut', lateOutcome: settled.promise }),
+			timeoutMs
+		);
+		void settled.promise.then((outcome) => {
 			clearTimeout(timer);
 			resolve(outcome);
 		});
+		new Promise<void>((started) => started(call())).then(
+			() => settled.resolve(FULFILLED),
+			(reason: unknown) => settled.resolve({ kind: 'rejected', reason })
+		);
 	});
 }

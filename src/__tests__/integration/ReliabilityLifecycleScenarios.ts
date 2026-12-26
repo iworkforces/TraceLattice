@@ -1,4 +1,5 @@
 import { expect, vi } from 'vitest';
+import { asSessionId } from '../../contracts/ids.js';
 import { createServer } from '../../lib.js';
 import { ServerConfig } from '../../ServerConfig.js';
 import type { DurableBackend } from './ReliabilityPersistenceScenarios.js';
@@ -143,6 +144,7 @@ export async function assertResetJoinsQueuedWrites(backend: DurableBackend): Pro
 		await reset;
 		expect(server.history.getHistory('A')).toEqual([]);
 		expect(server.history.getHistory('B').map(({ thought: text }) => text)).toEqual(['B exact']);
+		await server.history.drainSession(asSessionId('B'));
 		expect(server.history.getWriteBufferLength()).toBe(0);
 		await server.stop();
 		const restarted = await runReliabilityFixture('inspect', { backend, root });
