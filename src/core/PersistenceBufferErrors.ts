@@ -53,11 +53,17 @@ export class PersistenceDrainError extends SequentialThinkingError {
 /** Errors inside each other that the log follows: a backend may link its causes in a circle. */
 const MAX_LOGGED_CAUSES = 8;
 
+/** Shown instead of the message of errors that quote the stored text they refuse, by error name. */
+const REPLACED_MESSAGES = new Map([
+	['SyntaxError', 'Stored data is malformed'],
+	['ValiError', 'Stored data does not match its schema'],
+]);
+
 /**
  * What the log may show of the reason for a failed write: name, message and code of each error in
  * its chain of causes. Never log the reason itself. An error can carry the refused value in another
  * field, as a validation error does, and a backend can reject with that value instead of an error.
- * The message of a `SyntaxError` is withheld, because `JSON.parse` quotes the stored text in it.
+ * A message that quotes the refused text is replaced, see `REPLACED_MESSAGES`.
  */
 export class LoggedPersistenceCause extends Error {
 	/** Code of this error, for example `ENOSPC`. */
@@ -81,7 +87,7 @@ export class LoggedPersistenceCause extends Error {
 		const first: unknown = reason instanceof AggregateError ? reason.errors[0] : undefined;
 		const cause = reason.cause ?? first;
 		const inner = cause === undefined || depth === 1 ? undefined : this.from(cause, depth - 1);
-		const message = reason instanceof SyntaxError ? 'Stored data is malformed' : reason.message;
+		const message = REPLACED_MESSAGES.get(reason.name) ?? reason.message;
 		return new LoggedPersistenceCause(message, reason, inner);
 	}
 

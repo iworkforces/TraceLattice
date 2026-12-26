@@ -2,6 +2,7 @@
 
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { inspect } from 'node:util';
+import * as v from 'valibot';
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
 import type {
 	PersistenceBackend,
@@ -6105,6 +6106,17 @@ describe('PersistenceBuffer failure log', () => {
 				}
 			},
 			shown: 'snapshot is corrupt',
+		},
+		{
+			name: 'quotes a stored value that does not match its schema',
+			reason: ({ thought }) => {
+				try {
+					return v.parse(v.number(), thought);
+				} catch (cause) {
+					return new Error('row is corrupt', { cause });
+				}
+			},
+			shown: 'row is corrupt',
 		},
 		{
 			name: 'refers back to itself',
