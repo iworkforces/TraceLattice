@@ -381,3 +381,73 @@ describe('PersistenceWriter retry admission', () => {
 		}
 	);
 });
+
+describe('PersistenceWriter retry wait', () => {
+	it('hands every wait to the caller and goes on when the caller says so', async () => {
+		// Given: the caller resumes a write only when the test does
+		const waits: { work: PersistenceWork; resume: () => void }[] = [];
+		const harness = createHarness({
+			maxRetries: 2,
+			waitForRetry: (work) => {
+				const { promise, resolve } = Promise.withResolvers<void>();
+				waits.push({ work, resume: resolve });
+				return promise;
+			},
+		});
+		harness.persistence.down = true;
+
+		// When
+		const write = track(harness.writer.write(harness.work));
+		await vi.advanceTimersByTimeAsync(60_000);
+		const attemptsInFirstWait = harness.persistence.thoughtAttempts;
+		waits[0]?.resume();
+		await vi.advanceTimersByTimeAsync(60_000);
+		const attemptsInSecondWait = harness.persistence.thoughtAttempts;
+		waits[1]?.resume();
+
+		// Then
+		expect(await write.result).toMatchObject({ attempts: 3, cause: new Error('backend down') });
+		expect([attemptsInFirstWait, attemptsInSecondWait]).toEqual([1, 2]);
+		expect(waits.map(({ work }) => work)).toEqual([harness.work, harness.work]);
+		expect(harness.delays).toEqual([100, 500]);
+	});
+
+	it('asks for admission after the wait and reports the attempts made when refused', async () => {
+		// Given
+		const asked: string[] = [];
+		const harness = createHarness({
+			waitForRetry: async (_work, delay) => {
+				await delay;
+				asked.push('wait');
+			},
+			admitRetry: (work) => {
+				asked.push(work.token);
+				return asked.length < 4;
+			},
+		});
+		harness.persistence.down = true;
+
+		// When
+		const result = await harness.writer.write(harness.work);
+
+		// Then
+		const { token } = harness.work;
+		expect(asked).toEqual(['wait', token, 'wait', token]);
+		expect(result).toMatchObject({ token, attempts: 2, cause: new Error('backend down') });
+		expect(harness.persistence.thoughtAttempts).toBe(2);
+	});
+
+	it('rejects with the error of a wait that breaks down', async () => {
+		// Given
+		const fault = new Error('scheduler broke');
+		const harness = createHarness({ waitForRetry: () => Promise.reject(fault) });
+		harness.persistence.down = true;
+
+		// When
+		const write = harness.writer.write(harness.work);
+
+		// Then
+		await expect(write).rejects.toBe(fault);
+		expect(harness.persistence.thoughtAttempts).toBe(1);
+	});
+});

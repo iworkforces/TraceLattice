@@ -220,6 +220,8 @@ describe('PersistenceBuffer shutdown seal', () => {
 
 		// When
 		const closed = track(buffer.closeForShutdown(FLUSH_BOUND_MS));
+		// The turn after the first attempt ends before the clock moves on.
+		await advanceTimeAsync(0);
 		await advanceTimeAsync(FLUSH_BOUND_MS);
 		const attemptsAtSeal = persistence.thoughtAttempts;
 		await advanceTimeAsync(3000);
@@ -276,6 +278,68 @@ describe('PersistenceBuffer shutdown seal', () => {
 		expect(persistence.thoughtAttempts).toBe(9);
 		expect(vi.getTimerCount()).toBe(0);
 	});
+
+	it('ends a retry wait at the flush bound and keeps the write with its real cause', async () => {
+		// Given: A is refused once and waits 100 ms and then 500 ms; B is healthy
+		const { persistence, buffer } = createHarness({ maxRetries: 3 });
+		const saveThought = persistence.saveThoughtForSession.bind(persistence);
+		const attempts: SessionId[] = [];
+		vi.spyOn(persistence, 'saveThoughtForSession').mockImplementation(async (sessionId, value) => {
+			attempts.push(sessionId);
+			if (sessionId === A) throw new Error(`refused ${attempts.length}`);
+			await saveThought(sessionId, value);
+		});
+		buffer.bufferThought(A, thought(A, 1));
+		buffer.bufferThought(B, thought(B, 1));
+		buffer.bufferThought(A, thought(A, 2));
+		const abandoned = track(buffer.drain());
+		await advanceTimeAsync(0);
+
+		// When
+		const closed = track(buffer.closeForShutdown(FLUSH_BOUND_MS));
+		await advanceTimeAsync(FLUSH_BOUND_MS - 1);
+		const beforeBound = closed();
+		await advanceTimeAsync(1);
+
+		// Then
+		expect(beforeBound).toEqual({ status: 'pending' });
+		expect(reasonOf(closed())).toBeInstanceOf(ServerStopTimeoutError);
+		expect(reasonOf(closed())).toMatchObject({ phase: 'flush', pending: 2 });
+		const failure = { sessionId: A, attempts: 2, cause: { message: 'refused 3' } };
+		expect(buffer['_queue'].currentFailures()).toMatchObject([failure]);
+		expect(reasonOf(abandoned())).toMatchObject({ failures: [failure] });
+		expect(buffer.isFlushing).toBe(false);
+		await advanceTimeAsync(10_000);
+		expect(attempts).toEqual([A, B, A]);
+		expect(await persistence.loadHistoryForSession(B)).toHaveLength(1);
+	});
+
+	it('ends a due retry at the bound even while it waits for a held clear', async () => {
+		// Given
+		const { persistence, buffer } = createHarness({ maxRetries: 3 });
+		persistence.down = true;
+		persistence.holdClears = true;
+		buffer.bufferThought(A, thought(A, 1));
+		const draining = track(buffer.drain());
+		await advanceTimeAsync(0);
+		const reset = track(buffer.withSessionResetBarrier(B, () => persistence.clearSession(B)));
+		await advanceTimeAsync(100);
+
+		// When: the retry has come due behind the clear before the shutdown starts
+		const closed = track(buffer.closeForShutdown(FLUSH_BOUND_MS));
+		await advanceTimeAsync(FLUSH_BOUND_MS);
+
+		// Then
+		const failure = { sessionId: A, attempts: 1, cause: { message: 'backend down' } };
+		expect(reasonOf(closed())).toMatchObject({ phase: 'flush', pending: 1 });
+		expect(buffer['_queue'].currentFailures()).toMatchObject([failure]);
+		persistence.releaseHeldCall();
+		await advanceTimeAsync(0);
+		expect(reset().status).toBe('fulfilled');
+		expect(reasonOf(draining())).toMatchObject({ failures: [failure] });
+		expect(persistence.thoughtAttempts).toBe(1);
+	});
+
 	it('refuses a reset clear that waited behind another clear across the seal', async () => {
 		// Given
 		const { persistence, buffer } = createHarness();

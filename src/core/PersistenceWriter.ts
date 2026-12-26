@@ -30,13 +30,19 @@ export type PersistenceWriterConfig = {
 	/** Per-call deadline in milliseconds; `undefined` waits on every call without a deadline. */
 	readonly writeTimeout?: number;
 	/**
-	 * Consulted after each retry delay, never before the first attempt. On `true` the retry is
+	 * Takes over the wait between two attempts. Called in the step in which an attempt failed and
+	 * another one is left, with the promise of the retry delay. The writer goes on once the returned
+	 * promise settles; a rejection rejects the write. The default waits for the delay.
+	 */
+	readonly waitForRetry?: (work: PersistenceWork, delay: Promise<void>) => Promise<void>;
+	/**
+	 * Consulted after each retry wait, never before the first attempt. On `true` the retry is
 	 * dispatched in the same synchronous step as the answer, so nothing runs between the decision
 	 * and the backend call. `false` ends the write without another dispatch: the failure keeps the
 	 * attempts made and the cause of the last real attempt. A promise makes the writer wait and ask
 	 * again. `undefined` admits every retry without an extra await.
 	 */
-	readonly admitRetry?: () => PersistenceRetryAdmission;
+	readonly admitRetry?: (work: PersistenceWork) => PersistenceRetryAdmission;
 };
 
 /** Allocation-free success sentinel or an attributable terminal failure. */
@@ -60,7 +66,10 @@ function defaultDelay(milliseconds: number): Promise<void> {
  * the failure's cause is a {@link PersistenceWriteTimeoutError} whose `lateOutcome`
  * reports the same backend call, and no further attempt is dispatched.
  *
- * With `admitRetry`, every retry attempt is admitted after its delay and dispatched in the same
+ * With `waitForRetry`, the caller decides when a write that failed an attempt goes on, so it can
+ * send other work meanwhile. The writer keeps the number of attempts and their delays.
+ *
+ * With `admitRetry`, every retry attempt is admitted after that wait and dispatched in the same
  * synchronous step as the admission; a refused retry ends the write as a failure of the attempts
  * already made.
  *
@@ -77,7 +86,8 @@ export class PersistenceWriter {
 	private readonly _retryDelays: readonly number[];
 	private readonly _delay: PersistenceDelay;
 	private readonly _writeTimeout: number | undefined;
-	private readonly _admitRetry: (() => PersistenceRetryAdmission) | undefined;
+	private readonly _waitForRetry: PersistenceWriterConfig['waitForRetry'];
+	private readonly _admitRetry: PersistenceWriterConfig['admitRetry'];
 
 	/**
 	 * Creates a bounded writer.
@@ -100,6 +110,7 @@ export class PersistenceWriter {
 		this._retryDelays = [...(config.retryDelays ?? DEFAULT_RETRY_DELAYS)];
 		this._delay = config.delay ?? defaultDelay;
 		this._writeTimeout = timeout;
+		this._waitForRetry = config.waitForRetry;
 		this._admitRetry = config.admitRetry;
 	}
 
@@ -115,13 +126,14 @@ export class PersistenceWriter {
 
 		for (let attemptIndex = 0; attemptIndex <= this._maxRetries; attemptIndex++) {
 			if (attemptIndex > 0) {
-				await this._delay(this._retryDelay(attemptIndex - 1));
+				const delay = this._delay(this._retryDelay(attemptIndex - 1));
+				await (this._waitForRetry?.(work, delay) ?? delay);
 				if (admitRetry !== undefined) {
 					// No await may sit between a `true` answer and the dispatch below.
-					let admission = admitRetry();
+					let admission = admitRetry(work);
 					while (typeof admission !== 'boolean') {
 						await admission;
-						admission = admitRetry();
+						admission = admitRetry(work);
 					}
 					if (!admission) return this._failure(work, attemptIndex, finalCause);
 				}

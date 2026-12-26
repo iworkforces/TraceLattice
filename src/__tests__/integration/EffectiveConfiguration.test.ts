@@ -21,6 +21,7 @@ import { ToolRegistry } from '../../registry/ToolRegistry.js';
 import { SEQUENTIAL_THINKING_TOOL } from '../../schema.js';
 import { ServerConfig } from '../../ServerConfig.js';
 import { hideHostSettings } from '../helpers/factories.js';
+import { advanceTimeAsync } from '../helpers/timers.js';
 
 const SuspendedResponseSchema = v.object({
 	status: v.literal('suspended'),
@@ -519,11 +520,11 @@ describe('effective runtime configuration', () => {
 	});
 
 	it.each([
-		{ maxRetries: 0, expectedAttempts: 1, elapsedRetryTime: 0 },
-		{ maxRetries: 2, expectedAttempts: 3, elapsedRetryTime: 600 },
+		{ maxRetries: 0, expectedAttempts: 1, retryDelays: [] },
+		{ maxRetries: 2, expectedAttempts: 3, retryDelays: [100, 500] },
 	])(
 		'limits configured file retries to $maxRetries after the initial attempt',
-		async ({ maxRetries, expectedAttempts, elapsedRetryTime }) => {
+		async ({ maxRetries, expectedAttempts, retryDelays }) => {
 			vi.useFakeTimers({ shouldAdvanceTime: false });
 			const server = await createServer({
 				fileConfig: {
@@ -554,7 +555,7 @@ describe('effective runtime configuration', () => {
 			);
 			await firstAttempt.promise;
 			await Promise.resolve();
-			await vi.advanceTimersByTimeAsync(elapsedRetryTime);
+			for (const delay of retryDelays) await advanceTimeAsync(delay);
 			const stopOutcome = await stopOutcomePromise;
 
 			expect(save).toHaveBeenCalledTimes(expectedAttempts);

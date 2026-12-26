@@ -351,6 +351,7 @@ async function flushMicrotasks(): Promise<void> {
 	await Promise.resolve();
 	await Promise.resolve();
 	await Promise.resolve();
+	await Promise.resolve();
 }
 
 beforeEach(() => {
@@ -2985,7 +2986,10 @@ describe('PersistenceBuffer recorded backend call order', () => {
 		}
 	}
 
-	/** Recorded from the queue that scanned every entry for each write. */
+	/**
+	 * Recorded from the queue that scanned every entry for each write. The two sequences with a retry
+	 * wait were recorded again when other sessions started to write during that wait.
+	 */
 	const RECORDED_ORDERS: readonly (Script & { name: string; calls: readonly string[] })[] = [
 		{
 			name: 'explicit drains',
@@ -3062,10 +3066,10 @@ describe('PersistenceBuffer recorded backend call order', () => {
 			weights: { drain: 2 },
 			maxRetries: 1,
 			calls: [
-				'a:y1 a:t2 c:t3 b:t4! b:t4! a:e6! a:e6 a:t8 b:t4 b:t5 b:y7! b:y7 c:s12 a:t13 a:x14',
-				'b:t15 b:t16! b:t16 b:t17 b:t18 b:t20! b:t20! c:e23 c:t24 c:t26 c:x-! c:x- a:t29',
-				'a:t30 c:y31 a:t32! a:t32! b:t20! b:t20 b:e25! b:e25 a:t32! a:t32 b:k33 c:s34! c:s34',
-				'b:s35! b:s35! c:t36! c:t36! b:e40! b:e40! a:s42 b:t43! b:t43! a:y44! a:y44! a:t46',
+				'a:y1 a:t2 c:t3 b:t4! a:e6! b:t4! a:e6 a:t8 b:t4 b:t5 b:y7! c:s12 a:t13 a:x14 c:e23',
+				'c:t24 c:t26 c:x-! a:t29 a:t30 a:t32! b:y7 b:t15 b:t16! c:x- c:y31 a:t32! b:t16 b:t17',
+				'b:t18 b:t20! b:t20! b:t20! a:t32! b:t20 b:e25! a:t32 b:e25 b:k33 c:s34! b:s35! a:s42',
+				'a:y44! c:s34 c:t36! b:s35! b:e40! a:y44! a:t46 c:t36! b:e40! b:t43! b:t43!',
 			],
 		},
 		{
@@ -3076,10 +3080,11 @@ describe('PersistenceBuffer recorded backend call order', () => {
 			timer: true,
 			maxRetries: 1,
 			calls: [
-				'c:t2 c:t3 a:t4! a:t4 b:t5! b:t5 a:t7 b:y8 c:t9! c:t9! a:t10 a:t13 a:s14! a:s14!',
-				'a:e16! a:e16 b:e17! b:e17! b:s18! b:s18 b:t20 b:x21 a:t22 b:t23 b:y- a:k26 a:t28',
-				'a:e29! a:e29 c:t9! c:t9 c:k11! c:k11 c:t12 a:s14! a:s14 b:x30! b:x30! b:t31 a:y32!',
-				'a:y32! b:e33 a:k34 a:t35 c:y36 c:t37! c:t37 a:x38 a:t39 c:x- c:t41 a:t42! a:t42!',
+				'c:t2 c:t3 a:t4! b:t5! c:t9! a:t4 a:t7 a:t10 a:t13 a:s14! b:t5 b:y8 b:e17! c:t9!',
+				'a:s14! a:e16! b:e17! b:s18! a:e16 b:s18 b:t20 b:x21 c:t9! a:s14! b:e17 b:t23 b:y24',
+				'c:t9 c:k11! a:s14 a:t22 b:y- c:k11 c:t12 c:x-! a:k26 a:t28 a:e29! c:x- a:e29 b:x30!',
+				'a:y32! c:y36 c:t37! b:x30! b:t31 b:e33 a:y32! a:k34 a:t35 a:x38 a:t39 a:t42! c:t37',
+				'c:x- c:t41 a:t42!',
 			],
 		},
 	];
@@ -3470,5 +3475,522 @@ describe('PersistenceBuffer event loop turns', () => {
 		expect(await reset).toEqual({ status: 'rejected', reason: stalledClear });
 		expect(persistence.thoughtWrites.map(({ sessionId }) => sessionId)).toEqual([A]);
 		lateOutcome.resolve({ kind: 'fulfilled' });
+	});
+});
+
+describe('PersistenceBuffer retry waits', () => {
+	const [A, B, C] = [asSessionId('wait-a'), asSessionId('wait-b'), asSessionId('wait-c')];
+
+	interface RetryHarness extends Harness {
+		readonly persistence: RecordingPersistence;
+		/** Records a backend call and settles it as `failures` and `held` say. */
+		readonly call: (label: string) => Promise<void>;
+		/** Backend calls in order, as `session:write`; `!` marks one that failed. */
+		readonly calls: string[];
+		/** Retry delays in the order they started; resolving one makes its retry due. */
+		readonly delays: (Deferred & { readonly ms: number })[];
+		/** Attempts each write still fails, by label. */
+		readonly failures: Map<string, number>;
+		/** Holds the call of a label until the test resolves it. */
+		readonly held: Map<string, Deferred>;
+		readonly inFlight: { now: number; most: number };
+	}
+
+	function createRetryHarness(options: Partial<HarnessOptions> = {}): RetryHarness {
+		const calls: string[] = [];
+		const delays: (Deferred & { readonly ms: number })[] = [];
+		const failures = new Map<string, number>();
+		const held = new Map<string, Deferred>();
+		const inFlight = { now: 0, most: 0 };
+		const call = async (label: string): Promise<void> => {
+			inFlight.now += 1;
+			inFlight.most = Math.max(inFlight.most, inFlight.now);
+			const failuresLeft = failures.get(label) ?? 0;
+			failures.set(label, failuresLeft - 1);
+			calls.push(failuresLeft > 0 ? `${label}!` : label);
+			try {
+				await held.get(label)?.promise;
+				if (failuresLeft > 0) throw new ExpectedWriteError(`${label} attempt ${calls.length}`);
+			} finally {
+				inFlight.now -= 1;
+			}
+		};
+		const persistence = new RecordingPersistence({
+			thought: ({ sessionId, thought }) => call(`${sessionId}:t${thought.thought_number}`),
+			backtrack: ({ sessionId, thought }) => call(`${sessionId}:k${thought.thought_number}`),
+			branch: ({ sessionId, branchId }) => call(`${sessionId}:${branchId}`),
+			branchDelete: ({ sessionId, branchId }) => call(`${sessionId}:${branchId}-`),
+			edges: ({ sessionId, snapshot }) => call(`${sessionId}:e${snapshot[0]?.createdAt}`),
+			summaries: ({ sessionId }) => call(`${sessionId}:s`),
+			clearSession: (sessionId) => call(`${sessionId}:clear`),
+		});
+		const { buffer } = createHarness({
+			persistence,
+			maxRetries: 3,
+			delay: (ms) => {
+				const delay = { ...createDeferred(), ms };
+				delays.push(delay);
+				return delay.promise;
+			},
+			...options,
+		});
+		return { buffer, persistence, call, calls, delays, failures, held, inFlight };
+	}
+
+	const retained = ({ buffer }: Harness, sessionId: SessionId): unknown =>
+		buffer['_queue'].currentFailures(undefined, sessionId);
+	const settleTurns = (): Promise<void> => eventLoopTurns(10);
+
+	it.each([
+		{ when: 'before the drain', late: false },
+		{ when: 'during the wait', late: true },
+	])("sends another session's write queued $when before the second attempt", async ({ late }) => {
+		// Given
+		const harness = createRetryHarness({ yieldTurn: 'production' });
+		harness.failures.set('wait-a:t1', 1);
+		acceptThought(harness, A, 1);
+		if (!late) acceptThought(harness, B, 2);
+		const draining = settle(drain(harness.buffer));
+		await settleTurns();
+
+		// When: A's retry is not due yet
+		if (late) acceptThought(harness, B, 2);
+		await settleTurns();
+		const duringWait = [...harness.calls];
+		harness.delays[0]?.resolve();
+
+		// Then
+		expect(await draining).toEqual({ status: 'fulfilled' });
+		expect(duringWait).toEqual(['wait-a:t1!', 'wait-b:t2']);
+		expect(harness.calls).toEqual(['wait-a:t1!', 'wait-b:t2', 'wait-a:t1']);
+		expect(harness.inFlight.most).toBe(1);
+	});
+
+	it.each(['t1', 'k1', 'x', 'y-', 'e1', 's'])(
+		'holds later writes of every kind behind a waiting %s and keeps the order of the others',
+		async (waiting) => {
+			// Given
+			const harness = createRetryHarness();
+			const { buffer, calls, delays, failures } = harness;
+			const accept: Record<string, () => void> = {
+				t1: () => acceptThought(harness, A, 1),
+				k1: () =>
+					buffer.bufferBacktrack(A, createTestThought({ thought_number: 1 }), asThoughtId('t')),
+				x: () => acceptBranch(buffer, A, asBranchId('x'), []),
+				'y-': () => acceptBranchDelete(buffer, A, asBranchId('y')),
+				e1: () => acceptEdges(harness, A, [edge(A, 'first', 1)]),
+				s: () => acceptSummaries(buffer, A, [summary(A, 'first')]),
+			};
+			failures.set(`wait-a:${waiting}`, 1);
+			accept[waiting]?.();
+			const later = Object.keys(accept).filter((write) => write !== waiting);
+			for (const write of later) accept[write]?.();
+			for (const [sessionId, n] of [
+				[B, 1],
+				[C, 2],
+				[B, 3],
+			] as const)
+				acceptThought(harness, sessionId, n);
+
+			// When
+			const draining = settle(drain(buffer));
+			await settleTurns();
+			const duringWait = [...calls];
+			expect(buffer.sessionEvictionState(A)).toBe('pending');
+			delays[0]?.resolve();
+
+			// Then
+			const others = ['wait-b:t1', 'wait-c:t2', 'wait-b:t3'];
+			expect(await draining).toEqual({ status: 'fulfilled' });
+			expect(duringWait).toEqual([`wait-a:${waiting}!`, ...others]);
+			expect(calls.slice(duringWait.length)).toEqual(
+				[waiting, ...later].map((write) => `wait-a:${write}`)
+			);
+		}
+	);
+
+	it('finishes the attempts of a waiting snapshot before it sends its replacement', async () => {
+		// Given
+		const harness = createRetryHarness();
+		harness.failures.set('wait-a:e1', 2);
+		acceptEdges(harness, A, [edge(A, 'old', 1)]);
+		const draining = settle(drain(harness.buffer));
+		await settleTurns();
+
+		// When
+		acceptEdges(harness, A, [edge(A, 'new', 2)]);
+		await settleTurns();
+		harness.delays[0]?.resolve();
+		await settleTurns();
+		harness.delays[1]?.resolve();
+
+		// Then
+		expect(await draining).toEqual({ status: 'fulfilled' });
+		expect(harness.calls).toEqual(['wait-a:e1!', 'wait-a:e1!', 'wait-a:e1', 'wait-a:e2']);
+		expect(harness.buffer['_queue']['_sessions'].size).toBe(0);
+	});
+
+	it('keeps attempts, delays and the reported failure while other sessions write', async () => {
+		// Given
+		const harness = createRetryHarness();
+		harness.failures.set('wait-a:t1', 4);
+		acceptThought(harness, A, 1);
+		const drained = settle(drain(harness.buffer));
+		const probe = settlementProbe(harness.buffer.drain());
+
+		// When: another session writes during every wait
+		for (const [index, n] of [11, 12, 13].entries()) {
+			await settleTurns();
+			acceptThought(harness, B, n);
+			await settleTurns();
+			expect(probe()).toBe(false);
+			harness.delays[index]?.resolve();
+		}
+
+		// Then
+		expect(await drained).toMatchObject({
+			status: 'rejected',
+			reason: {
+				failures: [
+					{ kind: 'thought', sessionId: A, attempts: 4, cause: { message: 'wait-a:t1 attempt 7' } },
+				],
+			},
+		});
+		expect(harness.delays.map(({ ms }) => ms)).toEqual([100, 500, 2000]);
+		expect(harness.calls).toEqual([
+			'wait-a:t1!',
+			'wait-b:t11',
+			'wait-a:t1!',
+			'wait-b:t12',
+			'wait-a:t1!',
+			'wait-b:t13',
+			'wait-a:t1!',
+		]);
+		expect(harness.inFlight.most).toBe(1);
+	});
+
+	it('sends retries that are due together one at a time, each after a turn, in the order they came due', async () => {
+		// Given
+		const turns: number[] = [];
+		const harness = createRetryHarness({
+			yieldTurn: async () => {
+				turns.push(harness.calls.length);
+			},
+		});
+		for (const [sessionId, n] of [
+			[A, 1],
+			[B, 2],
+			[C, 3],
+		] as const) {
+			harness.failures.set(`${sessionId}:t${n}`, 1);
+			acceptThought(harness, sessionId, n);
+		}
+		const draining = settle(drain(harness.buffer));
+		await settleTurns();
+		const gate = createDeferred();
+		harness.held.set('wait-c:t3', gate);
+
+		// When: C's retry is in flight while the other two come due
+		for (const session of [2, 1, 0]) {
+			harness.delays[session]?.resolve();
+			await settleTurns();
+		}
+		const whileHeld = harness.calls.slice(3);
+		gate.resolve();
+
+		// Then
+		expect(await draining).toEqual({ status: 'fulfilled' });
+		expect(whileHeld).toEqual(['wait-c:t3']);
+		expect(harness.calls.slice(3)).toEqual(['wait-c:t3', 'wait-b:t2', 'wait-a:t1']);
+		expect(turns).toEqual([1, 2, 3, 4, 5]);
+		expect(harness.inFlight.most).toBe(1);
+	});
+
+	it('sends a due retry before work that was never sent', async () => {
+		// Given: B is being written while A's retry comes due and C's write waits in the queue
+		const harness = createRetryHarness();
+		const gate = createDeferred();
+		harness.failures.set('wait-a:t1', 1);
+		harness.held.set('wait-b:t2', gate);
+		acceptThought(harness, A, 1);
+		acceptThought(harness, B, 2);
+		const draining = settle(drain(harness.buffer));
+		await settleTurns();
+
+		// When
+		acceptThought(harness, C, 3);
+		harness.delays[0]?.resolve();
+		await settleTurns();
+		gate.resolve();
+
+		// Then
+		expect(await draining).toEqual({ status: 'fulfilled' });
+		expect(harness.calls).toEqual(['wait-a:t1!', 'wait-b:t2', 'wait-a:t1', 'wait-c:t3']);
+	});
+
+	it('ends the wait of a session that is reset and sends nothing for it afterwards', async () => {
+		// Given
+		const harness = createRetryHarness();
+		harness.failures.set('wait-a:t1', 3);
+		harness.held.set('wait-a:clear', createDeferred());
+		acceptThought(harness, A, 1);
+		acceptThought(harness, A, 2);
+		const draining = settle(drain(harness.buffer));
+		await settleTurns();
+
+		// When
+		const reset = settle(
+			harness.buffer.withSessionResetBarrier(A, () => harness.persistence.clearSession(A))
+		);
+		await settleTurns();
+		const retainedDuringClear = retained(harness, A);
+		harness.delays[0]?.resolve();
+		await settleTurns();
+		harness.held.get('wait-a:clear')?.resolve();
+
+		// Then
+		expect(retainedDuringClear).toMatchObject([
+			{ attempts: 1, cause: { message: 'wait-a:t1 attempt 1' } },
+		]);
+		expect(await reset).toEqual({ status: 'fulfilled' });
+		await draining;
+		await settle(drain(harness.buffer));
+		expect(harness.calls).toEqual(['wait-a:t1!', 'wait-a:clear']);
+		expect(harness.buffer.pendingThoughtCount).toBe(0);
+	});
+
+	it('keeps the ended write as failed when the reset fails', async () => {
+		// Given
+		const harness = createRetryHarness();
+		harness.failures.set('wait-a:t1', 3);
+		harness.failures.set('wait-a:clear', 1);
+		acceptThought(harness, A, 1);
+		const draining = settle(drain(harness.buffer));
+		await settleTurns();
+		harness.delays[0]?.resolve();
+		await settleTurns();
+
+		// When: the reset arrives during the second wait
+		const reset = await settle(
+			harness.buffer.withSessionResetBarrier(A, () => harness.persistence.clearSession(A))
+		);
+
+		// Then
+		const failure = { attempts: 2, cause: { message: 'wait-a:t1 attempt 2' } };
+		expect(reset).toMatchObject({ status: 'rejected' });
+		expect(await draining).toMatchObject({ reason: { failures: [failure] } });
+		expect(retained(harness, A)).toMatchObject([failure]);
+		expect(harness.calls).toEqual(['wait-a:t1!', 'wait-a:t1!', 'wait-a:clear!']);
+	});
+
+	it('does not retry an attempt that fails while its session is being reset', async () => {
+		// Given: the first attempt is in flight when the reset arrives
+		const harness = createRetryHarness();
+		const gate = createDeferred();
+		harness.failures.set('wait-a:t1', 3);
+		harness.held.set('wait-a:t1', gate);
+		acceptThought(harness, A, 1);
+		const draining = settle(drain(harness.buffer));
+		await settleTurns();
+
+		// When
+		const reset = settle(
+			harness.buffer.withSessionResetBarrier(A, () => harness.persistence.clearSession(A))
+		);
+		await settleTurns();
+		const callsDuringAttempt = [...harness.calls];
+		gate.resolve();
+
+		// Then: the reset goes on although the retry delay never ends
+		expect(await reset).toEqual({ status: 'fulfilled' });
+		await draining;
+		expect(callsDuringAttempt).toEqual(['wait-a:t1!']);
+		expect(harness.calls).toEqual(['wait-a:t1!', 'wait-a:clear']);
+	});
+	it.each([
+		{ scope: 'session', label: 'wait-a:clear' },
+		{ scope: 'global', label: 'all:clear' },
+	])(
+		'starts the clear of a $scope reset only after a write that another drain sent again',
+		async ({ scope, label }) => {
+			// The second drain starts in every microtask between the end of the first and the clear.
+			for (let microtasks = 0; microtasks < 16; microtasks += 1) {
+				// Given: A's write fails while the reset waits for it
+				const harness = createRetryHarness();
+				const [first, second] = [createDeferred(), createDeferred()];
+				harness.failures.set('wait-a:t1', 9);
+				harness.held.set('wait-a:t1', first);
+				acceptThought(harness, A, 1);
+				const draining = settle(drain(harness.buffer));
+				await settleTurns();
+				const clear = (): Promise<void> => harness.call(label);
+				const reset = settle(
+					scope === 'global'
+						? harness.buffer.withGlobalResetBarrier(clear)
+						: harness.buffer.withSessionResetBarrier(A, clear)
+				);
+				await settleTurns();
+				harness.held.set('wait-a:t1', second);
+				first.resolve();
+
+				// When: an explicit drain sends the retained write again before the clear starts
+				for (let turn = 0; turn < microtasks; turn += 1) await Promise.resolve();
+				const again = settle(drain(harness.buffer));
+				await settleTurns();
+				second.resolve();
+				await settleTurns();
+				for (const delay of harness.delays) delay.resolve();
+
+				// Then: nothing runs beside the clear and nothing of A follows it
+				expect(await reset).toEqual({ status: 'fulfilled' });
+				await Promise.all([draining, again]);
+				expect(harness.inFlight.most).toBe(1);
+				expect(harness.calls.at(-1)).toBe(label);
+				expect(harness.buffer.pendingThoughtCount).toBe(0);
+			}
+		}
+	);
+	it('ends every wait for a global reset and starts none until it is over', async () => {
+		// Given
+		const harness = createRetryHarness();
+		for (const [sessionId, n] of [
+			[A, 1],
+			[B, 2],
+		] as const) {
+			harness.failures.set(`${sessionId}:t${n}`, 9);
+			acceptThought(harness, sessionId, n);
+		}
+		const draining = settle(drain(harness.buffer));
+		await settleTurns();
+		const callsAtClear: string[][] = [];
+
+		// When
+		await harness.buffer.withGlobalResetBarrier(async () => {
+			callsAtClear.push([...harness.calls]);
+		});
+		await draining;
+		for (const delay of harness.delays) delay.resolve();
+		await settle(drain(harness.buffer));
+
+		// Then
+		expect(callsAtClear).toEqual([harness.calls]);
+		expect(harness.buffer.pendingThoughtCount).toBe(0);
+	});
+
+	it('retries a retained failure at once when an explicit drain joins during a wait', async () => {
+		// Given: B's write is retained as failed, then a background drain waits for A's retry
+		const harness = createRetryHarness({ flushInterval: 1_000, clock: { now: () => 0 } });
+		harness.failures.set('wait-b:t1', 4);
+		acceptThought(harness, B, 1);
+		const failing = settle(drain(harness.buffer));
+		for (const attempt of [0, 1, 2]) {
+			await settleTurns();
+			harness.delays[attempt]?.resolve();
+		}
+		await failing;
+		harness.failures.set('wait-a:t2', 1);
+		acceptThought(harness, A, 2);
+		harness.buffer.startFlushTimer();
+		await vi.advanceTimersByTimeAsync(1_000);
+		await settleTurns();
+		const callsInBackground = harness.calls.slice(4);
+
+		// When
+		const joined = settle(drain(harness.buffer));
+		await settleTurns();
+		const callsAfterJoin = harness.calls.slice(4);
+		harness.delays[3]?.resolve();
+
+		// Then
+		expect(await joined).toEqual({ status: 'fulfilled' });
+		expect(callsInBackground).toEqual(['wait-a:t2!']);
+		expect(callsAfterJoin).toEqual(['wait-a:t2!', 'wait-b:t1']);
+		expect(harness.calls.slice(4)).toEqual(['wait-a:t2!', 'wait-b:t1', 'wait-a:t2']);
+	});
+	it('makes an eviction wait for the pending retry', async () => {
+		// Given
+		const harness = createRetryHarness();
+		harness.failures.set('wait-a:t1', 1);
+		acceptThought(harness, A, 1);
+		const draining = settle(drain(harness.buffer));
+		await settleTurns();
+
+		// When
+		const evicted = vi.fn(async () => undefined);
+		const eviction = settle(harness.buffer.withSessionEvictionBarrier(A, evicted));
+		await settleTurns();
+		const evictedDuringWait = evicted.mock.calls.length;
+		harness.delays[0]?.resolve();
+
+		// Then
+		expect(await eviction).toEqual({ status: 'fulfilled' });
+		expect(await draining).toEqual({ status: 'fulfilled' });
+		expect(evictedDuringWait).toBe(0);
+		expect(harness.calls).toEqual(['wait-a:t1!', 'wait-a:t1']);
+	});
+
+	it('ends the wait with its own cause when another write stalls', async () => {
+		// Given
+		const harness = createRetryHarness({ writeTimeout: 50 });
+		harness.failures.set('wait-a:t1', 1);
+		harness.held.set('wait-b:t2', createDeferred());
+		acceptThought(harness, A, 1);
+		acceptThought(harness, B, 2);
+		const draining = settle(drain(harness.buffer));
+		await settleTurns();
+
+		// When
+		await vi.advanceTimersByTimeAsync(50);
+
+		// Then: A's retry delay has not ended
+		expect(await draining).toMatchObject({
+			reason: {
+				failures: [
+					{ sessionId: A, attempts: 1, cause: { message: 'wait-a:t1 attempt 1' } },
+					{ sessionId: B, attempts: 1, cause: { name: 'PersistenceWriteTimeoutError' } },
+				],
+			},
+		});
+		expect(harness.calls).toEqual(['wait-a:t1!', 'wait-b:t2']);
+	});
+
+	it('closes a faulted generation only after every other write has ended', async () => {
+		// Given: A and C wait for a retry, and A's scheduler breaks while B is being written
+		const fault = Promise.withResolvers<void>();
+		const waits = [fault.promise, createDeferred().promise];
+		const harness = createRetryHarness({ delay: () => waits.shift() ?? Promise.resolve() });
+		const gate = createDeferred();
+		harness.failures.set('wait-a:t1', 1);
+		harness.failures.set('wait-c:t2', 1);
+		harness.held.set('wait-b:t3', gate);
+		acceptThought(harness, A, 1);
+		acceptThought(harness, C, 2);
+		acceptThought(harness, B, 3);
+		const draining = drain(harness.buffer);
+		const settled = settlementProbe(draining);
+		await settleTurns();
+
+		// When
+		fault.reject(new CoordinatorFault());
+		await settleTurns();
+		const settledDuringCall = settled();
+		gate.resolve();
+
+		// Then: A was never decided, C is kept as failed, and the next drain sends both
+		expect(settledDuringCall).toBe(false);
+		await expect(draining).rejects.toBeInstanceOf(CoordinatorFault);
+		expect(retained(harness, A)).toEqual([]);
+		expect(retained(harness, C)).toMatchObject([
+			{ attempts: 1, cause: { message: 'wait-c:t2 attempt 2' } },
+		]);
+		await expect(drain(harness.buffer)).resolves.toBeUndefined();
+		expect(harness.calls).toEqual([
+			'wait-a:t1!',
+			'wait-c:t2!',
+			'wait-b:t3',
+			'wait-a:t1',
+			'wait-c:t2',
+		]);
+		expect(harness.inFlight.most).toBe(1);
 	});
 });

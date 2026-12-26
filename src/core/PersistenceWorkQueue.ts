@@ -98,7 +98,8 @@ function snapshotCoordinate(work: PersistenceWork): string | undefined {
  * their stable coordinate and use versioned compare-and-set acknowledgement.
  * Generation state remains caller-owned in a `Set` passed to selection methods.
  * A retained thought or backtrack failure holds every entry its session accepted after it,
- * of every kind, until that write succeeds or the session is discarded.
+ * of every kind, until that write succeeds or the session is discarded. While a write waits for
+ * its next attempt, {@link beginRetryWait} holds every entry of its session, of every kind.
  *
  * Entries are indexed by token and by session, so a question about one session reads only that
  * session's entries. For a selection across sessions, `_ready` lists by accepted order the oldest
@@ -127,6 +128,8 @@ export class PersistenceWorkQueue {
 	private readonly _passedOver = new Set<QueueEntry>();
 	/** Whether `_selection` already moved every retained failure to `_ready`. */
 	private _backoffWaived = false;
+	/** Sessions with a write between two attempts: none of their entries may be selected. */
+	private readonly _retryWaiting = new Set<SessionId>();
 	private _pendingThoughts = 0;
 	private _retainedFailures = 0;
 	private readonly _thoughtIdentities = new Map<SessionId, Map<ThoughtId, number>>();
@@ -338,6 +341,22 @@ export class PersistenceWorkQueue {
 		selectedTokens.add(entry.work.token);
 		if (sessionId === undefined) this._passOverReady();
 		return entry.work;
+	}
+
+	/**
+	 * Holds a whole session while one of its writes is between two attempts. The hold outlives the
+	 * entry of a snapshot that is replaced meanwhile, so the replacement waits as well.
+	 */
+	public beginRetryWait(sessionId: SessionId): void {
+		this._retryWaiting.add(sessionId);
+	}
+
+	/** Offers the session's entries again once that write is finished. */
+	public endRetryWait(sessionId: SessionId): void {
+		const session = this._sessions.get(sessionId);
+		if (!this._retryWaiting.delete(sessionId) || session === undefined) return;
+		for (const entry of session.failed) this._list(entry, 'ready');
+		this._listOldestFresh(session);
 	}
 
 	/**
@@ -696,7 +715,7 @@ export class PersistenceWorkQueue {
 		now: number
 	): QueueEntry | undefined {
 		const session = this._sessions.get(sessionId);
-		if (session === undefined) return undefined;
+		if (session === undefined || this._retryWaiting.has(sessionId)) return undefined;
 		let oldest: QueueEntry | undefined;
 		for (const entry of session.fresh) {
 			if (this._isHeld(entry, session)) break;
@@ -745,7 +764,7 @@ export class PersistenceWorkQueue {
 				this._passOverReady();
 				continue;
 			}
-			const held = this._isHeld(entry, session);
+			const held = this._retryWaiting.has(entry.work.sessionId) || this._isHeld(entry, session);
 			if (!held && this._modeAllows(mode, entry, now)) return entry;
 			this._takeReady();
 			if (!held) this._list(entry, 'backoff');

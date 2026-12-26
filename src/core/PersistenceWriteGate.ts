@@ -111,13 +111,21 @@ export class PersistenceWriteGate {
 		this._clearsInFlight += 1;
 		return () => {
 			this._clearsInFlight -= 1;
-			if (this._clearsInFlight > 0 || this._clearsSettled === null) return;
-			this._clearsSettled.resolve();
-			this._clearsSettled = null;
+			if (this._clearsInFlight === 0) this.recheckClears();
 		};
 	}
 
-	/** @returns A promise that resolves once no reset clear is in flight. */
+	/** Makes everyone who waits in {@link clearsSettled} check again, in the order they came. */
+	public recheckClears(): void {
+		const waiters = this._clearsSettled;
+		this._clearsSettled = null;
+		waiters?.resolve();
+	}
+
+	/**
+	 * @returns A promise that resolves once no reset clear is in flight, or earlier when
+	 * {@link recheckClears} was called; callers check `clearInFlight` again.
+	 */
 	public clearsSettled(): Promise<void> {
 		if (!this.clearInFlight) return Promise.resolve();
 		this._clearsSettled ??= Promise.withResolvers<void>();
