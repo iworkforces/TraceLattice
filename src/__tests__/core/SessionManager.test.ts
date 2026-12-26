@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { asSessionId, type SessionId } from '../../contracts/ids.js';
 import { SessionManager, type SessionLike } from '../../core/SessionManager.js';
-import type { Logger } from '../../logger/StructuredLogger.js';
+import { StructuredLogger, type Logger } from '../../logger/StructuredLogger.js';
 import { hideHostSettings } from '../helpers/factories.js';
 
 interface TestSession extends SessionLike {
@@ -407,6 +407,30 @@ describe('SessionManager TTL candidates and timer', () => {
 		// Then
 		expect(logger.error).toHaveBeenCalledWith('Session cleanup failed', { error: failure });
 		manager.stopCleanupTimer();
+	});
+
+	it('writes why the cleanup failed through the real logger', async () => {
+		// Given
+		const output = vi.spyOn(console, 'error').mockImplementation(() => {});
+		const manager = makeManager({ logger: new StructuredLogger({ level: 'info', pretty: false }) });
+		const sessions = new Map<SessionId, TestSession>([[asSessionId('stale'), session('stale', 0)]]);
+		const failure = Object.assign(new Error('snapshot rename failed'), { code: 'ENOSPC' });
+		manager.startCleanupTimer(sessions, eligible, async () => Promise.reject(failure));
+
+		// When
+		await vi.advanceTimersByTimeAsync(100);
+		manager.stopCleanupTimer();
+
+		// Then
+		expect(output).toHaveBeenCalledOnce();
+		expect(JSON.parse(String(output.mock.calls[0]?.[0]))).toMatchObject({
+			level: 'error',
+			message: 'Session cleanup failed',
+			meta: {
+				error: { name: 'Error', message: 'snapshot rename failed', code: 'ENOSPC' },
+			},
+		});
+		output.mockRestore();
 	});
 });
 

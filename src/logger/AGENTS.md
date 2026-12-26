@@ -12,6 +12,7 @@ Structured logging to **stderr**. **Never write stdout** — MCP owns it.
 ```
 logger/
 ├── StructuredLogger.ts  # Logger interface + StructuredLogger
+├── LogValue.ts          # toLogValue(): copies metadata for JSON.stringify (errors, circular values)
 └── NullLogger.ts        # no-op (tests / fallbacks)
 ```
 
@@ -39,4 +40,5 @@ Depend on the `Logger` interface, not `StructuredLogger`. DI key is `Logger`.
 - Every line auto-injects `getRequestId()` from ALS (`RequestContext`) when a request is active.
 - `NullLogger` implements the same surface, including `createChild`.
 - Watcher no-op loggers omit `createChild` — keep them local, do not widen `Logger` for that.
+- Pass the `Error` itself in `meta` (`{ error }`); the logger writes name, message, code, cause and inner errors, and stacks only at level `debug`. Metadata never makes a call throw. Plain JSON metadata must stay byte-identical to `JSON.stringify`.
 - Child inherits parent level + pretty; `setLevel` on a child is independent.

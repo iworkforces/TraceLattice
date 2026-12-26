@@ -9,6 +9,7 @@
  */
 
 import { getRequestId } from '../context/RequestContext.js';
+import { toLogValue } from './LogValue.js';
 
 /**
  * Log level severity ordering.
@@ -151,6 +152,9 @@ export interface LoggerOptions {
  *
  * Only messages at or above the configured level will be output.
  *
+ * Errors anywhere in the metadata are written with their name, message, code, cause and inner
+ * errors, and with their stack when the logger's level is `debug`. Metadata never makes a call throw.
+ *
  * **Output Formats:**
  * - Pretty (default): `[timestamp] [LEVEL] [context] message {meta}`
  * - JSON: `{"level":"info","message":"...","timestamp":"...","context":"...","meta":{...}}`
@@ -233,18 +237,28 @@ export class StructuredLogger {
 	}
 
 	/**
-	 * Formats a log entry for output.
+	 * Formats a log entry for output. Never throws: if the metadata cannot be written, the line
+	 * goes out without it.
 	 * @param entry - The log entry to format
 	 * @returns Formatted string representation
 	 * @private
 	 */
 	private format(entry: LogEntry): string {
+		try {
+			return this.render(entry);
+		} catch {
+			return this.render({ ...entry, meta: undefined });
+		}
+	}
+
+	private render(entry: LogEntry): string {
+		const includeStacks = this._level === 'debug';
 		if (this._pretty) {
-			const metaStr = entry.meta ? ` ${JSON.stringify(entry.meta)}` : '';
+			const metaStr = entry.meta ? ` ${JSON.stringify(toLogValue(entry.meta, includeStacks))}` : '';
 			const requestIdStr = entry.requestId ? ` [${entry.requestId}]` : '';
 			return `[${entry.timestamp}] [${entry.level.toUpperCase()}]${entry.context ? ` [${entry.context}]` : ''}${requestIdStr} ${entry.message}${metaStr}`;
 		}
-		return JSON.stringify(entry);
+		return JSON.stringify(toLogValue(entry, includeStacks));
 	}
 
 	/**
