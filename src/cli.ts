@@ -202,7 +202,7 @@ function registerShutdownSignals(
 		exit: async (code) => {
 			await flushBeforeExit(lifecycle);
 			if (code === 0) process.exit(0);
-			exitAfterFailedShutdown();
+			exitWithFailure();
 		},
 	});
 	const requestShutdown = (): void => {
@@ -244,16 +244,21 @@ function failureMetadata(error: unknown): Record<string, unknown> {
 }
 
 /**
- * Ends the process after a failed shutdown, also while a disk read hangs. On Node, `process.exit()`
- * waits for the threads of such reads, so the process is replaced by one that only exits. Bun does
- * not wait for them, and Windows cannot replace a process.
+ * Ends the process with code 1, also while a disk read hangs. On Node, `process.exit()` waits for
+ * the threads of such reads, so the process is replaced by one that only exits. Bun does not wait
+ * for them, and Windows cannot replace a process.
  */
-function exitAfterFailedShutdown(): never {
+function exitWithFailure(): never {
 	const canReplaceProcess = process.versions.bun === undefined && process.platform !== 'win32';
 	if (canReplaceProcess && process.execve !== undefined) {
 		// The preloads and flags of this process must not run again.
 		const env = { ...process.env, NODE_OPTIONS: '' };
-		process.execve(process.execPath, [process.execPath, '--eval', 'process.exit(1)'], env);
+		try {
+			process.execve(process.execPath, [process.execPath, '--eval', 'process.exit(1)'], env);
+		} catch {
+			// Refused, for example under `--permission`. The failure that ends the process is already
+			// reported, and a plain exit is enough unless a read hangs.
+		}
 	}
 	process.exit(1);
 }
@@ -268,6 +273,6 @@ async function exitAfterStartupFailure(error: unknown, lifecycle: CliLifecycle):
 	await flushBeforeExit(lifecycle);
 	createStartupLogger().error('Fatal error running server', failureMetadata(error));
 	await flushBeforeExit(lifecycle);
-	process.exit(1);
+	exitWithFailure();
 }
 void main();

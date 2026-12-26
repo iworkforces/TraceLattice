@@ -315,6 +315,35 @@ describe('built CLI signalled while it restores', () => {
 		await held.abandon();
 		await expectExit(await held.restart(), 0);
 	});
+
+	it('exits with code 1 when the lock cannot be released after a failed start', async () => {
+		const held = await startHeldRestore({
+			TRACELATTICE_SHUTDOWN_DEADLINE_MS: '400',
+			TRACELATTICE_TRANSPORT_TYPE: 'unknown',
+		});
+		const marker = join(held.lockPath, 'owner.json');
+		await rm(marker);
+		await run('mkfifo', [marker]);
+
+		await held.release();
+
+		await expectExit(held.running, 1);
+		expect(countOf(held.running.stderr(), 'Fatal error running server')).toBe(1);
+		expect(held.running.stdout()).toBe('');
+	});
+
+	it('exits with code 1 when Node may not replace the process', async () => {
+		const { env } = await cliEnvironment();
+		const running = spawnCli({
+			...env,
+			TRACELATTICE_TRANSPORT_TYPE: 'unknown',
+			NODE_OPTIONS: '--permission --allow-fs-read=* --allow-fs-write=*',
+		});
+
+		await expectExit(running, 1);
+		expect(countOf(running.stderr(), 'Fatal error running server')).toBe(1);
+		expect(running.stderr()).not.toContain('ERR_ACCESS_DENIED');
+	});
 });
 describe('built CLI transport retention', () => {
 	it('rejects a second session at capacity', async () => {
