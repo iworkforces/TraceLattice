@@ -156,6 +156,7 @@ describe('File v2 compatibility boundary', () => {
 			continuation_token: 'continuation-full',
 			decomposition_children: ['child-a', 'child-b'],
 			backtrack_target: 2,
+			backtrack_target_id: 'thought-two',
 			retracted: true,
 			register_branch_id: 'branch-future',
 		} as const;
@@ -166,6 +167,30 @@ describe('File v2 compatibility boundary', () => {
 		// Then
 		expect(parsed).toEqual(fullyPopulatedThought);
 	});
+
+	it.each([{ value: '' }, { value: 7 }, { value: null }])(
+		'rejects a persisted backtrack whose target id is $value',
+		({ value }) => {
+			// Given
+			const thought = {
+				...persistedThought('back', TEST_SESSION_ID),
+				thought_type: 'backtrack',
+				backtrack_target: 1,
+				backtrack_target_id: value,
+			};
+			const snapshot = {
+				...EMPTY_FILE_V2_SNAPSHOT,
+				thoughts: [{ sessionId: TEST_SESSION_ID, thoughts: [thought] }],
+			};
+
+			// When / Then
+			const refused = expect.objectContaining({ code: 'PERSISTENCE_COMPATIBILITY' });
+			expect(() => parseThoughtData(thought, SNAPSHOT_SOURCE_PATH)).toThrow(refused);
+			expect(() => parseFileSnapshotV2(JSON.stringify(snapshot), SNAPSHOT_SOURCE_PATH)).toThrow(
+				refused
+			);
+		}
+	);
 
 	it('accepts a minimal persisted thought with an explicit session identity', () => {
 		// Given

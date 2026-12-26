@@ -634,10 +634,16 @@ export class HistoryManager implements IHistoryManager {
 			assertBranchNamed(registerBranchId);
 			assertBranchUnused(this._sessions.get(sessionId), registerBranchId);
 		}
-		const dueLists = this._sessions.get(sessionId)?.lists.dueOn(thought, this._sharedHistorySize);
+		// Only admission names the target of a backtrack, so a value of the caller does not count.
+		const targetId = resolvedReferences.backtrackTargetThoughtId;
+		delete thought.backtrack_target_id;
+		const added: Partial<ThoughtData> = {
+			...this._sessions.get(sessionId)?.lists.dueOn(thought, this._sharedHistorySize),
+			...(targetId === undefined ? {} : { backtrack_target_id: targetId }),
+		};
 		// Copying can fail on the thought's own values, so it comes before any change.
 		const queuedThought =
-			this._persistenceBuffer?.prepareThought({ ...thought, ...dueLists }) ?? thought;
+			this._persistenceBuffer?.prepareThought({ ...thought, ...added }) ?? thought;
 		const session = this._getOrCreateSession(sessionId, owner);
 		// Nothing below refuses the thought, so its branch can be registered and evict another one.
 		const droppedIds = new Set<ThoughtId>();
@@ -651,7 +657,7 @@ export class HistoryManager implements IHistoryManager {
 			'Total thought requests added to history'
 		);
 
-		Object.assign(thought, dueLists);
+		Object.assign(thought, added);
 		session.lists.record(thought);
 		session.thought_history.push(thought);
 		this._referenceIndex.add(sessionId, thought);
@@ -659,9 +665,7 @@ export class HistoryManager implements IHistoryManager {
 
 		// Logical retraction: when a backtrack thought is added, mark its target
 		// as retracted (append-only — target remains in history).
-		if (resolvedReferences.backtrackTargetThoughtId !== undefined) {
-			this._applyRetraction(sessionId, session, resolvedReferences.backtrackTargetThoughtId);
-		}
+		if (targetId !== undefined) this._applyRetraction(sessionId, session, targetId);
 
 		if (thought.branch_from_thought && thought.branch_id) {
 			this._addToSessionBranch(sessionId, session, thought.branch_id, thought);
@@ -683,14 +687,7 @@ export class HistoryManager implements IHistoryManager {
 		});
 		this._enforceRetention(sessionId, session, thought.branch_id, droppedIds);
 		const prunedEdges = this._releaseUnretained(sessionId, session, droppedIds);
-		this._bufferRetainedState(
-			sessionId,
-			session,
-			queuedThought,
-			edgeAdded,
-			prunedEdges,
-			resolvedReferences.backtrackTargetThoughtId
-		);
+		this._bufferRetainedState(sessionId, session, queuedThought, edgeAdded, prunedEdges, targetId);
 	}
 
 	private _resolveAdmissionReferences(

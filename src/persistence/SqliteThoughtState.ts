@@ -2,18 +2,20 @@ import { isDeepStrictEqual } from 'node:util';
 import type { BranchId } from '../contracts/ids.js';
 import type { ThoughtData } from '../core/thought.js';
 import { PersistenceCorruptionError } from '../errors.js';
+import { copyNamingTarget } from '../core/PersistenceScope.js';
 import type { PersistedBranchSnapshot, StagedThoughtState } from '../core/BacktrackPersistence.js';
 import { decodeThoughtRow } from './SqlitePayload.js';
 
-type StoredThought = { readonly thought: ThoughtData; collections: number };
+type StoredThought = { thought: ThoughtData; collections: number };
 
 /**
  * The validated thoughts of one session, in the form a read of its rows returns.
  *
  * `SqlitePersistence` keeps this between saves so that a save finds the thoughts that share an id
  * with its own by lookup instead of decoding every row. Ids are unique within the history and
- * within each branch, and copies of one id are equal, so one of them stands for all. The methods
- * that change the state describe rows that are already committed.
+ * within each branch, and copies of one id are equal, so one of them stands for all. A copy that
+ * names the target of its backtrack stands for those that lack it. The methods that change the
+ * state describe rows that are already committed.
  */
 export class SqliteThoughtState {
 	private readonly _history: ThoughtData[];
@@ -123,8 +125,12 @@ export class SqliteThoughtState {
 	private _add(thoughts: readonly ThoughtData[]): void {
 		for (const thought of thoughts) {
 			const stored = this._stored.get(thought.id);
-			if (stored === undefined) this._stored.set(thought.id, { thought, collections: 1 });
-			else stored.collections++;
+			if (stored === undefined) {
+				this._stored.set(thought.id, { thought, collections: 1 });
+			} else {
+				stored.collections++;
+				stored.thought = copyNamingTarget(stored.thought, thought);
+			}
 		}
 	}
 

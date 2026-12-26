@@ -149,6 +149,10 @@ const _schemaSessionIsRequired: _SchemaSessionIsRequired = true;
 void _thoughtSessionIsRequired;
 void _schemaSessionIsRequired;
 
+type _BacktrackTargetIsStoredOnly = 'backtrack_target_id' extends keyof SchemaOutput ? false : true;
+const _backtrackTargetIsStoredOnly: _BacktrackTargetIsStoredOnly = true;
+void _backtrackTargetIsStoredOnly;
+
 // ─── 4. DI ServiceRegistry key coverage ────────────────────────────────────
 //
 // Every service key resolved by `lib.ts` (and subsystem registrations) must

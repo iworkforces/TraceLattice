@@ -23,6 +23,7 @@ const BranchIdStringSchema = v.pipe(v.string(), v.regex(/^[A-Za-z0-9_-]{1,50}$/)
 const PersistedThoughtV2Schema = v.object({
 	...SequentialThinkingSchema.entries,
 	retracted: v.optional(v.boolean()),
+	backtrack_target_id: v.optional(v.pipe(v.string(), v.nonEmpty())),
 });
 const ThoughtSessionV2Schema = v.strictObject({
 	sessionId: SessionIdStringSchema,

@@ -182,6 +182,55 @@ describe.each(fixtures)('$name atomic retraction persistence', ({ create }) => {
 			await fixture.cleanup();
 		}
 	});
+
+	it('keeps the id of its target with every copy of a backtrack', async () => {
+		const fixture = await create();
+		try {
+			const named = { ...backtrack('named'), backtrack_target_id: asThoughtId('target-id') };
+			await fixture.backend.saveThoughtForSession(sessionId, target());
+			await fixture.backend.saveBacktrackForSession(sessionId, named, asThoughtId('target-id'));
+			await fixture.backend.saveBranchForSession(sessionId, branchId, [named]);
+			const second = { ...backtrack('second', 3), backtrack_target: 2 };
+			await fixture.backend.saveBacktrackForSession(sessionId, second, asThoughtId('named'));
+
+			const reopened = await fixture.reopen();
+
+			const expected = { ...named, retracted: true };
+			expect(await reopened.loadHistoryForSession(sessionId)).toContainEqual(expected);
+			expect(await reopened.loadBranchForSession(sessionId, branchId)).toEqual([expected]);
+		} finally {
+			await fixture.cleanup();
+		}
+	});
+
+	it('accepts copies of a backtrack of which one lacks the id, but not two different ids', async () => {
+		const fixture = await create();
+		try {
+			const other = asBranchId('other-branch');
+			const plain = backtrack('back-out');
+			const naming = (id: string) => ({ ...plain, backtrack_target_id: asThoughtId(id) });
+			await fixture.backend.saveThoughtForSession(sessionId, target());
+			await fixture.backend.saveBacktrackForSession(sessionId, plain, asThoughtId('target-id'));
+
+			await fixture.backend.saveBranchForSession(sessionId, branchId, [naming('target-id')]);
+			await fixture.backend.saveBranchForSession(sessionId, other, [plain]);
+			await expect(
+				fixture.backend.saveBranchForSession(sessionId, asBranchId('third-branch'), [
+					naming('namesake'),
+				])
+			).rejects.toMatchObject({ code: 'PERSISTENCE_COMPATIBILITY' });
+
+			const restarted = new HistoryManager({ persistence: await fixture.reopen() });
+			await restarted.loadFromPersistence();
+			expect(restarted.getHistory(sessionId)).toMatchObject([
+				{ id: 'target-id', retracted: true },
+				{ id: 'back-out' },
+			]);
+			await restarted.shutdown();
+		} finally {
+			await fixture.cleanup();
+		}
+	});
 });
 
 describe.each(fixtures)(
@@ -195,7 +244,7 @@ describe.each(fixtures)(
 
 		function manage(
 			persistence: PersistenceBackend,
-			limits: { readonly maxHistorySize?: number } = {}
+			limits: { readonly maxHistorySize?: number; readonly maxBranches?: number } = {}
 		): HistoryManager {
 			const manager = new HistoryManager({
 				persistence,
@@ -343,6 +392,49 @@ describe.each(fixtures)(
 					expect(marks(branchId)).toEqual([['first-two', true]]);
 					expect(marks(reuse)).toEqual([['second-two', false]]);
 					await restarted.shutdown();
+				} finally {
+					await fixture.cleanup();
+				}
+			}
+		);
+
+		it.each([
+			{ others: 1, before: 'would have been retracted in its place' },
+			{ others: 2, before: 'would have stopped the start' },
+		])(
+			'retracts nothing when the target left storage and $others other thoughts have its number',
+			async ({ others }) => {
+				// Given: storage keeps thoughts that the smaller live history has dropped
+				const fixture = await create(others + 4);
+				try {
+					const live = manage(fixture.backend, { maxHistorySize: 1, maxBranches: 1 });
+					const add = (id: string, number: number, fields: Partial<ThoughtData> = {}) =>
+						live.addThought(
+							createTestThought({ id, session_id: sessionId, thought_number: number, ...fields })
+						);
+					add('one', 1);
+					add('target', 3, { branch_id: branchId, branch_from_thought: 1 });
+					for (let index = 0; index < others; index++) add(`namesake-${index}`, 3);
+					add('four', 4);
+					add('back-out', 5, { thought_type: 'backtrack', backtrack_target: 3 });
+					expect(live.getBranch(branchId, sessionId)).toMatchObject([
+						{ id: 'target', retracted: true },
+					]);
+					add('six', 6, { branch_id: asBranchId('next-branch'), branch_from_thought: 5 });
+					add('seven', 7);
+					await live.shutdown();
+
+					// When
+					const restarted = manage(await fixture.reopen());
+					await restarted.loadFromPersistence();
+
+					// Then
+					const history = restarted.getHistory(sessionId);
+					expect(history).toHaveLength(others + 4);
+					expect(history.filter(({ retracted }) => retracted)).toEqual([]);
+					expect(history.find(({ id }) => id === 'back-out')).toMatchObject({
+						backtrack_target_id: 'target',
+					});
 				} finally {
 					await fixture.cleanup();
 				}

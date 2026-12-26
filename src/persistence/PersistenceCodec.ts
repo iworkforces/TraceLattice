@@ -100,13 +100,22 @@ function parseStepRecommendation(
 	};
 }
 
+/** Reads a stored field that is not part of the tool input. */
+function storedField(raw: unknown, field: 'retracted' | 'backtrack_target_id'): unknown {
+	return typeof raw === 'object' && raw !== null ? Reflect.get(raw, field) : undefined;
+}
+
 export function parseThoughtData(raw: unknown, sourcePath: string): ThoughtData {
-	const retracted =
-		typeof raw === 'object' && raw !== null && 'retracted' in raw
-			? Reflect.get(raw, 'retracted')
-			: undefined;
+	const retracted = storedField(raw, 'retracted');
 	if (retracted !== undefined && typeof retracted !== 'boolean') {
 		throw new PersistenceCompatibilityError(sourcePath, 'thought retracted flag is not boolean');
+	}
+	const targetId = storedField(raw, 'backtrack_target_id');
+	if (targetId !== undefined && (typeof targetId !== 'string' || targetId.length === 0)) {
+		throw new PersistenceCompatibilityError(
+			sourcePath,
+			'backtrack target thought id is not a non-empty string'
+		);
 	}
 	const parsed = v.parse(SequentialThinkingSchema, raw);
 	const {
@@ -141,6 +150,7 @@ export function parseThoughtData(raw: unknown, sourcePath: string): ThoughtData 
 					previous_steps: previous_steps.map((step) => parseStepRecommendation(step, sourcePath)),
 				}),
 		...(retracted === undefined ? {} : { retracted }),
+		...(targetId === undefined ? {} : { backtrack_target_id: asThoughtId(targetId) }),
 	};
 }
 

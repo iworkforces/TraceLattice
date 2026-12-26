@@ -141,13 +141,28 @@ type ThoughtRow = {
 	readonly number: number;
 	/** Number of the thought a backtrack names. */
 	readonly target: number | undefined;
+	/** Id of that thought. Backtracks that were stored before 2.5.0 lack it. */
+	readonly targetId: ThoughtId | undefined;
 };
 
-function toRows(thoughts: readonly ThoughtData[]): ThoughtRow[] {
+/** Target ids by backtrack. An older version can have dropped the id from some of the copies. */
+function namedTargets(thoughts: readonly ThoughtData[]): ReadonlyMap<ThoughtId, ThoughtId> {
+	const targets = new Map<ThoughtId, ThoughtId>();
+	for (const { id, backtrack_target_id: targetId } of thoughts) {
+		if (id !== undefined && targetId !== undefined) targets.set(id, targetId);
+	}
+	return targets;
+}
+
+function toRows(
+	thoughts: readonly ThoughtData[],
+	targetIds: ReadonlyMap<ThoughtId, ThoughtId>
+): ThoughtRow[] {
 	return thoughts.flatMap((thought) => {
 		const { id, thought_number: number, thought_type: type, backtrack_target: target } = thought;
 		if (id === undefined) return [];
-		return [{ id, number, target: type === 'backtrack' ? target : undefined }];
+		if (type !== 'backtrack') return [{ id, number, target: undefined, targetId: undefined }];
+		return [{ id, number, target, targetId: targetIds.get(id) }];
 	});
 }
 
@@ -167,16 +182,22 @@ class EarlierRows {
 	}
 
 	/**
-	 * The thought a backtrack names, or nothing if none is left or its mark is already stored.
+	 * The thought a backtrack retracts, or nothing if it is gone or its mark is already stored.
 	 *
 	 * Live state can have dropped a thought that storage still holds, so several thoughts can carry
-	 * the number. The backtrack was then saved together with the mark of its target, and a marked
-	 * one among them shows that. Without any mark the target cannot be told apart.
+	 * the number. The stored id tells them apart. It counts only for an earlier thought, because a
+	 * client can use an id again once every stored copy of its first thought is gone.
+	 *
+	 * A backtrack without the id was saved together with the mark of its target, and a marked
+	 * thought among them shows that. Without any mark the target cannot be told apart.
 	 */
 	targetOf(backtrack: ThoughtRow, sessionId: SessionId): ThoughtId | undefined {
 		if (backtrack.target === undefined) return undefined;
 		const namesakes = this._byNumber.get(backtrack.target);
-		if (namesakes === undefined || namesakes.hasMarked) return undefined;
+		if (namesakes === undefined) return undefined;
+		const { targetId } = backtrack;
+		if (targetId !== undefined) return namesakes.ids.has(targetId) ? targetId : undefined;
+		if (namesakes.hasMarked) return undefined;
 		const [target, ...others] = namesakes.ids;
 		if (others.length === 0) return target;
 		throw new PersistenceCompatibilityError(
@@ -199,8 +220,10 @@ function resolveRetractedTargets(
 	history: readonly ThoughtData[],
 	branches: readonly PersistedBranchSnapshot[]
 ): ReadonlySet<ThoughtId> {
-	// A mark on one stored copy counts for all copies of that thought.
-	const marked = retractedIds([...history, ...branches.flatMap(({ thoughts }) => thoughts)]);
+	const copies = [...history, ...branches.flatMap(({ thoughts }) => thoughts)];
+	// A mark or a target id on one stored copy counts for all copies of that thought.
+	const marked = retractedIds(copies);
+	const targetIds = namedTargets(copies);
 	const targets = new Set(marked);
 	const admitInOrder = (rows: readonly ThoughtRow[], earlier: EarlierRows): void => {
 		for (const row of rows) {
@@ -210,11 +233,11 @@ function resolveRetractedTargets(
 		}
 	};
 
-	const historyRows = toRows(history);
+	const historyRows = toRows(history, targetIds);
 	const historyIds = new Set(historyRows.map(({ id }) => id));
 	const beforeHistory = new EarlierRows(marked);
 	for (const { thoughts } of branches) {
-		const branchOnly = toRows(thoughts).filter(({ id }) => !historyIds.has(id));
+		const branchOnly = toRows(thoughts, targetIds).filter(({ id }) => !historyIds.has(id));
 		admitInOrder(branchOnly, new EarlierRows(marked));
 		for (const row of branchOnly) beforeHistory.add(row);
 	}
@@ -226,8 +249,8 @@ function resolveRetractedTargets(
  * Reapplies retained backtracks to restored copies in memory, resolving each target the way
  * admission did: only thoughts admitted before the backtrack are candidates.
  *
- * @throws {PersistenceCompatibilityError} If two earlier thoughts share the target number and none
- *   of them is marked as retracted.
+ * @throws {PersistenceCompatibilityError} If a backtrack was stored without the id of its target,
+ *   two earlier thoughts share the target number and none of them is marked as retracted.
  */
 export function repairRetainedBacktracks(
 	sessionId: SessionId,
