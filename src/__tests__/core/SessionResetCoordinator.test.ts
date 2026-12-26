@@ -946,6 +946,34 @@ describe('reset slot held across the delete', () => {
 		}
 	);
 
+	it('refuses a branch for a missing session that already has work in flight', async () => {
+		// Given
+		const harness = slotHarness();
+		const { history, lifecycle, backend } = harness;
+		const starting = asSessionId('starting');
+		const clear = holdClear(backend);
+		const resetting = owned('alice', () => history.resetSession(ABSENT));
+		await clear.started;
+		holdWork(lifecycle, starting);
+
+		// When
+		const direct = thrownBy(() =>
+			owned('alice', () => history.registerBranch(starting, asBranchId('named')))
+		);
+		const processing = await owned('alice', () =>
+			harness.processor.process(
+				request(starting, { register_branch_id: 'named' } as Partial<ThoughtData>)
+			)
+		);
+		clear.finish();
+
+		// Then
+		await expect(resetting).resolves.toBeUndefined();
+		expect(direct).toEqual(refused);
+		expect(responseBody(processing)).toEqual(refused);
+		expect(history.getSessionIds()).toEqual([ABSENT]);
+	});
+
 	it('lets a session work during the delete while another one can still be evicted', async () => {
 		// Given
 		const { history, backend } = slotHarness({ maxSessionsPerOwner: 2 });

@@ -31,6 +31,7 @@ import { OutcomeRecorder } from '../core/reasoning/OutcomeRecorder.js';
 import { InMemorySuspensionStore } from '../core/tools/InMemorySuspensionStore.js';
 import { DEFAULT_FLAGS } from '../contracts/features.js';
 import { PersistenceDrainError } from '../core/PersistenceBufferErrors.js';
+import { MemoryPersistence } from '../persistence/MemoryPersistence.js';
 import { StallingPersistence } from './helpers/StallingPersistence.js';
 import { eventLoopTurns, useFakeTimers, useRealTimers } from './helpers/timers.js';
 
@@ -1676,6 +1677,7 @@ describe('ThoughtProcessor', () => {
 			const mockHM = new MockHistoryManager();
 			const resetSpy = vi.spyOn(mockHM, 'resetSessionWithinExclusive');
 			const registrationSpy = vi.spyOn(mockHM, 'registerBranch');
+			const admissionSpy = vi.spyOn(mockHM, 'addThought');
 			const proc = new ThoughtProcessor(mockHM, formatter, createEvaluator(), logger);
 			const malformed = {
 				thought: 'must not reset',
@@ -1699,10 +1701,11 @@ describe('ThoughtProcessor', () => {
 			expect(invalidResult).toMatchObject({ isError: true });
 			expect(resetSpy).not.toHaveBeenCalled();
 			expect(registrationSpy).not.toHaveBeenCalled();
+			expect(admissionSpy).not.toHaveBeenCalled();
 			expect(mockHM.getHistoryLength(asSessionId('valid-session'))).toBe(0);
 		});
 
-		it('awaits reset then registers the branch before admitting the replacement', async () => {
+		it('awaits reset then admits the replacement together with its branch', async () => {
 			const events: string[] = [];
 			const mockHM = new MockHistoryManager();
 			vi.spyOn(mockHM, 'resetSessionWithinExclusive').mockImplementation(async (sessionId) => {
@@ -1711,8 +1714,10 @@ describe('ThoughtProcessor', () => {
 			vi.spyOn(mockHM, 'registerBranch').mockImplementation((sessionId, branchId) => {
 				events.push(`register:${sessionId}:${branchId}`);
 			});
-			vi.spyOn(mockHM, 'addThought').mockImplementation((thought) => {
-				events.push(`add:${thought.session_id}:${thought.thought}`);
+			vi.spyOn(mockHM, 'addThought').mockImplementation((thought, context) => {
+				events.push(
+					`add:${thought.session_id}:${thought.thought}:with:${context?.registerBranchId}`
+				);
 			});
 			const proc = new ThoughtProcessor(mockHM, formatter, createEvaluator(), logger);
 
@@ -1726,11 +1731,7 @@ describe('ThoughtProcessor', () => {
 				register_branch_id: 'future',
 			} as unknown as ThoughtData);
 
-			expect(events).toEqual([
-				'reset:ordered',
-				'register:ordered:future',
-				'add:ordered:replacement',
-			]);
+			expect(events).toEqual(['reset:ordered', 'add:ordered:replacement:with:future']);
 		});
 
 		it('awaits exclusive reset work when reset_state is true', async () => {
@@ -2533,5 +2534,96 @@ describe('ThoughtProcessor persistence backlog limit', () => {
 		expect(attemptsAfterRejection).toBe(4);
 		expect(payloadOf(stillRetained).code).toBe('PERSISTENCE_BACKLOG_FULL');
 		expect(admitted.isError).toBeUndefined();
+	});
+});
+
+describe.each([
+	{ storage: 'with persistence', persisted: true },
+	{ storage: 'without persistence', persisted: false },
+])('ThoughtProcessor branch registration, $storage', ({ persisted }) => {
+	const SESSION = asSessionId('registering');
+	const histories = new Set<HistoryManager>();
+
+	afterEach(async () => {
+		for (const history of histories) await history.shutdown();
+		histories.clear();
+	});
+
+	/** A processor whose session holds one thought and its only allowed branch, `first`. */
+	async function createRegisteringSession() {
+		const persistence = persisted ? new MemoryPersistence() : null;
+		const history = new HistoryManager({ persistence, maxBranches: 1 });
+		histories.add(history);
+		const processor = new ThoughtProcessor(
+			history,
+			new ThoughtFormatter(),
+			createEvaluator(),
+			undefined,
+			new SequentialStrategy(),
+			undefined,
+			new InMemorySuspensionStore(),
+			createMockToolRegistry(['search'])
+		);
+		const send = async (fields: Record<string, unknown>): Promise<Record<string, unknown>> => {
+			const result = await processor.process({
+				thought: 'registering',
+				thought_number: 2,
+				total_thoughts: 5,
+				next_thought_needed: true,
+				session_id: SESSION,
+				...fields,
+			} as unknown as ThoughtData);
+			return JSON.parse(result.content[0]!.text) as Record<string, unknown>;
+		};
+		await send({ thought_number: 1, register_branch_id: 'first', confidence: 0.5 });
+		await history.drainSession(SESSION);
+		return { history, send };
+	}
+
+	it.each([
+		{ thought_type: 'regular' },
+		{ thought_type: 'hypothesis' },
+		{ thought_type: 'verification', verification_target: 1, verification_result: 1 },
+		{ thought_type: 'critique' },
+		{ thought_type: 'synthesis' },
+		{ thought_type: 'meta' },
+		{ thought_type: 'tool_call', tool_name: 'search' },
+		{ thought_type: 'assumption' },
+		{ thought_type: 'decomposition' },
+		{ thought_type: 'backtrack', backtrack_target: 1 },
+	])('registers the branch together with a $thought_type thought', async (fields) => {
+		// Given
+		const { history, send } = await createRegisteringSession();
+
+		// When
+		const accepted = await send({ ...fields, register_branch_id: 'second' });
+
+		// Then
+		expect(accepted.status).not.toBe('failed');
+		expect(history.getBranchIds(SESSION)).toEqual(['second']);
+		expect(history.getHistoryLength(SESSION)).toBe(2);
+	});
+
+	it('keeps the oldest branch when the call is refused and drops it when it is accepted', async () => {
+		// Given
+		const { history, send } = await createRegisteringSession();
+		const call = { id: 'retried', register_branch_id: 'second' };
+
+		// When
+		const refusals = [
+			await send({ ...call, register_branch_id: 'first' }),
+			await send({ ...call, thought_type: 'tool_observation', continuation_token: 'stale' }),
+			await send({ ...call, thought_type: 'backtrack', backtrack_target: 2 }),
+		];
+
+		// Then
+		expect(refusals.map((refusal) => refusal.code)).toEqual([
+			'VALIDATION_ERROR',
+			'SUSPENSION_NOT_FOUND',
+			'INVALID_BACKTRACK',
+		]);
+		expect(history.getBranchIds(SESSION)).toEqual(['first']);
+		expect(history.getHistoryLength(SESSION)).toBe(1);
+		expect((await send(call)).branches).toEqual(['second']);
 	});
 });

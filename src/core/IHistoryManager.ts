@@ -32,6 +32,11 @@ export interface ResolvedThoughtReferences {
 }
 
 export interface ThoughtAdmissionContext {
+	/**
+	 * New branch to register together with the thought: after the last check that can refuse it,
+	 * before the thought is added. A refused thought leaves no branch and evicts none.
+	 */
+	readonly registerBranchId?: BranchId;
 	readonly resolvedReferences?: ResolvedThoughtReferences;
 	readonly toolInvocationSourceThoughtId?: ThoughtId;
 }
@@ -73,6 +78,8 @@ export interface IHistoryManager {
 	 * Session is determined by the required `thought.session_id`.
 	 *
 	 * @param thought - The thought data to add
+	 * @param context - What the caller resolved for the thought, and a branch to register with it
+	 * @throws ValidationError if the branch to register is empty or already exists
 	 */
 	addThought(thought: ThoughtData, context?: ThoughtAdmissionContext): void;
 

@@ -13,8 +13,8 @@ Reasoning engine: ingest → graph mutation → quality signals → strategy. `H
 1. **prepare** (unlocked): `tool_result` nesting limit (`enforceJsonDepth`, 256, before any recursive step; not in the schema, so old rows restore) → `normalizeInput` → valibot requires a named `session_id` → re-normalize → bump `total_thoughts` only when `thought_number` exceeds it → flag type gates
 2. **admit**: `SessionLifecycleCoordinator.runOperation` (or exclusive reset)
 3. **lock**: `SessionLock.withLock` (~5s) when a lock is wired
-4. **inside the lock**: cross-ref → verification-outcome check → optional reset → identity admission → `registerBranch`
-5. **persist**: `tool_call` returns a suspend envelope and skips the rest; `tool_observation` → `compareAndAdmit`; else `addThought`
+4. **inside the lock**: cross-ref → verification-outcome check → optional reset → identity admission → suspension limit. All of it can refuse the call; nothing registers a branch here
+5. **persist**: `tool_call` returns a suspend envelope and skips the rest; `tool_observation` → `compareAndAdmit`; else `addThought`. `register_branch_id` travels as `ThoughtAdmissionContext.registerBranchId`: `addThought` registers it after its last check that can throw and before the push, so a refused call leaves no branch and evicts none
 6. **outcome** + calibrator `refit` (verification only)
 7. **log** (one info line with session, number and type; `formatThought` runs at debug only) → collect the live active evidence **once** (`evaluator/ActiveEvidence.ts`) → build the frozen projection from it (one clone per active thought) → `computeAdmissionSignals` shares live verification links and filtered branches across graph-aware signals/stats/patterns → max-3 warning hints (cooldown on processor, not detector)
 8. **strategy** `decide()` and response `graph_context` read that same projection, whose graph computes each root distance once. Nothing is kept for the next admission. On `terminate` + `branch_id` + compression wired → rollup

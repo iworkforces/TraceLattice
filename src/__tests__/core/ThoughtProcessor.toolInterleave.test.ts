@@ -7,7 +7,13 @@ import { MockHistoryManager, createMockToolRegistry } from '../helpers/factories
 import type { FeatureFlags } from '../../contracts/features.js';
 import { NullLogger } from '../../logger/NullLogger.js';
 import type { Logger } from '../../logger/StructuredLogger.js';
-import { asBranchId, asSessionId, asThoughtId, type SuspensionToken } from '../../contracts/ids.js';
+import {
+	asBranchId,
+	asSessionId,
+	asSuspensionToken,
+	asThoughtId,
+	type SuspensionToken,
+} from '../../contracts/ids.js';
 import {
 	MAX_PENDING_TOOL_CALLS_PER_SESSION,
 	type ISuspensionStore,
@@ -540,14 +546,17 @@ describe('ThoughtProcessor — tool interleave', () => {
 const SESSION = asSessionId('busy-agent');
 const histories = new Set<HistoryManager>();
 
-/** Processor over a real history with edges and a write queue. */
-function persistentHarness(store: ISuspensionStore = new InMemorySuspensionStore()) {
+/** Processor over a real history with edges and, unless `persisted` is false, a write queue. */
+function persistentHarness(
+	store: ISuspensionStore = new InMemorySuspensionStore(),
+	persisted = true
+) {
 	const persistence = new MemoryPersistence();
 	const edgeStore = new EdgeStore();
 	const lifecycle = new SessionLifecycleCoordinator();
 	const lock = new SessionLock();
 	const history = new HistoryManager({
-		persistence,
+		persistence: persisted ? persistence : null,
 		persistenceBufferSize: 1_000,
 		maxBranches: 1,
 		edgeStore,
@@ -872,5 +881,113 @@ describe('ThoughtProcessor — tool result nesting', () => {
 		expect(harness.history.getSessionIds()).toEqual([]);
 		expect(harness.history.getWriteBufferLength()).toBe(0);
 		expect((await send(harness, { ...first, tool_result: 1 })).status).not.toBe('failed');
+	});
+});
+
+describe.each([
+	{ storage: 'with persistence', persisted: true },
+	{ storage: 'without persistence', persisted: false },
+])('ThoughtProcessor — branch named in a resumed call, $storage', ({ persisted }) => {
+	const FIRST = asBranchId('first');
+
+	/** A session at its limit of one branch, with a pending call and everything saved. */
+	async function resumable(store = new InMemorySuspensionStore({ ttlMs: 1_000 })) {
+		const harness = persistentHarness(store, persisted);
+		await send(harness, { thought_type: 'regular' });
+		await send(harness, {
+			thought_type: 'regular',
+			thought_number: 2,
+			branch_id: FIRST,
+			branch_from_thought: 1,
+		});
+		const suspended = await send(harness, { thought_number: 3 });
+		await harness.history.drainSession(SESSION);
+		const token = suspended.continuation_token as SuspensionToken;
+		const observe = (continuation_token: SuspensionToken, register_branch_id = 'second') =>
+			send(harness, {
+				id: asThoughtId('observation'),
+				thought_type: 'tool_observation',
+				thought_number: 4,
+				continuation_token,
+				register_branch_id,
+			});
+		return { ...harness, observe, token };
+	}
+
+	it('changes nothing for an unknown token and accepts the corrected call', async () => {
+		// Given
+		const { history, observe, persistence, surface, token } = await resumable();
+		const before = surface();
+		const stored = structuredClone(await persistence.loadAllSessionsForRestore());
+
+		// When
+		const stale = await observe(asSuspensionToken('stale'));
+		await history.drainSession(SESSION);
+
+		// Then
+		expect(stale.code).toBe('SUSPENSION_NOT_FOUND');
+		expect(surface()).toEqual(before);
+		expect(await persistence.loadAllSessionsForRestore()).toEqual(stored);
+
+		// When
+		const corrected = await observe(token);
+		await history.drainSession(SESSION);
+
+		// Then
+		expect(corrected).toMatchObject({ branches: ['second'], thought_history_length: 4 });
+		expect(await persistence.listBranchesForSession(SESSION)).toEqual([]);
+	});
+
+	it('changes nothing for an expired token and accepts the call with a fresh one', async () => {
+		// Given
+		vi.useFakeTimers({ now: 0 });
+		const harness = await resumable();
+		const { history, observe, token } = harness;
+		vi.setSystemTime(1_000);
+
+		// When
+		const expired = await observe(token);
+
+		// Then
+		expect(expired.code).toBe('SUSPENSION_EXPIRED');
+		expect(history.getBranchIds(SESSION)).toEqual([FIRST]);
+		expect(history.getBranch(FIRST, SESSION)).toHaveLength(1);
+		expect(history.getHistoryLength(SESSION)).toBe(3);
+
+		// When
+		const fresh = await send(harness, { thought_number: 3 });
+		const corrected = await observe(fresh.continuation_token as SuspensionToken);
+
+		// Then
+		expect(corrected.branches).toEqual(['second']);
+	});
+
+	it('refuses a taken branch name without using up the token', async () => {
+		// Given
+		const { observe, store, surface, token } = await resumable();
+		const before = surface();
+
+		// When
+		const duplicate = await observe(token, FIRST);
+
+		// Then
+		expect(duplicate).toMatchObject({ code: 'VALIDATION_ERROR' });
+		expect(duplicate.message).toContain("'branch_id'");
+		expect(surface()).toEqual(before);
+		expect(store.peek(token)).not.toBeNull();
+		expect((await observe(token)).branches).toEqual(['second']);
+	});
+
+	it('registers the branch of a tool call together with its thought', async () => {
+		// Given
+		const harness = await resumable();
+
+		// When
+		const suspended = await send(harness, { thought_number: 4, register_branch_id: 'second' });
+
+		// Then
+		expect(suspended.status).toBe('suspended');
+		expect(harness.history.getBranchIds(SESSION)).toEqual(['second']);
+		expect(harness.history.getHistoryLength(SESSION)).toBe(4);
 	});
 });

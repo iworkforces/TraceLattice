@@ -305,6 +305,9 @@ export class MockHistoryManager implements IHistoryManager {
 
 	addThought(thought: ThoughtData, context?: ThoughtAdmissionContext): void {
 		const s = this._getSession(thought.session_id);
+		if (context?.registerBranchId !== undefined) {
+			this.registerBranch(thought.session_id, context.registerBranchId);
+		}
 		s.history.push(thought);
 		this._referenceIndex.add(thought.session_id, thought);
 		const targetId =

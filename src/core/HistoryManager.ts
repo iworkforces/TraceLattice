@@ -109,6 +109,18 @@ export interface HistoryManagerConfig {
 	clearAllAuxiliaryState?: () => void;
 }
 
+function assertBranchNamed(branchId: BranchId): void {
+	if (typeof branchId !== 'string' || branchId.length === 0) {
+		throw new ValidationError('branch_id', 'branch_id must be a non-empty string');
+	}
+}
+
+function assertBranchUnused(session: SessionState | undefined, branchId: BranchId): void {
+	if (session?.branchIdentities.has(branchId) === true) {
+		throw new ValidationError('branch_id', `Branch already exists: ${branchId}`);
+	}
+}
+
 /**
  * Manages thought history and branching for sequential thinking.
  *
@@ -603,9 +615,17 @@ export class HistoryManager implements IHistoryManager {
 		this._authorizeExistingSession(sessionId, owner);
 		this.assertThoughtIdentityAvailable(thought);
 		const resolvedReferences = this._resolveAdmissionReferences(sessionId, thought, context);
+		const registerBranchId = context?.registerBranchId;
+		if (registerBranchId !== undefined) {
+			assertBranchNamed(registerBranchId);
+			assertBranchUnused(this._sessions.get(sessionId), registerBranchId);
+		}
 		// Copying can fail on the thought's own values, so it comes before any change.
 		const queuedThought = this._persistenceBuffer?.prepareThought(thought) ?? thought;
 		const session = this._getOrCreateSession(sessionId, owner);
+		// Nothing below refuses the thought, so its branch can be registered and evict another one.
+		const replacedBranchIds =
+			registerBranchId === undefined ? [] : this._admitBranch(sessionId, session, registerBranchId);
 		this._metrics?.counter(
 			'thought_requests_total',
 			1,
@@ -647,7 +667,10 @@ export class HistoryManager implements IHistoryManager {
 			...context,
 			resolvedReferences,
 		});
-		const evictedBranchIds = this._enforceRetention(session, thought.branch_id);
+		const evictedBranchIds = [
+			...replacedBranchIds,
+			...this._enforceRetention(session, thought.branch_id),
+		];
 		this._pruneVerificationTargets(session);
 		this._rebuildReferenceIndex(sessionId, session);
 		const prunedEdges = this._pruneUnretainedEdges(sessionId, session);
@@ -954,9 +977,7 @@ export class HistoryManager implements IHistoryManager {
 	/** @throws {ValidationError} If branchId is empty or already exists. */
 	public registerBranch(sessionId: string, branchId: BranchId): void {
 		this._authorizeExistingSession(asSessionId(sessionId), this._getCurrentOwner());
-		if (typeof branchId !== 'string' || branchId.length === 0) {
-			throw new ValidationError('branch_id', 'branch_id must be a non-empty string');
-		}
+		assertBranchNamed(branchId);
 		const canonicalSessionId = asSessionId(sessionId);
 		const registered = this._sessions.get(canonicalSessionId)?.branchIdentities.size ?? 0;
 		// Past the limit an old branch is dropped, the only case that can queue a write.
@@ -969,11 +990,8 @@ export class HistoryManager implements IHistoryManager {
 				this._getCurrentOwner(),
 				staysIdle
 			);
-			if (session.branchIdentities.has(branchId)) {
-				throw new ValidationError('branch_id', `Branch already exists: ${branchId}`);
-			}
-			session.branchIdentities.add(branchId);
-			const evictedBranchIds = this._cleanupSessionBranches(session);
+			assertBranchUnused(session, branchId);
+			const evictedBranchIds = this._admitBranch(canonicalSessionId, session, branchId);
 			this._rebuildReferenceIndex(canonicalSessionId, session);
 			const prunedEdges = this._pruneUnretainedEdges(canonicalSessionId, session);
 			if (evictedBranchIds.length > 0 || session.pendingRestoreBranchDeletes.size > 0) {
@@ -985,8 +1003,18 @@ export class HistoryManager implements IHistoryManager {
 					this._edgeStore.edgesForSession(canonicalSessionId)
 				);
 			}
-			this._logger.debug('Registered branch', { branchId, sessionId });
 		});
+	}
+
+	/** Adds a checked branch identity and returns the branches it evicted. */
+	private _admitBranch(
+		sessionId: SessionId,
+		session: SessionState,
+		branchId: BranchId
+	): readonly BranchId[] {
+		session.branchIdentities.add(branchId);
+		this._logger.debug('Registered branch', { branchId, sessionId });
+		return this._cleanupSessionBranches(session);
 	}
 
 	public branchExists(sessionId: string, branchId: BranchId): boolean {

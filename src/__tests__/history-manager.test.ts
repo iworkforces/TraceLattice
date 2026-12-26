@@ -1,4 +1,4 @@
-import { asSessionId, type ThoughtId } from '../contracts/ids.js';
+import { asSessionId, asThoughtId, type ThoughtId } from '../contracts/ids.js';
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import { ABSOLUTE_MAX_HISTORY_SIZE, HistoryManager } from '../core/HistoryManager.js';
 import { EdgeStore } from '../core/graph/EdgeStore.js';
@@ -2023,5 +2023,137 @@ describe('HistoryManager — reads of sessions that do not exist', () => {
 				manager.getHistoryLength('live-0')
 			)
 		).toThrowError(expect.objectContaining({ code: 'SESSION_ACCESS_DENIED' }));
+	});
+});
+
+describe.each([
+	{ storage: 'with persistence', persisted: true },
+	{ storage: 'without persistence', persisted: false },
+])('HistoryManager — branch registered with its thought, $storage', ({ persisted }) => {
+	const OLD = asBranchId('old');
+	const KEPT = asBranchId('kept');
+	const NEW = asBranchId('new');
+	const managers = new Set<HistoryManager>();
+
+	afterEach(async () => {
+		for (const manager of managers) await manager.shutdown();
+		managers.clear();
+	});
+
+	/** A saved session at its limit of two branches, `old` being the one to go next. */
+	async function fullSession() {
+		const backend = new MemoryPersistence();
+		const edgeStore = new EdgeStore();
+		const manager = new HistoryManager({
+			persistence: persisted ? backend : null,
+			edgeStore,
+			dagEdges: true,
+			maxBranches: 2,
+		});
+		managers.add(manager);
+		manager.addThought(numbered(1));
+		manager.addThought(numbered(2, { branch_id: OLD, branch_from_thought: 1 }));
+		manager.addThought(numbered(3, { branch_id: KEPT, branch_from_thought: 1 }));
+		await manager.drainSession(SESSION_ID);
+		const surface = async (): Promise<unknown> =>
+			structuredClone({
+				session: manager.inspectSession(SESSION_ID),
+				edges: edgeStore.edgesForSession(SESSION_ID),
+				queued: manager.getWriteBufferLength(),
+				stored: await backend.loadAllSessionsForRestore(),
+			});
+		return { backend, edgeStore, manager, surface };
+	}
+
+	function numbered(thoughtNumber: number, fields: Partial<ThoughtData> = {}): ThoughtData {
+		return createTestThought({
+			id: `t-${thoughtNumber}`,
+			session_id: SESSION_ID,
+			thought_number: thoughtNumber,
+			total_thoughts: 9,
+			...fields,
+		});
+	}
+
+	const refusals: readonly (readonly [string, Partial<ThoughtData>, BranchId, string])[] = [
+		['a taken thought id', { id: asThoughtId('t-1') }, NEW, 'VALIDATION_ERROR'],
+		[
+			'a missing backtrack target',
+			{ thought_type: 'backtrack', backtrack_target: 8 },
+			NEW,
+			'INVALID_BACKTRACK',
+		],
+		['a taken branch name', {}, KEPT, 'VALIDATION_ERROR'],
+		['an empty branch name', {}, asBranchId(''), 'VALIDATION_ERROR'],
+	];
+
+	it.each(refusals)('changes nothing for %s', async (_name, fields, registerBranchId, code) => {
+		// Given
+		const { manager, surface } = await fullSession();
+		const before = await surface();
+
+		// When
+		const add = () => manager.addThought(numbered(4, fields), { registerBranchId });
+
+		// Then
+		expect(add).toThrowError(expect.objectContaining({ code }));
+		await manager.drainSession(SESSION_ID);
+		expect(await surface()).toEqual(before);
+	});
+
+	it('evicts the oldest branch only once the thought is accepted', async () => {
+		// Given
+		const { backend, manager } = await fullSession();
+		const rejected = numbered(4, { thought_type: 'backtrack', backtrack_target: 8 });
+		expect(() => manager.addThought(rejected, { registerBranchId: NEW })).toThrow();
+		expect(manager.getBranchIds(SESSION_ID)).toEqual([OLD, KEPT]);
+
+		// When
+		manager.addThought(numbered(4), { registerBranchId: NEW });
+		await manager.drainSession(SESSION_ID);
+
+		// Then
+		expect(manager.getBranchIds(SESSION_ID)).toEqual([KEPT, NEW]);
+		expect(manager.getHistory(SESSION_ID).map((thought) => thought.id)).toContain('t-4');
+		expect(await backend.listBranchesForSession(SESSION_ID)).toEqual(persisted ? [KEPT] : []);
+	});
+
+	it('registers before the thought is added, like two separate calls', async () => {
+		// Given: the thought continues the branch that the registration evicts.
+		const together = await fullSession();
+		const separate = await fullSession();
+		const next = { branch_id: OLD, branch_from_thought: 1 };
+
+		// When
+		together.manager.addThought(numbered(4, next), { registerBranchId: NEW });
+		separate.manager.registerBranch(SESSION_ID, NEW);
+		separate.manager.addThought(numbered(4, next));
+
+		// Then
+		expect(together.manager.getBranchIds(SESSION_ID)).toEqual([NEW, OLD]);
+		expect(together.manager.getBranch(OLD, SESSION_ID)?.map((thought) => thought.id)).toEqual([
+			't-4',
+		]);
+		for (const { manager } of [together, separate]) await manager.drainSession(SESSION_ID);
+		const withoutTimes = async ({ backend, edgeStore, manager }: typeof together) => ({
+			session: manager.inspectSession(SESSION_ID),
+			edges: edgeStore.edgesForSession(SESSION_ID).map(({ from, to, kind }) => [from, to, kind]),
+			branches: await backend.listBranchesForSession(SESSION_ID),
+		});
+		expect(await withoutTimes(together)).toEqual(await withoutTimes(separate));
+	});
+
+	it.each([NEW, asBranchId('')])('creates no session when the name %j is refused', (name) => {
+		// Given
+		const manager = new HistoryManager({ persistence: persisted ? new MemoryPersistence() : null });
+		managers.add(manager);
+		const target = { thought_type: 'backtrack', backtrack_target: 8 } as const;
+
+		// When
+		const add = () => manager.addThought(numbered(1, target), { registerBranchId: name });
+
+		// Then
+		expect(add).toThrow();
+		expect(manager.getSessionIds()).toEqual([]);
 	});
 });

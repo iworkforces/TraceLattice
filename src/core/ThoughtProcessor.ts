@@ -496,7 +496,7 @@ export class ThoughtProcessor {
 		});
 		const allWarnings = [...prepared.validationWarnings, ...refWarnings];
 		const validated = this._validateNewTypes(checkedInput);
-		const admissionContext: ThoughtAdmissionContext = { resolvedReferences };
+		const admissionContext: ThoughtAdmissionContext = { resolvedReferences, registerBranchId };
 		if (resetState && validated.thought_type === 'tool_observation') {
 			throw new ValidationError(
 				'thought_type',
@@ -514,9 +514,6 @@ export class ThoughtProcessor {
 		// No await between this check and `suspend`, so two calls cannot share the last place.
 		if (validated.thought_type === 'tool_call') {
 			this._suspensionStore?.assertCanSuspend?.(sessionId);
-		}
-		if (registerBranchId !== undefined) {
-			this.historyManager.registerBranch(sessionId, registerBranchId);
 		}
 
 		// Tool-interleave suspend path: persist the tool_call thought, then return
