@@ -34,8 +34,16 @@ const SYSTEM_CLOCK: CliLifecycleClock = {
 
 const SHUTDOWN_FAILURE_MESSAGE = 'CLI shutdown did not complete cleanly';
 
+/** Stands for the server of a start that failed: whoever created it has released what it opened. */
+const NO_SERVER: CliOwnedResource = { stop: () => undefined };
+
 export function transportStopSliceMs(totalMs: number): number {
 	return Math.max(1, Math.floor(totalMs / 2));
+}
+
+/** The end of the deadline that the server stop leaves free, so that its own error comes first. */
+function serverStopReserveMs(totalMs: number): number {
+	return Math.min(1000, Math.floor(totalMs / 10));
 }
 
 /**
@@ -48,8 +56,7 @@ export function transportStopSliceMs(totalMs: number): number {
  * `CLI_SHUTDOWN_TIMEOUT`, as before this budget existed.
  */
 export function serverStopBudgetMs(totalMs: number): number {
-	const reserveMs = Math.min(1000, Math.floor(totalMs / 10));
-	return Math.max(1, totalMs - transportStopSliceMs(totalMs) - reserveMs);
+	return Math.max(1, totalMs - transportStopSliceMs(totalMs) - serverStopReserveMs(totalMs));
 }
 
 function appendFailure(failures: unknown[], failure: unknown): void {
@@ -126,18 +133,46 @@ class TransportStopRun {
 	}
 }
 
+/**
+ * The single owner of what a CLI process has to stop. The server may still be on its way: pass the
+ * promise of it, and a shutdown waits for the server, stops it, and gives up at the deadline.
+ */
 export class CliLifecycle {
-	private readonly _server: CliOwnedResource;
+	private readonly _creation: Promise<CliOwnedResource>;
+	/** Null while the server is still being created. */
+	private _server: CliOwnedResource | null;
+	private _startupFailed = false;
 	private readonly _deadlineMs: number;
 	private readonly _clock: CliLifecycleClock;
 	private _transport: CliTransportResource | null = null;
 	private _shutdownPromise: Promise<void> | null = null;
 	private _expiresAt: number | null = null;
 
-	constructor(server: CliOwnedResource, options: CliLifecycleOptions = {}) {
-		this._server = server;
+	constructor(
+		server: CliOwnedResource | Promise<CliOwnedResource>,
+		options: CliLifecycleOptions = {}
+	) {
+		this._server = server instanceof Promise ? null : server;
+		// The caller awaits the same promise and reports why the server could not be created.
+		this._creation = Promise.resolve(server).catch(() => {
+			this._startupFailed = true;
+			return NO_SERVER;
+		});
+		void this._creation.then((created) => {
+			this._server = created;
+		});
 		this._deadlineMs = options.deadlineMs ?? CLI_SHUTDOWN_DEADLINE_MS;
 		this._clock = options.clock ?? SYSTEM_CLOCK;
+	}
+
+	/** Whether a shutdown has begun; a start still in progress then has to end without serving. */
+	get isShuttingDown(): boolean {
+		return this._shutdownPromise !== null;
+	}
+
+	/** Whether the start failed, so that its error decides the report and the exit code. */
+	get startupFailed(): boolean {
+		return this._startupFailed;
 	}
 
 	attachTransport(transport: CliTransportResource): void {
@@ -161,6 +196,7 @@ export class CliLifecycle {
 	}
 
 	async rollbackStartup(startupFailure: unknown): Promise<never> {
+		this._startupFailed = true;
 		const rollbackFailure = await this.shutdown().then(
 			() => null,
 			(error: unknown) => error
@@ -189,8 +225,7 @@ export class CliLifecycle {
 		expired: Promise<void>
 	): Promise<void> {
 		if (transportRun) await Promise.race([transportRun.settled, expired]);
-		const budgetMs = serverStopBudgetMs(this._deadlineMs);
-		const serverStopped = invoke(() => this._server.stop(budgetMs)).then(
+		const serverStopped = this._stopServer().then(
 			() => [],
 			(error: unknown) => [error]
 		);
@@ -199,6 +234,15 @@ export class CliLifecycle {
 		if (serverFailures === null) throw this._timeoutFailure(transportFailures);
 		const failures = collectFailures(transportFailures, serverFailures);
 		if (failures.length > 0) throw new AggregateError(failures, SHUTDOWN_FAILURE_MESSAGE);
+	}
+
+	private async _stopServer(): Promise<void> {
+		const budgetMs = serverStopBudgetMs(this._deadlineMs);
+		if (this._server) return this._server.stop(budgetMs);
+		const server = await this._creation;
+		// The wait has used up a part of the deadline that the fixed budget does not know about.
+		const leftMs = this.remainingMs() - serverStopReserveMs(this._deadlineMs);
+		await server.stop(Math.max(1, Math.min(budgetMs, Math.floor(leftMs))));
 	}
 
 	private _timeoutFailure(transportFailures: readonly unknown[]): Error {
@@ -211,6 +255,10 @@ export class CliLifecycle {
 	}
 }
 
+/**
+ * Creates the one handler for every shutdown trigger. When the start has failed, the report and the
+ * exit belong to the caller of `rollbackStartup`, and the handler only joins the shutdown.
+ */
 export function createCliShutdownHandler(
 	lifecycle: CliLifecycle,
 	boundary: CliShutdownBoundary
@@ -219,8 +267,11 @@ export function createCliShutdownHandler(
 	return (): Promise<void> => {
 		if (handlerPromise) return handlerPromise;
 		handlerPromise = lifecycle.shutdown().then(
-			() => boundary.exit(0),
+			async () => {
+				if (!lifecycle.startupFailed) await boundary.exit(0);
+			},
 			async (error: unknown) => {
+				if (lifecycle.startupFailed) return;
 				await boundary.reportFailure(error);
 				await boundary.exit(1);
 			}

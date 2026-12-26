@@ -74,7 +74,7 @@ function parseRetention(
 	return retention;
 }
 
-function parseShutdownDeadline(env: NodeJS.ProcessEnv): number {
+export function parseShutdownDeadline(env: NodeJS.ProcessEnv): number {
 	const raw = env[SHUTDOWN_DEADLINE_NAME];
 	if (raw === undefined) return DEFAULT_SHUTDOWN_DEADLINE_MS;
 	const value = parseEnvironmentInteger(SHUTDOWN_DEADLINE_NAME, raw);

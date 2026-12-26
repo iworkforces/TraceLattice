@@ -16,11 +16,12 @@ import {
 	createCliShutdownHandler,
 	stopWithin,
 } from './CliLifecycle.js';
-import { parseCliTransportConfig } from './config/CliTransportConfig.js';
+import { parseCliTransportConfig, parseShutdownDeadline } from './config/CliTransportConfig.js';
 import type { CliHttpTransportConfig, CliTransportConfig } from './config/CliTransportConfig.js';
 import type { ToolAwareSequentialThinkingServer } from './lib.js';
 import { initializeServer } from './lib.js';
 import { flushLogs, StructuredLogger } from './logger/StructuredLogger.js';
+import type { Logger } from './logger/StructuredLogger.js';
 import { getErrorMessage } from './errors.js';
 import { HealthChecker } from './health/HealthChecker.js';
 import { SEQUENTIAL_THINKING_TOOL, SequentialThinkingSchema } from './schema.js';
@@ -59,13 +60,14 @@ async function main() {
 		}
 	);
 
-	const thinkingServer = await initializeServer();
-	let lifecycle: CliLifecycle | null = null;
+	const creation = Promise.withResolvers<ToolAwareSequentialThinkingServer>();
+	const lifecycle = new CliLifecycle(creation.promise, { deadlineMs: shutdownDeadlineMs() });
+	const requestShutdown = registerShutdownSignals(lifecycle, creation.promise);
 	try {
+		initializeServer().then(creation.resolve, creation.reject);
+		const thinkingServer = await creation.promise;
+		if (lifecycle.isShuttingDown) return;
 		const transportConfig = parseCliTransportConfig(process.env);
-		lifecycle = new CliLifecycle(thinkingServer, {
-			deadlineMs: transportConfig.shutdownDeadlineMs,
-		});
 		server.tool(
 			{
 				name: 'sequentialthinking_tools',
@@ -74,20 +76,28 @@ async function main() {
 			},
 			async (input) => thinkingServer.processThought(input)
 		);
+		watchClientStreams(transportConfig.kind, thinkingServer, requestShutdown);
 		if (transportConfig.kind === 'streamable-http') {
 			await startStreamableHttpTransport(server, thinkingServer, {
 				lifecycle,
 				config: transportConfig,
 			});
 		} else {
-			await startStdioTransport(server, thinkingServer, lifecycle);
+			startStdioTransport(server, thinkingServer, lifecycle);
 		}
-		registerShutdownHandlers(lifecycle, thinkingServer, transportConfig.kind);
 	} catch (error) {
-		const owner = lifecycle ?? new CliLifecycle(thinkingServer);
-		await owner
+		await lifecycle
 			.rollbackStartup(error)
-			.catch((failure: unknown) => exitAfterStartupFailure(failure, () => owner.remainingMs()));
+			.catch((failure: unknown) => exitAfterStartupFailure(failure, lifecycle));
+	}
+}
+/** The deadline is needed before the server exists, so that a signal can already end its creation. */
+function shutdownDeadlineMs(): number {
+	try {
+		return parseShutdownDeadline(process.env);
+	} catch {
+		// parseCliTransportConfig() refuses the same value once there is a server to stop.
+		return CLI_SHUTDOWN_DEADLINE_MS;
 	}
 }
 /**
@@ -100,6 +110,7 @@ async function startStreamableHttpTransport(
 ): Promise<void> {
 	const { StreamableHttpTransport } = await import('./transport/StreamableHttpTransport.js');
 	const { lifecycle, config } = options;
+	if (lifecycle.isShuttingDown) return;
 	const { port, host } = config;
 	const container = thinkingServer.getContainer();
 	const logger = container.resolve('Logger');
@@ -122,9 +133,20 @@ async function startStreamableHttpTransport(
 		stateful: config.stateful,
 		...config.retention,
 	});
-	lifecycle.attachTransport(streamableTransport);
 	// Connect the Streamable HTTP transport
-	await streamableTransport.connect(server);
+	let connecting = true;
+	const connected = streamableTransport.connect(server).finally(() => {
+		connecting = false;
+	});
+	lifecycle.attachTransport({
+		stop: async (timeoutMs) => {
+			// stop() overlooks a listener that is still opening, which would listen after it.
+			if (connecting) await Promise.allSettled([connected]);
+			await streamableTransport.stop(timeoutMs);
+		},
+	});
+	await connected;
+	if (lifecycle.isShuttingDown) return;
 	thinkingServer['_logger'].info(
 		`Sequential Thinking MCP Server running on Streamable HTTP transport at http://${host}:${port}`
 	);
@@ -132,11 +154,11 @@ async function startStreamableHttpTransport(
 /**
  * Start stdio transport (default, single-user)
  */
-async function startStdioTransport(
+function startStdioTransport(
 	server: McpServer,
 	thinkingServer: ToolAwareSequentialThinkingServer,
 	lifecycle: CliLifecycle
-): Promise<void> {
+): void {
 	const transport = new StdioTransport(server);
 	const processListeners = {
 		sigint: new Set(process.listeners('SIGINT')),
@@ -159,21 +181,26 @@ async function startStdioTransport(
 	thinkingServer['_logger'].info('Sequential Thinking MCP Server running on stdio');
 }
 /**
- * Sends every trigger into one shutdown. The client of a stdio server is gone when stdin ends or
- * stdout fails; an HTTP server does not need either.
+ * Registers the shutdown for signals and returns it for further triggers. Runs before the server is
+ * created: an unhandled signal would end the process with the File lock held and storage open.
  */
-function registerShutdownHandlers(
+function registerShutdownSignals(
 	lifecycle: CliLifecycle,
-	thinkingServer: ToolAwareSequentialThinkingServer,
-	kind: CliTransportConfig['kind']
-): void {
+	creation: Promise<ToolAwareSequentialThinkingServer>
+): () => void {
+	// A failure before the server exists is reported like a fatal startup error.
+	let logger: Logger = createStartupLogger();
+	creation.then(
+		(thinkingServer) => (logger = thinkingServer['_logger']),
+		() => undefined
+	);
 	const shutdown = createCliShutdownHandler(lifecycle, {
 		reportFailure: async (error) => {
-			await flushBeforeExit(lifecycle.remainingMs());
-			thinkingServer['_logger'].error('CLI shutdown failed', failureMetadata(error));
+			await flushBeforeExit(lifecycle);
+			logger.error('CLI shutdown failed', failureMetadata(error));
 		},
 		exit: async (code) => {
-			await flushBeforeExit(lifecycle.remainingMs());
+			await flushBeforeExit(lifecycle);
 			process.exit(code);
 		},
 	});
@@ -183,12 +210,28 @@ function registerShutdownHandlers(
 	process.on('SIGHUP', requestShutdown);
 	process.on('SIGINT', requestShutdown);
 	process.on('SIGTERM', requestShutdown);
+	return requestShutdown;
+}
+
+/**
+ * The client of a stdio server is gone when stdin ends or stdout fails. An HTTP server needs neither
+ * and goes on.
+ */
+function watchClientStreams(
+	kind: CliTransportConfig['kind'],
+	thinkingServer: ToolAwareSequentialThinkingServer,
+	requestShutdown: () => void
+): void {
 	if (kind === 'stdio') process.stdin.on('end', requestShutdown);
 	// Bun reports a closed stdout only here, not as an uncaughtException.
 	process.stdout.on('error', (error) => {
 		thinkingServer['_logger'].warn('Writing to stdout failed', { error });
 		if (kind === 'stdio') requestShutdown();
 	});
+}
+
+function createStartupLogger(): StructuredLogger {
+	return new StructuredLogger({ level: 'error', context: 'SequentialThinking', pretty: true });
 }
 
 function failureMetadata(error: unknown): Record<string, unknown> {
@@ -200,20 +243,15 @@ function failureMetadata(error: unknown): Record<string, unknown> {
 }
 
 /** Gives a reader of stderr the lines it has not taken yet, but never waits past the deadline. */
-function flushBeforeExit(remainingMs: number): Promise<void> {
-	return flushLogs(Math.min(EXIT_FLUSH_MS, remainingMs));
+function flushBeforeExit(lifecycle: CliLifecycle): Promise<void> {
+	return flushLogs(Math.min(EXIT_FLUSH_MS, lifecycle.remainingMs()));
 }
 
-async function exitAfterStartupFailure(error: unknown, remainingMs: () => number): Promise<void> {
+async function exitAfterStartupFailure(error: unknown, lifecycle: CliLifecycle): Promise<void> {
 	// Lines held back so far could leave no room for the report.
-	await flushBeforeExit(remainingMs());
-	const logger = new StructuredLogger({
-		level: 'error',
-		context: 'SequentialThinking',
-		pretty: true,
-	});
-	logger.error('Fatal error running server', failureMetadata(error));
-	await flushBeforeExit(remainingMs());
+	await flushBeforeExit(lifecycle);
+	createStartupLogger().error('Fatal error running server', failureMetadata(error));
+	await flushBeforeExit(lifecycle);
 	process.exit(1);
 }
-main().catch((error) => exitAfterStartupFailure(error, () => CLI_SHUTDOWN_DEADLINE_MS));
+void main();

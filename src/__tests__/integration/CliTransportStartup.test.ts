@@ -1,7 +1,10 @@
+import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { type FileHandle, mkdir, open, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
+import { promisify } from 'node:util';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { HealthCheckResult } from '../../health/HealthChecker.js';
 import { INITIALIZE_PARAMS, postJson, postThought } from './ProtocolHarness.js';
@@ -11,6 +14,7 @@ import {
 	createTemporaryDirectory,
 	listenOnEphemeralPort,
 	type RunningProcess,
+	sendThought,
 	spawnCli,
 	stopChild,
 	withDeadline,
@@ -145,6 +149,176 @@ describe('built CLI invalid transport configuration rollback', () => {
 	});
 });
 
+const run = promisify(execFile);
+
+/** Waits at the end of a FIFO until the other side opens it; gives up without a stuck open(). */
+async function openForReader(path: string): Promise<FileHandle> {
+	const opening = open(path, 'w');
+	try {
+		return await withDeadline(opening, 20_000, 'start of the restore');
+	} catch (error) {
+		const both = await open(path, 'r+');
+		await (await opening).close();
+		await both.close();
+		throw error;
+	}
+}
+
+/**
+ * Starts the CLI on a File store that holds one thought, with a FIFO in place of its snapshot: the
+ * restore has begun when this returns and waits until `release` writes what the snapshot holds.
+ */
+async function startHeldRestore(settings: NodeJS.ProcessEnv = {}) {
+	const { port, env } = await cliEnvironment();
+	const directory = await createTemporaryDirectory('tracelattice-cli-early-signal-');
+	const dataDir = join(directory, 'data');
+	const configPath = join(directory, 'config.json');
+	const persistence = { enabled: true, backend: 'file', options: { dataDir } };
+	await writeFile(configPath, JSON.stringify({ persistence }));
+	const stdioEnv = { TRACELATTICE_CONFIG: configPath, TRACELATTICE_TRANSPORT_TYPE: 'stdio' };
+
+	const writer = spawnCli(stdioEnv);
+	await sendThought(writer, 'saved', {
+		session_id: 'early-signal',
+		thought: 'saved before the held start',
+		thought_number: 1,
+		total_thoughts: 1,
+	});
+	await expectExit(writer, 0);
+
+	const snapshotPath = join(dataDir, 'snapshot.json');
+	const snapshot = await readFile(snapshotPath, 'utf8');
+	await rm(snapshotPath);
+	await run('mkfifo', [snapshotPath]);
+	const running = spawnCli({ ...env, ...stdioEnv, ...settings });
+	const fifo = await openForReader(snapshotPath);
+	return {
+		running,
+		port,
+		lockPath: join(dataDir, '.tracelattice-writer.lock'),
+		release: async (content = snapshot): Promise<void> => {
+			// Later reads get a file; the read in progress keeps the FIFO it has opened.
+			await writeFile(join(directory, 'snapshot.json'), snapshot);
+			await rename(join(directory, 'snapshot.json'), snapshotPath);
+			await fifo.writeFile(content);
+			await fifo.close();
+		},
+		/** Starts another process on the same directory once the first one has ended. */
+		restart: async (): Promise<RunningProcess> => {
+			const next = spawnCli(stdioEnv);
+			await withDeadline(next.waitForStderr('running on stdio'), 20_000, 'next start');
+			return next;
+		},
+	};
+}
+
+async function expectExit(running: RunningProcess, code: 0 | 1): Promise<void> {
+	if (code === 0) running.child.kill('SIGTERM');
+	expect(await withDeadline(running.exited, 20_000, 'CLI exit')).toEqual({ code, signal: null });
+}
+
+const countOf = (text: string, part: string): number => text.split(part).length - 1;
+
+describe('built CLI signalled while it restores', () => {
+	it.each([
+		['SIGTERM', 'stdio'],
+		['SIGINT', 'stdio'],
+		['SIGHUP', 'stdio'],
+		['SIGTERM', 'streamable-http'],
+		['SIGINT', 'streamable-http'],
+	] as const)('stops on %s and never serves over %s', async (signal, transport) => {
+		const held = await startHeldRestore({ TRACELATTICE_TRANSPORT_TYPE: transport });
+		const { running } = held;
+		expect(existsSync(held.lockPath)).toBe(true);
+		if (transport === 'stdio') running.child.stdin.write(`${JSON.stringify(initializeRequest)}\n`);
+
+		running.child.kill(signal);
+		await held.release();
+
+		expect(await withDeadline(running.exited, 20_000, 'early shutdown')).toEqual({
+			code: 0,
+			signal: null,
+		});
+		expect(running.stdout()).toBe('');
+		expect(running.stderr()).toContain('Restored 1 persistence namespaces');
+		expect(countOf(running.stderr(), 'Persistence backend closed')).toBe(1);
+		expect(countOf(running.stderr(), 'Server stopped, watchers cleaned up')).toBe(1);
+		expect(running.stderr()).not.toMatch(/running on|listening on|Fatal|failed/);
+		await expect(
+			fetch(`http://127.0.0.1:${held.port}/health`, { signal: AbortSignal.timeout(1000) })
+		).rejects.toThrow();
+
+		expect(existsSync(held.lockPath)).toBe(false);
+		const next = await held.restart();
+		expect(next.stderr()).toContain('Restored 1 persistence namespaces');
+		await expectExit(next, 0);
+	});
+
+	it.each([
+		['without a signal', false],
+		['after a signal', true],
+	])('keeps the text and exit code of a startup error %s', async (_label, signalled) => {
+		const held = await startHeldRestore();
+
+		if (signalled) held.running.child.kill('SIGTERM');
+		await held.release('{not json');
+
+		await expectExit(held.running, 1);
+		expect(held.running.stderr()).toMatch(/Fatal error running server .*snapshot\.json/);
+		expect(held.running.stderr()).not.toContain('CLI shutdown failed');
+		expect(existsSync(held.lockPath)).toBe(false);
+	});
+
+	it('closes an HTTP listener that was still opening and reports no start', async () => {
+		const preload = new URL('./held-lookup.fixture.mjs', import.meta.url).href;
+		const { port, env } = await cliEnvironment();
+		const running = spawnCli({
+			...env,
+			TRACELATTICE_STREAMABLE_HTTP_HOST: 'localhost',
+			NODE_OPTIONS: `--import=${preload}`,
+		});
+		await withDeadline(running.waitForStderr('lookup held'), 20_000, 'opening listener');
+
+		running.child.kill('SIGTERM');
+		running.child.kill('SIGUSR2');
+
+		expect(await withDeadline(running.exited, 20_000, 'early shutdown')).toEqual({
+			code: 0,
+			signal: null,
+		});
+		expect(countOf(running.stderr(), 'Server stopped, watchers cleaned up')).toBe(1);
+		expect(running.stderr()).not.toMatch(/running on|Fatal|failed/);
+		await expect(
+			fetch(`http://localhost:${port}/health`, { signal: AbortSignal.timeout(1000) })
+		).rejects.toThrow();
+	});
+
+	it('exits with code 1 at the deadline when initialization never ends', async () => {
+		const preload = new URL('./never-ending-restore.fixture.mjs', import.meta.url).href;
+		const { env } = await cliEnvironment();
+		const directory = await createTemporaryDirectory('tracelattice-cli-early-signal-');
+		const configPath = join(directory, 'config.json');
+		const dataDir = join(directory, 'data');
+		const persistence = { enabled: true, backend: 'file', options: { dataDir } };
+		await writeFile(configPath, JSON.stringify({ persistence }));
+		await mkdir(dataDir);
+		await writeFile(join(dataDir, 'snapshot.json'), 'never read');
+		const running = spawnCli({
+			...env,
+			TRACELATTICE_CONFIG: configPath,
+			TRACELATTICE_SHUTDOWN_DEADLINE_MS: '400',
+			NODE_OPTIONS: `--import=${preload}`,
+		});
+		await withDeadline(running.waitForStderr('restore held'), 20_000, 'held restore');
+
+		for (const signal of ['SIGTERM', 'SIGTERM', 'SIGINT'] as const) running.child.kill(signal);
+
+		await expectExit(running, 1);
+		expect(countOf(running.stderr(), 'CLI shutdown timed out after 400ms')).toBe(1);
+		expect(running.stderr()).not.toContain('running on');
+		expect(running.stdout()).toBe('');
+	});
+});
 describe('built CLI transport retention', () => {
 	it('rejects a second session at capacity', async () => {
 		const { running, origin } = await startHttpCli(capacityRetention);
