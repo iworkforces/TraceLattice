@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type {
 	PersistedBranchRecord,
 	PersistedSessionRecord,
@@ -1338,3 +1338,244 @@ describe('Task 10 partitioned startup restore', () => {
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+
+type ListField = 'available_mcp_tools' | 'available_skills';
+
+interface ListBackend {
+	readonly name: string;
+	/** Opens what `root` holds; Memory has only the instance the test keeps. */
+	readonly open: (root: string, maxHistorySize: number) => Promise<PersistenceBackend>;
+}
+
+const listBackends: readonly ListBackend[] = [
+	{
+		name: 'File',
+		open: async (dataDir, maxHistorySize) =>
+			await FilePersistence.create({ dataDir, maxHistorySize }),
+	},
+	{
+		name: 'SQLite',
+		open: async (root, maxHistorySize) =>
+			await SqlitePersistence.create({ dbPath: join(root, 'history.db'), maxHistorySize }),
+	},
+];
+const memoryBackend = (): ListBackend => {
+	let kept: MemoryPersistence | undefined;
+	return {
+		name: 'Memory',
+		open: async (_root, maxHistorySize) => (kept ??= new MemoryPersistence({ maxHistorySize })),
+	};
+};
+
+/** A session on one backend that can be restarted, on other limits as well. */
+class ListedSession {
+	static readonly SESSION = asSessionId('listed');
+	private _backend: PersistenceBackend | undefined;
+	private _history: HistoryManager | undefined;
+
+	constructor(
+		private readonly _open: ListBackend['open'],
+		private readonly _root: string
+	) {}
+
+	get history(): HistoryManager {
+		if (this._history === undefined) throw new Error('the session is not started');
+		return this._history;
+	}
+
+	async start(limits: { stored: number; live?: number }): Promise<void> {
+		await this.stop();
+		this._backend = await this._open(this._root, limits.stored);
+		this._history = new HistoryManager({
+			persistence: this._backend,
+			persistenceHistorySize: limits.stored,
+			persistenceFlushInterval: 60_000,
+			maxHistorySize: limits.live,
+		});
+		await this._history.loadFromPersistence();
+	}
+
+	/** Saves everything and closes the backend, except Memory, which would lose it. */
+	async stop(): Promise<void> {
+		await this._history?.shutdown();
+		if (!(this._backend instanceof MemoryPersistence)) await this._backend?.close();
+		this._history = undefined;
+		this._backend = undefined;
+	}
+
+	async add(number: number, fields: Partial<ThoughtData> = {}): Promise<void> {
+		this.history.addThought(thought(ListedSession.SESSION, number, fields));
+		await this.history._flushBuffer();
+	}
+
+	async stored(): Promise<readonly ThoughtData[]> {
+		return (await this._backend?.loadHistoryForSession(ListedSession.SESSION)) ?? [];
+	}
+
+	/** Numbers of the stored thoughts that carry the list. */
+	async carriers(field: ListField): Promise<number[]> {
+		return (await this.stored())
+			.filter((stored) => stored[field] !== undefined)
+			.map((stored) => stored.thought_number);
+	}
+
+	lists(): { tools: string[] | undefined; skills: string[] | undefined } {
+		return {
+			tools: this.history.getAvailableMcpTools(ListedSession.SESSION),
+			skills: this.history.getAvailableSkills(ListedSession.SESSION),
+		};
+	}
+
+	/** The lists that a second server started on the same stored state would know. */
+	async listsAfterRestart(): Promise<ReturnType<ListedSession['lists']>> {
+		const reader = new ListedSession(async () => {
+			const persistence = new MemoryPersistence();
+			for (const stored of await this.stored()) {
+				await persistence.saveThoughtForSession(ListedSession.SESSION, stored);
+			}
+			return persistence;
+		}, this._root);
+		await reader.start({ stored: 10_000 });
+		const lists = reader.lists();
+		await reader.stop();
+		return lists;
+	}
+}
+
+describe.each([memoryBackend, ...listBackends.map((backend) => () => backend)])(
+	'tool and skill lists in stored history (%#)',
+	(backendFor) => {
+		const backend = backendFor();
+		const NONE = { tools: undefined, skills: undefined };
+		const FIRST = { available_mcp_tools: ['Read', 'Grep'], available_skills: ['commit'] };
+		let root: string;
+		let session: ListedSession;
+
+		beforeEach(async () => {
+			root = await mkdtemp(join(tmpdir(), 'tracelattice-lists-'));
+			session = new ListedSession(backendFor().open, root);
+		});
+		afterEach(async () => {
+			await session.stop();
+			await rm(root, { recursive: true, force: true });
+		});
+
+		it.each([
+			{ restartEvery: 1, restarts: 'before every thought' },
+			{ restartEvery: 3, restarts: 'before every third thought' },
+			{ restartEvery: 100, restarts: 'never' },
+		])(
+			`${backend.name}: knows both lists after every save when restarted $restarts`,
+			async ({ restartEvery }) => {
+				// Given: storage keeps four thoughts, live state far more; only a branch keeps the first.
+				const limits = { stored: 4 };
+				await session.start(limits);
+				expect(session.lists()).toEqual(NONE);
+				await session.add(1, { ...FIRST, branch_id: asBranchId('b'), branch_from_thought: 1 });
+				const current = { tools: ['Read', 'Grep'], skills: ['commit'] };
+
+				for (let number = 2; number <= 16; number++) {
+					// When
+					if (number % restartEvery === 0) await session.start(limits);
+					const changes = number === 7 ? { available_mcp_tools: ['Bash'] } : {};
+					if (number === 7) current.tools = ['Bash'];
+					await session.add(number, changes);
+
+					// Then
+					expect(session.lists(), `thought ${number}`).toEqual(current);
+					expect(await session.listsAfterRestart(), `thought ${number}`).toEqual(current);
+				}
+				expect(await session.stored()).toHaveLength(4);
+				expect(await session.carriers('available_mcp_tools')).toEqual([15]);
+				expect(await session.carriers('available_skills')).toEqual([13]);
+			}
+		);
+
+		it(`${backend.name}: stores each list on one thought while its carrier is kept`, async () => {
+			await session.start({ stored: 200 });
+			await session.add(1, FIRST);
+			for (let number = 2; number <= 150; number++) await session.add(number);
+
+			expect(await session.stored()).toHaveLength(150);
+			expect(await session.carriers('available_mcp_tools')).toEqual([1]);
+			expect(await session.carriers('available_skills')).toEqual([1]);
+		});
+
+		it(`${backend.name}: finds a carrier older than a live limit that was lowered`, async () => {
+			// Given
+			await session.start({ stored: 100, live: 100 });
+			await session.add(1, FIRST);
+			for (let number = 2; number <= 30; number++) await session.add(number);
+
+			// When
+			await session.start({ stored: 100, live: 5 });
+
+			// Then
+			const expected = { tools: ['Read', 'Grep'], skills: ['commit'] };
+			const live = (): readonly ThoughtData[] => session.history.getHistory(ListedSession.SESSION);
+			expect(session.lists()).toEqual(expected);
+			expect(live().map((entry) => entry.available_mcp_tools)).toEqual(Array(5).fill(undefined));
+
+			// When
+			await session.add(31);
+			await session.start({ stored: 100, live: 5 });
+
+			// Then
+			expect(session.lists()).toEqual(expected);
+			expect(live().at(-1)).toMatchObject(FIRST);
+			expect(await session.carriers('available_skills')).toEqual([1, 31]);
+		});
+
+		it(`${backend.name}: loads rows that repeat the lists and stops repeating them`, async () => {
+			// Given: an older version stored both lists on every thought.
+			const rows = [1, 2, 3, 4].map((number) => thought(ListedSession.SESSION, number, FIRST));
+			const older = await backendFor().open(root, 4);
+			for (const row of rows) await older.saveThoughtForSession(ListedSession.SESSION, row);
+			if (older instanceof MemoryPersistence) session = new ListedSession(async () => older, root);
+			else await older.close();
+
+			// When
+			await session.start({ stored: 4 });
+
+			// Then
+			expect(session.history.getHistory(ListedSession.SESSION)).toEqual(rows);
+			expect(await session.stored()).toEqual(rows);
+			expect(session.lists()).toEqual({ tools: ['Read', 'Grep'], skills: ['commit'] });
+
+			// When
+			for (const number of [5, 6, 7]) await session.add(number);
+			expect(await session.carriers('available_mcp_tools')).toEqual([4]);
+			await session.add(8);
+
+			// Then
+			expect(await session.carriers('available_mcp_tools')).toEqual([8]);
+			expect(await session.listsAfterRestart()).toEqual(session.lists());
+		});
+	}
+);
+
+it.each(listBackends)(
+	'$name: carries the lists on when the stored limit was lowered',
+	async ({ open }) => {
+		const root = await mkdtemp(join(tmpdir(), 'tracelattice-lists-'));
+		const session = new ListedSession(open, root);
+		try {
+			// Given
+			await session.start({ stored: 100 });
+			await session.add(1, { available_mcp_tools: ['Read'] });
+			await session.add(2, { available_skills: ['commit'] });
+			for (let number = 3; number <= 20; number++) await session.add(number);
+
+			// When: the next save drops all but the last three thoughts.
+			await session.start({ stored: 3 });
+			await session.add(21);
+
+			// Then
+			expect(await session.stored()).toHaveLength(3);
+			expect(await session.listsAfterRestart()).toEqual({ tools: ['Read'], skills: ['commit'] });
+		} finally {
+			await session.stop();
+			await rm(root, { recursive: true, force: true });
+		}
+	}
+);

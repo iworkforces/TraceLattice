@@ -408,6 +408,8 @@ SQLite selects its driver by runtime. Bun, including the packed `tracelattice` C
 
 Startup File/SQLite restore reads supported retained durable records with provenance restrictions; it doesn't restore all transient auxiliary state. It repairs retained backtrack copies without writing the snapshot, ignores an absent retained target, and rejects an ambiguous retained numeric target. Only thoughts admitted before a backtrack can make its target ambiguous, so a session that backs out of a step and reuses its number restarts normally. A thought that survives only in a branch counts as older than everything still in the history. TTL and capacity eviction remove live state without deleting durable records, but ordinary access doesn't reload them. Evidence pruned from durable storage by retention or deleted by explicit reset cannot be recovered. With persistence disabled, state cannot resume across restart; process-local expiration markers are also lost on restart.
 
+A thought carries `available_mcp_tools` or `available_skills` when the client sent that list with it, or when the last thought that carries the list is about to leave the history. `getHistory` therefore shows a list only on the thoughts that carry it, while every response shows the current lists. Startup restore takes each list from the newest stored thought that carries it.
+
 Branches and revisions may legally reuse thought numbers. A numeric `verification_target` must uniquely identify a retained thought identity in the same session, so avoid reusing numbers when you intend unique numeric verification references. Targets may have any thought type. Recording a verification outcome requires an explicit result of `0` or `1` and a non-retracted target with confidence.
 
 ## Development

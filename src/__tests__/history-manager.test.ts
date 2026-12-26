@@ -342,6 +342,104 @@ describe('HistoryManager', () => {
 			expect(manager.getAvailableMcpTools(SESSION_ID)).toBeUndefined();
 			expect(manager.getAvailableSkills(SESSION_ID)).toBeUndefined();
 		});
+
+		it('keeps its own copy of a list that the caller changes later', async () => {
+			// Given
+			const persistence = new MemoryPersistence({ maxHistorySize: 3 });
+			const create = () =>
+				new HistoryManager({
+					persistence,
+					persistenceHistorySize: 3,
+					persistenceFlushInterval: 60_000,
+				});
+			const manager = create();
+			const [tools, skills] = [['Read'], ['commit']];
+			const add = (thoughtNumber: number, fields: Partial<ThoughtData> = {}): void =>
+				manager.addThought(
+					createTestThought({
+						id: `listed-${thoughtNumber}`,
+						thought_number: thoughtNumber,
+						available_mcp_tools: undefined,
+						available_skills: undefined,
+						...fields,
+					})
+				);
+			add(1, { available_mcp_tools: tools, available_skills: skills });
+
+			// When: the lists that were passed in and every list that was handed out are changed.
+			tools.push('passed in');
+			skills.length = 0;
+			manager.getAvailableMcpTools(SESSION_ID)?.push('handed out');
+			manager.getAvailableSkills(SESSION_ID)?.push('handed out');
+			(manager.inspectSession(SESSION_ID).availableMcpTools as string[]).push('inspected');
+			for (const thoughtNumber of [2, 3, 4]) add(thoughtNumber);
+			const carrier = manager.getHistory(SESSION_ID).at(-1);
+			expect(carrier).toMatchObject({
+				available_mcp_tools: ['Read'],
+				available_skills: ['commit'],
+			});
+			carrier?.available_mcp_tools?.push('from history');
+
+			// Then
+			expect(manager.getAvailableMcpTools(SESSION_ID)).toEqual(['Read']);
+			expect(manager.getAvailableSkills(SESSION_ID)).toEqual(['commit']);
+			await manager.shutdown();
+			const restarted = create();
+			await restarted.loadFromPersistence();
+			expect(restarted.getAvailableMcpTools(SESSION_ID)).toEqual(['Read']);
+			expect(restarted.getAvailableSkills(SESSION_ID)).toEqual(['commit']);
+			await restarted.shutdown();
+		});
+
+		it.each(['resetSession', 'resetAll', 'eviction'])(
+			'forgets both lists and where they were with %s',
+			async (cleared) => {
+				// Given
+				const manager = new HistoryManager({ maxHistorySize: 4 });
+				const add = (thoughtNumber: number, fields: Partial<ThoughtData> = {}): void =>
+					manager.addThought(
+						createTestThought({
+							thought_number: thoughtNumber,
+							available_mcp_tools: undefined,
+							available_skills: undefined,
+							...fields,
+						})
+					);
+				const carriers = (field: 'available_mcp_tools' | 'available_skills'): number[] =>
+					manager
+						.getHistory(SESSION_ID)
+						.filter((thought) => thought[field] !== undefined)
+						.map((thought) => thought.thought_number);
+				add(1, { available_mcp_tools: ['Read'], available_skills: ['commit'] });
+				for (const thoughtNumber of [2, 3, 4, 5]) add(thoughtNumber);
+				expect(carriers('available_mcp_tools')).toEqual([5]);
+				expect(carriers('available_skills')).toEqual([5]);
+
+				// When
+				if (cleared === 'eviction') {
+					const internals = manager as unknown as {
+						_evictSessions(sessionIds: readonly SessionId[]): Promise<void>;
+					};
+					await internals._evictSessions([SESSION_ID]);
+				}
+				await (cleared === 'resetAll' ? manager.resetAll() : manager.resetSession(SESSION_ID));
+
+				// Then
+				for (let thoughtNumber = 1; thoughtNumber <= 9; thoughtNumber++) add(thoughtNumber);
+				expect(manager.getAvailableMcpTools(SESSION_ID)).toBeUndefined();
+				expect(manager.getAvailableSkills(SESSION_ID)).toBeUndefined();
+				expect(carriers('available_mcp_tools')).toEqual([]);
+				expect(carriers('available_skills')).toEqual([]);
+
+				// When: one list is sent again, its position starts from there.
+				add(10, { available_skills: ['review'] });
+				for (const thoughtNumber of [11, 12, 13]) add(thoughtNumber);
+				expect(carriers('available_skills')).toEqual([10]);
+				add(14);
+				expect(carriers('available_skills')).toEqual([14]);
+				expect(carriers('available_mcp_tools')).toEqual([]);
+			}
+		);
 	});
 
 	describe('Flush buffer pipeline', () => {

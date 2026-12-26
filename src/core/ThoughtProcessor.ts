@@ -83,6 +83,8 @@ type ReasoningSignalBundle = {
 
 type ProcessedThoughtResponseState = {
 	readonly thought: ThoughtData;
+	readonly availableMcpTools: readonly string[] | undefined;
+	readonly availableSkills: readonly string[] | undefined;
 	readonly reasoning: {
 		readonly confidenceSignals: ConfidenceSignalsResult;
 		readonly reasoningStats: ReasoningStatsResult;
@@ -465,14 +467,6 @@ export class ThoughtProcessor {
 		const validationSnapshot = resetState
 			? ThoughtProcessor._emptySessionSnapshot()
 			: this.historyManager.inspectSession(sessionId);
-		if (!resetState) {
-			if (!thought.available_mcp_tools && validationSnapshot.availableMcpTools) {
-				thought.available_mcp_tools = [...validationSnapshot.availableMcpTools];
-			}
-			if (!thought.available_skills && validationSnapshot.availableSkills) {
-				thought.available_skills = [...validationSnapshot.availableSkills];
-			}
-		}
 		const resolveThoughtReference = resetState
 			? () => ({ kind: 'missing' as const })
 			: (thoughtNumber: number) =>
@@ -541,6 +535,9 @@ export class ThoughtProcessor {
 
 		return this._buildSuccessResponse({
 			thought: checkedInput,
+			// The thought itself carries a list only now and then; the client always sees the current one.
+			availableMcpTools: checkedInput.available_mcp_tools ?? validationSnapshot.availableMcpTools,
+			availableSkills: checkedInput.available_skills ?? validationSnapshot.availableSkills,
 			reasoning: {
 				confidenceSignals: signals.confidenceSignals,
 				reasoningStats: signals.reasoningStats,
@@ -629,8 +626,8 @@ export class ThoughtProcessor {
 							next_thought_needed: state.thought.next_thought_needed ?? true,
 							branches: this.historyManager.getBranchIds(sessionId),
 							thought_history_length: this.historyManager.getHistoryLength(sessionId),
-							available_mcp_tools: state.thought.available_mcp_tools,
-							available_skills: state.thought.available_skills,
+							available_mcp_tools: state.availableMcpTools,
+							available_skills: state.availableSkills,
 							current_step: state.thought.current_step,
 							previous_steps: state.thought.previous_steps,
 							remaining_steps: state.thought.remaining_steps,

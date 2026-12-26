@@ -40,6 +40,7 @@ import type {
 	IHistoryManager,
 	ThoughtAdmissionContext,
 } from './IHistoryManager.js';
+import { InheritedLists } from './InheritedLists.js';
 import { PersistenceBuffer, type PersistenceEventEmitter } from './PersistenceBuffer.js';
 import { SessionManager } from './SessionManager.js';
 import { SessionResetCoordinator, type ReplacementSlot } from './SessionResetCoordinator.js';
@@ -64,8 +65,7 @@ interface SessionState {
 	thought_history: ThoughtData[];
 	branches: Record<string, ThoughtData[]>;
 	verificationTargets: VerificationTargetIndex;
-	availableMcpTools: string[] | undefined;
-	availableSkills: string[] | undefined;
+	lists: InheritedLists;
 	lastAccessedAt: number;
 	branchIdentities: Set<BranchId>;
 	/** Branches that changed since they were last queued: saved while live, deleted otherwise. */
@@ -143,6 +143,8 @@ export class HistoryManager implements IHistoryManager {
 	private _sessions: Map<SessionId, SessionState> = new Map();
 	private readonly _expiredSessions = new Map<SessionId, { readonly owner: string | undefined }>();
 	private _maxHistorySize: number;
+	/** Thoughts that both live and stored history keep; one of them carries each current list. */
+	private readonly _sharedHistorySize: number;
 	private _maxBranches: number;
 	private _maxBranchSize: number;
 	private _logger: Logger;
@@ -177,6 +179,12 @@ export class HistoryManager implements IHistoryManager {
 				applied: ABSOLUTE_MAX_HISTORY_SIZE,
 			});
 		}
+		const storedHistorySize = config.persistenceHistorySize ?? ABSOLUTE_MAX_HISTORY_SIZE;
+		// Storage without a positive limit keeps every thought.
+		this._sharedHistorySize =
+			storedHistorySize > 0
+				? Math.min(this._maxHistorySize, storedHistorySize)
+				: this._maxHistorySize;
 		this._maxBranches = config.maxBranches ?? 50;
 		this._maxBranchSize = config.maxBranchSize || 100;
 		this._persistence = config.persistence ?? null;
@@ -215,7 +223,7 @@ export class HistoryManager implements IHistoryManager {
 				maxRetries: config.persistenceMaxRetries ?? 3,
 				maxPendingThoughtsPerSession: config.persistenceMaxPendingThoughtsPerSession ?? 10_000,
 				writeTimeout: config.persistenceWriteTimeout,
-				durableHistorySize: config.persistenceHistorySize ?? ABSOLUTE_MAX_HISTORY_SIZE,
+				durableHistorySize: storedHistorySize,
 				persistBranches: config.persistBranches ?? true,
 				eventEmitter: this._eventEmitter,
 				logger: this._logger,
@@ -527,8 +535,7 @@ export class HistoryManager implements IHistoryManager {
 			thought_history: [],
 			branches: {},
 			verificationTargets: new VerificationTargetIndex(),
-			availableMcpTools: undefined,
-			availableSkills: undefined,
+			lists: new InheritedLists(),
 			lastAccessedAt: Date.now(),
 			branchIdentities: new Set<BranchId>(),
 			changedBranchIds: new Set<BranchId>(),
@@ -583,7 +590,7 @@ export class HistoryManager implements IHistoryManager {
 
 	/**
 	 * Adds a thought to the history. Routes per-session, applies retraction for backtrack,
-	 * caches tools/skills, trims, branches, emits DAG edges, and buffers for persistence.
+	 * tracks the tool and skill lists, trims, branches, emits DAG edges, and buffers for persistence.
 	 */
 	public addThought(thought: ThoughtData, context?: ThoughtAdmissionContext): void {
 		const sessionId = asSessionId(thought.session_id);
@@ -629,8 +636,10 @@ export class HistoryManager implements IHistoryManager {
 			assertBranchNamed(registerBranchId);
 			assertBranchUnused(this._sessions.get(sessionId), registerBranchId);
 		}
+		const dueLists = this._sessions.get(sessionId)?.lists.dueOn(thought, this._sharedHistorySize);
 		// Copying can fail on the thought's own values, so it comes before any change.
-		const queuedThought = this._persistenceBuffer?.prepareThought(thought) ?? thought;
+		const queuedThought =
+			this._persistenceBuffer?.prepareThought({ ...thought, ...dueLists }) ?? thought;
 		const session = this._getOrCreateSession(sessionId, owner);
 		// Nothing below refuses the thought, so its branch can be registered and evict another one.
 		const droppedIds = new Set<ThoughtId>();
@@ -644,6 +653,8 @@ export class HistoryManager implements IHistoryManager {
 			'Total thought requests added to history'
 		);
 
+		Object.assign(thought, dueLists);
+		session.lists.record(thought);
 		session.thought_history.push(thought);
 		this._referenceIndex.add(sessionId, thought);
 		this._recordVerificationTarget(sessionId, session, thought, resolvedReferences);
@@ -652,14 +663,6 @@ export class HistoryManager implements IHistoryManager {
 		// as retracted (append-only — target remains in history).
 		if (resolvedReferences.backtrackTargetThoughtId !== undefined) {
 			this._applyRetraction(sessionId, session, resolvedReferences.backtrackTargetThoughtId);
-		}
-
-		// Cache available_mcp_tools/available_skills for cross-call persistence
-		if (thought.available_mcp_tools) {
-			session.availableMcpTools = thought.available_mcp_tools;
-		}
-		if (thought.available_skills) {
-			session.availableSkills = thought.available_skills;
 		}
 
 		if (thought.branch_from_thought && thought.branch_id) {
@@ -988,10 +991,8 @@ export class HistoryManager implements IHistoryManager {
 			) as Record<BranchId, readonly ThoughtData[]>,
 			verificationTargets: new Map(session.verificationTargets.targets),
 			branchIds: Array.from(session.branchIdentities),
-			availableMcpTools:
-				session.availableMcpTools === undefined ? undefined : [...session.availableMcpTools],
-			availableSkills:
-				session.availableSkills === undefined ? undefined : [...session.availableSkills],
+			availableMcpTools: session.lists.get('available_mcp_tools'),
+			availableSkills: session.lists.get('available_skills'),
 		};
 	}
 
@@ -1052,11 +1053,11 @@ export class HistoryManager implements IHistoryManager {
 	}
 
 	public getAvailableMcpTools(sessionId: string): string[] | undefined {
-		return this._findSession(sessionId)?.availableMcpTools;
+		return this._findSession(sessionId)?.lists.get('available_mcp_tools');
 	}
 
 	public getAvailableSkills(sessionId: string): string[] | undefined {
-		return this._findSession(sessionId)?.availableSkills;
+		return this._findSession(sessionId)?.lists.get('available_skills');
 	}
 
 	public getBranch(branchId: BranchId, sessionId: string): ThoughtData[] | undefined {
@@ -1122,17 +1123,8 @@ export class HistoryManager implements IHistoryManager {
 		referenceIndex: ThoughtReferenceIndex
 	): SessionState {
 		const session = this._createSessionState(undefined, 'restored');
-		for (let index = restored.history.length - 1; index >= 0; index--) {
-			const thought = restored.history[index];
-			if (thought === undefined) continue;
-			if (session.availableMcpTools === undefined && thought.available_mcp_tools !== undefined) {
-				session.availableMcpTools = [...thought.available_mcp_tools];
-			}
-			if (session.availableSkills === undefined && thought.available_skills !== undefined) {
-				session.availableSkills = [...thought.available_skills];
-			}
-			if (session.availableMcpTools !== undefined && session.availableSkills !== undefined) break;
-		}
+		// Live state may keep fewer thoughts than storage, so the lists come from all of them.
+		session.lists = InheritedLists.fromHistory(restored.history);
 		session.thought_history = restored.history.slice(-this._maxHistorySize);
 		const retainedStart = Math.max(0, restored.branches.length - this._maxBranches);
 		// Storage still holds the older content of the branches recorded as changed here; the first

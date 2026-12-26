@@ -638,6 +638,56 @@ describe('ThoughtProcessor', () => {
 			const parsed = JSON.parse(result.content[0]!.text);
 			expect(parsed.available_skills).toBeUndefined();
 		});
+
+		it('shows both lists in every response but keeps them only where the client sent them', async () => {
+			// Given
+			const history = new HistoryManager();
+			const subject = new ThoughtProcessor(history, new ThoughtFormatter(), createEvaluator());
+			const sessionId = asSessionId('listed-once');
+			const send = async (thoughtNumber: number, fields: Partial<ThoughtData> = {}) => {
+				const result = await subject.process({
+					thought: `Thought ${thoughtNumber}`,
+					thought_number: thoughtNumber,
+					total_thoughts: 40,
+					next_thought_needed: true,
+					session_id: sessionId,
+					...fields,
+				});
+				const { available_mcp_tools, available_skills } = JSON.parse(
+					result.content[0]!.text
+				) as ThoughtData;
+				return { available_mcp_tools, available_skills };
+			};
+			const sent = new Map<number, Partial<ThoughtData>>([
+				[1, { available_mcp_tools: ['Read', 'Grep'], available_skills: ['commit'] }],
+				[10, { available_mcp_tools: ['Bash'] }],
+				[20, { available_skills: [] }],
+			]);
+			const expected: Partial<ThoughtData> = {};
+
+			// When / Then
+			for (let thoughtNumber = 1; thoughtNumber <= 40; thoughtNumber++) {
+				const fields = sent.get(thoughtNumber) ?? {};
+				Object.assign(expected, fields);
+				expect(await send(thoughtNumber, fields)).toEqual(expected);
+			}
+			const carriers = history
+				.getHistory(sessionId)
+				.filter((thought) => thought.available_mcp_tools ?? thought.available_skills)
+				.map(({ thought_number, available_mcp_tools, available_skills }) => [
+					thought_number,
+					{
+						...(available_mcp_tools && { available_mcp_tools }),
+						...(available_skills && { available_skills }),
+					},
+				]);
+			expect(carriers).toEqual([...sent]);
+
+			// When: the replacement of a reset session has no lists to inherit.
+			const replaced = await send(1, { reset_state: true } as Partial<ThoughtData>);
+			expect(replaced).toEqual({});
+			await history.shutdown();
+		});
 	});
 
 	describe('ThoughtEvaluator Integration', () => {

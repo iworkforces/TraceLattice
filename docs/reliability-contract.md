@@ -100,6 +100,8 @@ Expiration markers contain only the session identity and former owner, never his
 
 Restart loses expiration markers. With persistence disabled, state cannot resume across restart. Startup File/SQLite restore restores supported retained durable records from one backend read, subject to provenance restrictions, not all transient auxiliary state; a failure at any step leaves live state untouched; ordinary access to an expired session doesn't trigger runtime restore.
 
+The current tool list and the current skill list of a session are each stored on at least one thought of its main history. A thought carries a list when the client sent it, or when the last thought that carries it is about to leave the live history or the stored history, whichever is shorter. Restore takes each list from the newest stored thought that carries it, so a restart after any completed write restores both. The stored limit is `persistence.options.maxHistorySize` (10000 by default). An injected backend that keeps fewer main-history thoughts than that can lose a list.
+
 Branches and revisions may legally reuse thought numbers, but numeric `verification_target` must uniquely identify a retained thought identity in the same session. Clients should avoid reusing numbers when they intend unique numeric verification references. Targets may have any thought type. Recording a verification outcome requires an explicit result of `0` or `1` and a non-retracted target with confidence.
 
 `dispose()` is the complete library cleanup operation. It stops admission, drains or reports persistence failure, stops watchers and suspension timers, closes server-owned persistence, and disposes container-owned resources.
