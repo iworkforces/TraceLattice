@@ -15,6 +15,7 @@ import {
 	type BranchId,
 	type SessionId,
 } from '../../contracts/ids.js';
+import type { PersistenceWork } from '../../contracts/persistence-work.js';
 import type { Summary } from '../../core/compression/Summary.js';
 import type { Edge } from '../../core/graph/Edge.js';
 import { HistoryManager } from '../../core/HistoryManager.js';
@@ -24,6 +25,7 @@ import {
 	type PersistenceEventEmitter,
 	type PersistenceYield,
 } from '../../core/PersistenceBuffer.js';
+import { createWorkFailure } from '../../core/PersistenceWorkFailure.js';
 import { PersistenceWorkQueue } from '../../core/PersistenceWorkQueue.js';
 import { PersistenceWriter, type PersistenceDelay } from '../../core/PersistenceWriter.js';
 import type { ThoughtData } from '../../core/thought.js';
@@ -2991,7 +2993,8 @@ describe('PersistenceBuffer recorded backend call order', () => {
 
 	/**
 	 * Recorded from the queue that scanned every entry for each write. The two sequences with a retry
-	 * wait were recorded again when other sessions started to write during that wait.
+	 * wait were recorded again when other sessions started to write during that wait, and the time-based
+	 * retry when a snapshot started to take over the backoff of the failed one it replaces.
 	 */
 	const RECORDED_ORDERS: readonly (Script & { name: string; calls: readonly string[] })[] = [
 		{
@@ -3013,8 +3016,8 @@ describe('PersistenceBuffer recorded backend call order', () => {
 			timer: true,
 			calls: [
 				'a:t1! c:x-! b:t4! c:t6 c:t14 c:y- c:e19! c:t20! a:t1! b:t4 b:t13! c:t20! b:t13!',
-				'a:t1! c:t20 c:x31 c:e32! c:s41 c:t43! b:t13 b:t16 b:t28 b:t30 c:e32! b:e36! b:y39!',
-				'b:t42 c:t43 b:t45 b:s46! b:x47 b:e36 b:y39 b:s46! c:e32 b:e49 a:t1 a:t2! b:s46 b:t50',
+				'a:t1! c:t20 c:x31 c:e32! c:s41 c:t43! b:t13 b:t16 b:t28 b:t30 b:e36! b:y39! b:t42',
+				'c:t43 b:t45 b:s46! b:x47 c:e32! b:e36 b:y39 b:s46! b:e49 a:t1 a:t2! c:e32 b:s46 b:t50',
 				'b:t52!',
 			],
 		},
@@ -4224,5 +4227,409 @@ describe('persistenceError listener of a finished thought', () => {
 		expect(() =>
 			manager.addThought(createTestThought({ id: 'late', session_id: SESSION }))
 		).toThrow(expect.objectContaining({ code: 'SESSION_LIFECYCLE_CLOSED' }));
+	});
+});
+
+describe('PersistenceBuffer replaced failed snapshots', () => {
+	const [A, B] = [asSessionId('carry-a'), asSessionId('carry-b')];
+	const BRANCH = asBranchId('carried');
+	const FLUSH_MS = 10_000;
+
+	type Snapshot = 'edges' | 'branch' | 'branch deletion' | 'summaries';
+	const SNAPSHOTS: readonly Snapshot[] = ['edges', 'branch', 'branch deletion', 'summaries'];
+
+	/** Accepts snapshot number `n` of its kind, which replaces the one before it. */
+	function acceptSnapshot(harness: Harness, kind: Snapshot, n: number): void {
+		switch (kind) {
+			case 'edges':
+				return acceptEdges(harness, A, [edge(A, 'carried', n)]);
+			case 'branch':
+				return acceptBranch(harness.buffer, A, BRANCH, [createTestThought({ thought_number: n })]);
+			case 'branch deletion':
+				return acceptBranchDelete(harness.buffer, A, BRANCH);
+			case 'summaries':
+				return acceptSummaries(harness.buffer, A, [{ ...summary(A, 'carried'), createdAt: n }]);
+		}
+	}
+
+	interface CarryHarness extends Harness {
+		readonly persistence: RecordingPersistence;
+		/** Snapshot calls as `number@milliseconds`; a branch deletion has the number 0. */
+		readonly calls: string[];
+		readonly events: Error[];
+		/** Settles the call for a snapshot number. */
+		readonly store: { answer: (n: number) => Promise<void> };
+	}
+
+	const refuse = async (): Promise<void> => {
+		throw new ExpectedWriteError('snapshot store down');
+	};
+
+	function createCarryHarness(options: Partial<HarnessOptions> = {}): CarryHarness {
+		const calls: string[] = [];
+		const events: Error[] = [];
+		const store: CarryHarness['store'] = { answer: refuse };
+		const startedAt = Date.now();
+		const call = (n = 0): Promise<void> => {
+			calls.push(`${n}@${Date.now() - startedAt}`);
+			return store.answer(n);
+		};
+		const persistence = new RecordingPersistence({
+			branch: ({ thoughts }) => call(thoughts[0]?.thought_number),
+			branchDelete: () => call(),
+			edges: ({ snapshot }) => call(snapshot[0]?.createdAt),
+			summaries: ({ snapshot }) => call(snapshot[0]?.createdAt),
+		});
+		const eventEmitter: PersistenceEventEmitter = {
+			emit(_event, payload) {
+				events.push(payload.error);
+				return true;
+			},
+		};
+		const { buffer } = createHarness({
+			persistence,
+			flushInterval: FLUSH_MS,
+			eventEmitter,
+			...options,
+		});
+		return { buffer, persistence, calls, events, store };
+	}
+
+	it.each(SNAPSHOTS)(
+		'backs off and reports once while twenty thoughts replace the failing %s',
+		async (kind) => {
+			// Given
+			const harness = createCarryHarness();
+			harness.buffer.startFlushTimer();
+
+			// When: every flush interval brings a thought with a newer snapshot
+			for (let n = 1; n <= 20; n += 1) {
+				acceptThought(harness, A, n);
+				acceptSnapshot(harness, kind, n);
+				await vi.advanceTimersByTimeAsync(FLUSH_MS);
+			}
+
+			// Then: the pauses are those of one write that is never replaced, one minute at most
+			const number = (n: number): number => (kind === 'branch deletion' ? 0 : n);
+			expect(harness.calls).toEqual(
+				[1, 2, 4, 8, 14, 20].map((n) => `${number(n)}@${n * FLUSH_MS}`)
+			);
+			expect(harness.events).toHaveLength(1);
+			expect(harness.persistence.thoughtWrites).toHaveLength(20);
+			expect(harness.buffer.getBacklogView().retainedFailureCount).toBe(1);
+		}
+	);
+
+	it.each(SNAPSHOTS)(
+		'treats a session as failed while a failure is carried for its %s',
+		async (kind) => {
+			// Given
+			const harness = createCarryHarness();
+			const { buffer, calls } = harness;
+			acceptSnapshot(harness, kind, 1);
+			await settle(drain(buffer));
+
+			// When
+			acceptSnapshot(harness, kind, 2);
+
+			// Then: readiness, eviction planning and a session drain see the failure
+			expect(buffer.getBacklogView().retainedFailureCount).toBe(1);
+			expect(buffer.sessionEvictionState(A)).toBe('failed');
+			expect(buffer.canRetryEviction(A)).toBe(false);
+			expect(await settle(drainSession(buffer, A))).toMatchObject({
+				reason: { failures: [{ sessionId: A, attempts: 1 }] },
+			});
+			expect(calls).toHaveLength(2);
+
+			// Then: so does an eviction that must not send anything before the retry is due
+			acceptSnapshot(harness, kind, 3);
+			const evicted = vi.fn(async () => undefined);
+			const eviction = buffer.withSessionEvictionBarrier(A, evicted, { retry: true });
+			await expect(eviction).rejects.toMatchObject({ code: 'PERSISTENCE_DRAIN' });
+			expect(evicted).not.toHaveBeenCalled();
+			expect(calls).toHaveLength(2);
+		}
+	);
+
+	it('sends the newest snapshot at once in an explicit drain, and one success resets the backoff', async () => {
+		// Given: three failures, so the next background retry is four flush intervals away
+		const harness = createCarryHarness();
+		harness.buffer.startFlushTimer();
+		acceptSnapshot(harness, 'edges', 1);
+		await vi.advanceTimersByTimeAsync(4 * FLUSH_MS);
+		acceptSnapshot(harness, 'edges', 2);
+
+		// When
+		harness.store.answer = async () => undefined;
+		const outcome = await settle(drain(harness.buffer));
+		const retainedAfterSuccess = harness.buffer.getBacklogView().retainedFailureCount;
+		harness.store.answer = refuse;
+		acceptSnapshot(harness, 'edges', 3);
+		await vi.advanceTimersByTimeAsync(2 * FLUSH_MS);
+
+		// Then
+		expect(outcome).toEqual({ status: 'fulfilled' });
+		expect(retainedAfterSuccess).toBe(0);
+		expect(harness.calls).toEqual([
+			'1@10000',
+			'1@20000',
+			'1@40000',
+			'2@40000',
+			'3@50000',
+			'3@60000',
+		]);
+		expect(harness.events).toHaveLength(2);
+	});
+
+	it('reports a failure whose snapshot is replaced before the drain that retained it ends', async () => {
+		// Given: the edges fail while the same background drain still writes B's thought
+		const gate = createDeferred();
+		const harness = createCarryHarness({
+			persistence: new RecordingPersistence({ edges: refuse, thought: () => gate.promise }),
+		});
+		harness.buffer.startFlushTimer();
+		acceptSnapshot(harness, 'edges', 1);
+		acceptThought(harness, B, 1);
+		await vi.advanceTimersByTimeAsync(FLUSH_MS);
+
+		// When
+		acceptSnapshot(harness, 'edges', 2);
+		gate.resolve();
+		await vi.advanceTimersByTimeAsync(0);
+		const eventsAfterDrain = [...harness.events];
+		await vi.advanceTimersByTimeAsync(FLUSH_MS);
+
+		// Then: the failure names the replacement, and its own retry adds no second report
+		expect(eventsAfterDrain).toMatchObject([{ failures: [{ kind: 'edge', version: 2 }] }]);
+		expect(harness.events).toHaveLength(1);
+	});
+
+	it.each([
+		{ when: 'is in flight', maxRetries: 0, calls: ['1@10000', '1@20000', '2@20000'] },
+		{
+			when: 'waits for its next attempt',
+			maxRetries: 1,
+			calls: ['1@10000', '1@10000', '1@20000', '1@20000', '2@20000'],
+		},
+	])(
+		'starts a snapshot clean when the retry of the one it replaces $when',
+		async ({ maxRetries, calls }) => {
+			// Given: the background retry of a retained failure is held in its call or in its wait
+			let gate = Promise.resolve();
+			const harness = createCarryHarness({ maxRetries, delay: () => gate });
+			harness.store.answer = async (n) => {
+				if (n !== 1) return;
+				if (maxRetries === 0) await gate;
+				await refuse();
+			};
+			harness.buffer.startFlushTimer();
+			acceptSnapshot(harness, 'edges', 1);
+			await vi.advanceTimersByTimeAsync(FLUSH_MS);
+			const release = createDeferred();
+			gate = release.promise;
+			await vi.advanceTimersByTimeAsync(FLUSH_MS);
+
+			// When
+			acceptSnapshot(harness, 'edges', 2);
+			const { retainedFailureCount } = harness.buffer.getBacklogView();
+			const state = harness.buffer.sessionEvictionState(A);
+			release.resolve();
+			await vi.advanceTimersByTimeAsync(0);
+
+			// Then: the old write ends as a failure of its own version, and the new one is sent at once
+			expect({ retainedFailureCount, state }).toEqual({
+				retainedFailureCount: 0,
+				state: 'pending',
+			});
+			expect(harness.calls).toEqual(calls);
+			expect(harness.buffer.sessionEvictionState(A)).toBe('quiescent');
+			expect(harness.events).toHaveLength(1);
+		}
+	);
+});
+
+describe('PersistenceWorkQueue replaced failed snapshots', () => {
+	const SESSION = asSessionId('queue-carry');
+	const BRANCH = asBranchId('queue-branch');
+
+	type Accept = (queue: PersistenceWorkQueue) => PersistenceWork;
+	const save: Accept = (queue) => queue.replaceBranch(SESSION, BRANCH, []);
+	const remove: Accept = (queue) => queue.deleteBranch(SESSION, BRANCH);
+	const REPLACEMENTS: readonly { name: string; first: Accept; second: Accept }[] = [
+		{ name: 'replaceBranch', first: save, second: save },
+		{ name: 'replaceBranch after deleteBranch', first: remove, second: save },
+		{ name: 'deleteBranch', first: remove, second: remove },
+		{ name: 'deleteBranch after replaceBranch', first: save, second: remove },
+		{
+			name: 'replaceEdges',
+			first: (queue) => queue.replaceEdges(SESSION, []),
+			second: (queue) => queue.replaceEdges(SESSION, [edge(SESSION, 'new', 1)]),
+		},
+		{
+			name: 'replaceSummaries',
+			first: (queue) => queue.replaceSummaries(SESSION, []),
+			second: (queue) => queue.replaceSummaries(SESSION, [summary(SESSION, 'new')]),
+		},
+	];
+
+	/** Queue whose clock is `time.now` and whose n-th failure waits n times 100 ms. */
+	function createQueue(): { queue: PersistenceWorkQueue; time: { now: number } } {
+		const time = { now: 0 };
+		const schedule = { now: () => time.now, backoffAfter: (failures: number) => failures * 100 };
+		return { queue: new PersistenceWorkQueue(100, true, schedule), time };
+	}
+
+	function fail(queue: PersistenceWorkQueue, work: PersistenceWork, cause: string): boolean {
+		return queue.acknowledgeFailure(work, createWorkFailure(work, 4, cause));
+	}
+
+	/** @returns Everything that `root` still refers to, directly or not. */
+	function reachable(root: object): ReadonlySet<unknown> {
+		const found = new Set<unknown>([root]);
+		for (const value of found) {
+			if (typeof value !== 'object' || value === null) continue;
+			const entries = value instanceof Map || value instanceof Set ? value.entries() : [];
+			for (const child of [...Object.values(value), ...[...entries].flat()]) found.add(child);
+		}
+		return found;
+	}
+
+	it.each(REPLACEMENTS)(
+		'$name takes over the failure, its count and the next retry time',
+		({ first, second }) => {
+			// Given: two failures, so the next background retry is due at 200
+			const { queue, time } = createQueue();
+			const old = first(queue);
+			fail(queue, old, 'once');
+			fail(queue, old, 'twice');
+
+			// When
+			const work = second(queue);
+
+			// Then: the failure names the new write
+			expect(queue.currentFailures()).toEqual([createWorkFailure(work, 4, 'twice')]);
+			expect(queue.currentFailures(undefined, SESSION)).toHaveLength(1);
+			expect(queue.retainedFailureCount).toBe(1);
+			expect(queue.isRetainedFailure(work)).toBe(true);
+			expect(queue.hasSessionTerminalFailure(SESSION)).toBe(true);
+			expect(queue.pendingWorkCount).toBe(1);
+
+			// Then: a background selection waits as long as it would have waited for the old write
+			time.now = 199;
+			expect(queue.nextEligibleWork(new Set(), 'background')).toBeUndefined();
+			expect(queue.hasEligibleWork(new Set(), 'background', SESSION)).toBe(false);
+			time.now = 200;
+			expect(queue.nextEligibleWork(new Set(), 'background')).toBe(work);
+
+			// Then: its own failure is the third in a row, not a new one
+			expect(fail(queue, work, 'third')).toBe(false);
+			expect(queue.retainedFailureCount).toBe(1);
+			time.now = 499;
+			expect(queue.hasEligibleWork(new Set(), 'background')).toBe(false);
+			time.now = 500;
+			expect(queue.hasEligibleWork(new Set(), 'background')).toBe(true);
+
+			// Then: a success clears the state
+			queue.acknowledgeSuccess(work);
+			expect(queue.retainedFailureCount).toBe(0);
+			expect(fail(queue, first(queue), 'after success')).toBe(true);
+		}
+	);
+
+	it.each(REPLACEMENTS)('ignores late results of a write after $name', ({ first, second }) => {
+		// Given
+		const { queue, time } = createQueue();
+		const old = first(queue);
+		fail(queue, old, 'kept');
+		const work = second(queue);
+
+		// When
+		queue.replaceFailureCause(old, 'late');
+		const retained = fail(queue, old, 'late');
+		queue.acknowledgeSuccess(old);
+
+		// Then
+		expect(retained).toBe(false);
+		expect(queue.isRetainedFailure(old)).toBe(false);
+		expect(queue.currentFailures()).toEqual([createWorkFailure(work, 4, 'kept')]);
+		time.now = 99;
+		expect(queue.hasEligibleWork(new Set(), 'background')).toBe(false);
+		time.now = 100;
+		expect(queue.nextEligibleWork(new Set(), 'background')).toBe(work);
+	});
+
+	it.each(REPLACEMENTS)('$name inherits nothing from a write in flight', ({ first, second }) => {
+		// Given: a background generation sends a retained failure again
+		const { queue, time } = createQueue();
+		const old = first(queue);
+		fail(queue, old, 'retained');
+		time.now = 100;
+		const selected = new Set<string>();
+		expect(queue.nextEligibleWork(selected, 'background')).toBe(old);
+
+		// When
+		const work = second(queue);
+
+		// Then
+		expect(queue.retainedFailureCount).toBe(0);
+		expect(queue.hasSessionTerminalFailure(SESSION)).toBe(false);
+		expect(fail(queue, old, 'stale')).toBe(false);
+		expect(queue.nextEligibleWork(selected, 'background')).toBe(work);
+		expect(fail(queue, work, 'its own')).toBe(true);
+	});
+
+	it('attributes a carried failure to the generation that attempted the replaced write', () => {
+		// Given: an explicit generation tries the edges, which fail
+		const { queue } = createQueue();
+		const old = queue.replaceEdges(SESSION, []);
+		const selected = new Set<string>();
+		queue.nextEligibleWork(selected, 'explicit');
+		fail(queue, old, 'refused');
+
+		// When
+		const work = queue.replaceEdges(SESSION, [edge(SESSION, 'new', 1)]);
+
+		// Then: another generation has no part in it, and this one may send the replacement at once
+		const failure = createWorkFailure(work, 4, 'refused');
+		expect(queue.currentFailures(selected)).toEqual([failure]);
+		expect(queue.currentFailures(selected, SESSION)).toEqual([failure]);
+		expect(queue.currentFailures(new Set())).toEqual([]);
+		expect(queue.nextEligibleWork(selected, 'explicit')).toBe(work);
+		queue.acknowledgeSuccess(work);
+		expect(queue.currentFailures(selected)).toEqual([]);
+	});
+
+	it('keeps a carried failure behind the failed thought that holds its session', () => {
+		// Given: failed edges, then a failed thought
+		const { queue, time } = createQueue();
+		fail(queue, queue.replaceEdges(SESSION, []), 'edges');
+		const thought = queue.enqueueThought(SESSION, createTestThought());
+		fail(queue, thought, 'thought');
+
+		// When: the newer edges are accepted after that thought
+		const edges = queue.replaceEdges(SESSION, [edge(SESSION, 'new', 1)]);
+		time.now = 1_000;
+		const selected = new Set<string>();
+
+		// Then
+		expect(queue.nextEligibleWork(selected, 'background')).toBe(thought);
+		expect(queue.nextEligibleWork(selected, 'background')).toBeUndefined();
+		queue.acknowledgeSuccess(thought);
+		expect(queue.nextEligibleWork(selected, 'background')).toBe(edges);
+	});
+
+	it('does not keep a replaced snapshot until its retry would have been due', () => {
+		// Given: a background selection has filed the failure under its retry time
+		const { queue } = createQueue();
+		const old = queue.replaceEdges(SESSION, [edge(SESSION, 'old', 1)]);
+		fail(queue, old, 'refused');
+		expect(queue.nextEligibleWork(new Set(), 'background')).toBeUndefined();
+		expect(reachable(queue).has(old)).toBe(true);
+
+		// When
+		queue.replaceEdges(SESSION, [edge(SESSION, 'new', 2)]);
+
+		// Then
+		expect(reachable(queue).has(old)).toBe(false);
 	});
 });

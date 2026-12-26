@@ -514,6 +514,38 @@ describe('PersistenceBuffer write deadline gate', () => {
 		expect(harness.events).toHaveLength(1);
 	});
 
+	it('carries a timed-out snapshot failure to its replacement whatever the late outcome is', async () => {
+		// Given: v1 is retained at the deadline and replaced while its call is still pending
+		const harness = createHarness();
+		const saveEdges = vi.spyOn(harness.persistence, 'saveEdges');
+		harness.persistence.holdWrites = true;
+		harness.buffer.startFlushTimer();
+		harness.buffer.bufferEdges(A, [edge(A, 'v1')]);
+		await advanceTimeAsync(FLUSH_MS + TIMEOUT_MS - 1);
+		harness.buffer.stopFlushTimer();
+		await advanceTimeAsync(1);
+		harness.buffer.bufferEdges(A, [edge(A, 'v2')]);
+
+		// When: the late success belongs to v1 only
+		harness.persistence.holdWrites = false;
+		harness.persistence.releaseHeldCall();
+		await advanceTimeAsync(0);
+		const state = harness.buffer.sessionEvictionState(A);
+		const { retainedFailureCount } = harness.buffer.getBacklogView();
+		harness.buffer.startFlushTimer();
+		await advanceTimeAsync(FLUSH_MS);
+
+		// Then: v2 is sent when the retry of v1 would have been due
+		expect({ state, retainedFailureCount }).toEqual({ state: 'failed', retainedFailureCount: 1 });
+		expect(saveEdges.mock.calls.map(([, edges]) => edges)).toEqual([
+			[edge(A, 'v1')],
+			[edge(A, 'v2')],
+		]);
+		expect(harness.buffer.sessionEvictionState(A)).toBe('quiescent');
+		expect(harness.events).toHaveLength(1);
+		expect(harness.warn).toHaveBeenCalledTimes(1);
+	});
+
 	it('waits on a stalled write without a gate when no deadline is configured', async () => {
 		// Given
 		const harness = createHarness({ writeTimeout: undefined });

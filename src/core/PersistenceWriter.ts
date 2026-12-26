@@ -9,6 +9,7 @@ import type { PersistenceWork, PersistenceWorkFailure } from '../contracts/persi
 import { assertNever, MAX_TIMER_DELAY_MS } from '../utils.js';
 import { callWithinDeadline, type PersistenceCallOutcome } from './PersistenceCallDeadline.js';
 import { PersistenceWriteTimeoutError } from './PersistenceBufferErrors.js';
+import { createWorkFailure } from './PersistenceWorkFailure.js';
 
 const DEFAULT_RETRY_DELAYS = [100, 500, 2000] as const;
 
@@ -135,7 +136,7 @@ export class PersistenceWriter {
 						await admission;
 						admission = admitRetry(work);
 					}
-					if (!admission) return this._failure(work, attemptIndex, finalCause);
+					if (!admission) return createWorkFailure(work, attemptIndex, finalCause);
 				}
 			}
 
@@ -158,13 +159,13 @@ export class PersistenceWriter {
 					finalCause = outcome.reason;
 					break;
 				case 'timedOut':
-					return this._failure(work, attemptIndex + 1, outcome.error);
+					return createWorkFailure(work, attemptIndex + 1, outcome.error);
 				default:
 					return assertNever(outcome);
 			}
 		}
 
-		return this._failure(work, this._maxRetries + 1, finalCause);
+		return createWorkFailure(work, this._maxRetries + 1, finalCause);
 	}
 
 	private _retryDelay(retryIndex: number): number {
@@ -208,51 +209,6 @@ export class PersistenceWriter {
 				return this._persistence.saveEdges(work.sessionId, work.snapshot);
 			case 'summary':
 				return this._persistence.saveSummaries(work.sessionId, work.snapshot);
-			default:
-				return assertNever(work);
-		}
-	}
-
-	private _failure(
-		work: PersistenceWork,
-		attempts: number,
-		cause: unknown
-	): PersistenceWorkFailure {
-		switch (work.kind) {
-			case 'thought':
-			case 'backtrack':
-				return { kind: work.kind, token: work.token, sessionId: work.sessionId, attempts, cause };
-			case 'branch':
-				return {
-					kind: work.kind,
-					operation: work.operation,
-					token: work.token,
-					sessionId: work.sessionId,
-					key: work.key,
-					version: work.version,
-					attempts,
-					cause,
-				};
-			case 'edge':
-				return {
-					kind: work.kind,
-					token: work.token,
-					sessionId: work.sessionId,
-					key: work.key,
-					version: work.version,
-					attempts,
-					cause,
-				};
-			case 'summary':
-				return {
-					kind: work.kind,
-					token: work.token,
-					sessionId: work.sessionId,
-					key: work.key,
-					version: work.version,
-					attempts,
-					cause,
-				};
 			default:
 				return assertNever(work);
 		}

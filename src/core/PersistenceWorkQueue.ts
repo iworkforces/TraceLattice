@@ -23,6 +23,7 @@ import {
 import type { Edge } from './graph/Edge.js';
 import { LinkedSet } from './LinkedSet.js';
 import { MinHeap } from './MinHeap.js';
+import { createWorkFailure } from './PersistenceWorkFailure.js';
 import type { ThoughtData } from './thought.js';
 
 /** Selects whether retained terminal failures are eligible for a generation. */
@@ -44,22 +45,30 @@ const BACKGROUND_RETRY_DISABLED: PersistenceRetrySchedule = Object.freeze({
 type WorkKind = PersistenceWork['kind'];
 type WorkOf<K extends WorkKind> = Extract<PersistenceWork, { readonly kind: K }>;
 
-type RetryState = {
-	readonly failures: number;
+type RetainedFailure = {
+	readonly failure: PersistenceWorkFailure;
+	/** Terminal failures in a row, this one included. */
+	readonly count: number;
 	readonly retryAfter: number;
+	/** Write whose attempt failed last: the entry's own, or a snapshot that the entry replaced. */
+	readonly failedToken: PersistenceWorkToken;
 };
 
 /** Heap that offers an entry to the next selection. */
 type Listing = 'ready' | 'backoff';
 
+/** Position in a heap. An entry that leaves the queue empties it, so the heap keeps no payload. */
+type HeapSlot = { entry: QueueEntry | undefined };
+
 type QueueEntry = {
 	readonly acceptedSequence: number;
 	readonly work: PersistenceWork;
-	terminalFailure: PersistenceWorkFailure | undefined;
-	/** Set together with `terminalFailure`; dropped with the entry on success or discard. */
-	retry?: RetryState;
-	/** The one heap that lists this entry; `undefined` once a selection took it or passed it over. */
-	listing?: Listing;
+	/** Dropped with the entry on success or discard; a snapshot that replaces the entry takes it over. */
+	retained?: RetainedFailure;
+	/** Set from the selection of the entry until the result of its write is acknowledged. */
+	inFlight?: boolean;
+	/** The one slot that lists this entry; `undefined` once a selection took it or passed it over. */
+	slot?: HeapSlot;
 };
 
 /** Everything one session has queued. The record exists only while it holds an entry. */
@@ -100,13 +109,15 @@ function snapshotCoordinate(work: PersistenceWork): string | undefined {
  * A retained thought or backtrack failure holds every entry its session accepted after it,
  * of every kind, until that write succeeds or the session is discarded. While a write waits for
  * its next attempt, {@link beginRetryWait} holds every entry of its session, of every kind.
+ * A snapshot that replaces a failed one takes over the failure, its count and the next retry time,
+ * unless the failed one is in flight again: then it starts like a write that never failed.
  *
  * Entries are indexed by token and by session, so a question about one session reads only that
  * session's entries. For a selection across sessions, `_ready` lists by accepted order the oldest
  * fresh entry of each session and every failure that may be retried, and `_backoff` lists the other
- * failures by the time they are due. A heap entry is only a candidate: a selection drops one that
- * is gone, held, in backoff or already selected, and the event that makes it sendable again lists
- * it again.
+ * failures by the time they are due. A heap slot is only a candidate: a selection drops one that
+ * is empty, held, in backoff or already selected, and the event that makes its entry sendable again
+ * lists it again.
  *
  * @example
  * ```ts
@@ -120,8 +131,8 @@ function snapshotCoordinate(work: PersistenceWork): string | undefined {
 export class PersistenceWorkQueue {
 	private readonly _entries = new Map<PersistenceWorkToken, QueueEntry>();
 	private readonly _sessions = new Map<SessionId, SessionEntries>();
-	private readonly _ready = new MinHeap<QueueEntry>();
-	private readonly _backoff = new MinHeap<QueueEntry>();
+	private readonly _ready = new MinHeap<HeapSlot>();
+	private readonly _backoff = new MinHeap<HeapSlot>();
 	/** Token set of the generation that selected last. */
 	private _selection: ReadonlySet<PersistenceWorkToken> = new Set();
 	/** Entries `_selection` contains that no heap lists; the next generation may select them. */
@@ -131,7 +142,8 @@ export class PersistenceWorkQueue {
 	/** Sessions with a write between two attempts: none of their entries may be selected. */
 	private readonly _retryWaiting = new Set<SessionId>();
 	private _pendingThoughts = 0;
-	private _retainedFailures = 0;
+	/** Entries with a retained terminal failure by `failedToken`. */
+	private readonly _retainedFailures = new Map<PersistenceWorkToken, QueueEntry>();
 	private readonly _thoughtIdentities = new Map<SessionId, Map<ThoughtId, number>>();
 	private readonly _durableThoughtIdentities: DurableThoughtIdentityIndex;
 	private readonly _persistBranches: boolean;
@@ -350,6 +362,7 @@ export class PersistenceWorkQueue {
 		const entry = this._findEligible(selectedTokens, mode, sessionId);
 		if (entry === undefined) return undefined;
 		selectedTokens.add(entry.work.token);
+		entry.inFlight = true;
 		if (sessionId === undefined) this._passOverReady();
 		return entry.work;
 	}
@@ -409,35 +422,31 @@ export class PersistenceWorkQueue {
 	 *
 	 * @param work - Previously selected work handle.
 	 * @param failure - Terminal backend failure attributed to that handle.
-	 * @returns `true` when this failure is the first one retained for the current work.
+	 * @returns `true` when this failure is the first one retained since the last success; a failure
+	 * that a replaced snapshot handed over counts as an earlier one.
 	 */
 	public acknowledgeFailure(work: PersistenceWork, failure: PersistenceWorkFailure): boolean {
 		if (!this._matchesFailure(work, failure)) return false;
 		const entry = this._currentEntry(work);
 		const session = this._sessions.get(work.sessionId);
 		if (entry === undefined || session === undefined) return false;
-		const failures = (entry.retry?.failures ?? 0) + 1;
-		entry.terminalFailure = Object.freeze({ ...failure });
-		entry.retry = {
-			failures,
-			retryAfter: this._retrySchedule.now() + this._retrySchedule.backoffAfter(failures),
-		};
-		if (session.fresh.delete(entry)) {
-			session.failed.add(entry);
-			this._retainedFailures += 1;
-		}
+		const count = (entry.retained?.count ?? 0) + 1;
+		const retryAfter = this._retrySchedule.now() + this._retrySchedule.backoffAfter(count);
+		entry.inFlight = false;
+		session.fresh.delete(entry);
+		this._retain(entry, session, { failure, count, retryAfter, failedToken: work.token });
 		if (isThoughtWork(work) && !this._isHeld(entry, session)) session.hold = entry;
 		this._passedOver.delete(entry);
 		this._list(entry, this._selection.has(work.token) ? 'backoff' : 'ready');
 		this._listOldestFresh(session);
-		return failures === 1;
+		return count === 1;
 	}
 	/**
 	 * @param work - Previously selected work handle.
 	 * @returns Whether `work` is still current and holds a retained terminal failure.
 	 */
 	public isRetainedFailure(work: PersistenceWork): boolean {
-		return this._currentEntry(work)?.terminalFailure !== undefined;
+		return this._currentEntry(work)?.retained !== undefined;
 	}
 
 	/**
@@ -449,8 +458,9 @@ export class PersistenceWorkQueue {
 	 */
 	public replaceFailureCause(work: PersistenceWork, cause: unknown): void {
 		const entry = this._currentEntry(work);
-		if (entry?.terminalFailure === undefined) return;
-		entry.terminalFailure = Object.freeze({ ...entry.terminalFailure, cause });
+		if (entry?.retained === undefined) return;
+		const failure = Object.freeze({ ...entry.retained.failure, cause });
+		entry.retained = { ...entry.retained, failure };
 	}
 
 	/**
@@ -465,9 +475,8 @@ export class PersistenceWorkQueue {
 		sessionId?: SessionId
 	): readonly PersistenceWorkFailure[] {
 		const failures = this._failedEntries(selectedTokens, sessionId)
-			.filter((entry) => selectedTokens?.has(entry.work.token) !== false)
 			.sort((left, right) => left.acceptedSequence - right.acceptedSequence)
-			.flatMap((entry) => (entry.terminalFailure === undefined ? [] : [entry.terminalFailure]));
+			.flatMap(({ retained }) => (retained === undefined ? [] : [retained.failure]));
 		return Object.freeze(failures);
 	}
 	/**
@@ -505,7 +514,7 @@ export class PersistenceWorkQueue {
 
 	/** @returns Number of current entries of all kinds that hold a retained terminal failure. */
 	public get retainedFailureCount(): number {
-		return this._retainedFailures;
+		return this._retainedFailures.size;
 	}
 
 	/** @returns Whether any accepted work remains for a session across all work kinds. */
@@ -530,7 +539,7 @@ export class PersistenceWorkQueue {
 	 * @returns The failure that holds the session's later writes, or `undefined`.
 	 */
 	public blockingFailure(sessionId: SessionId): PersistenceWorkFailure | undefined {
-		return this._sessions.get(sessionId)?.hold?.terminalFailure;
+		return this._sessions.get(sessionId)?.hold?.retained?.failure;
 	}
 
 	/**
@@ -564,7 +573,7 @@ export class PersistenceWorkQueue {
 		this._backoff.clear();
 		this._passedOver.clear();
 		this._pendingThoughts = 0;
-		this._retainedFailures = 0;
+		this._retainedFailures.clear();
 		this._thoughtIdentities.clear();
 		this._durableThoughtIdentities.clearAll();
 		this._branchVersions.clear();
@@ -584,9 +593,12 @@ export class PersistenceWorkQueue {
 		return { token: `persistence-work-${sequence}`, sequence };
 	}
 
-	/** Queues accepted work behind everything else, in place of an older snapshot it replaces. */
+	/**
+	 * Queues accepted work behind everything else, in place of an older snapshot it replaces. A
+	 * failure retained for that snapshot moves to the new entry, unless the snapshot is in flight.
+	 */
 	private _insert(work: PersistenceWork, acceptedSequence: number): void {
-		const entry: QueueEntry = { acceptedSequence, work, terminalFailure: undefined };
+		const entry: QueueEntry = { acceptedSequence, work };
 		const session = this._sessions.get(work.sessionId) ?? {
 			fresh: new LinkedSet(),
 			failed: new Set(),
@@ -596,17 +608,31 @@ export class PersistenceWorkQueue {
 		};
 		this._sessions.set(work.sessionId, session);
 		const coordinate = snapshotCoordinate(work);
+		const replaced = coordinate === undefined ? undefined : session.snapshots.get(coordinate);
+		if (replaced !== undefined) this._detach(replaced, session);
 		if (coordinate === undefined) {
 			session.pendingThoughts += 1;
 			this._pendingThoughts += 1;
 		} else {
-			const replaced = session.snapshots.get(coordinate);
-			if (replaced !== undefined) this._detach(replaced, session);
 			session.snapshots.set(coordinate, entry);
 		}
 		this._entries.set(work.token, entry);
-		session.fresh.add(entry);
+		if (replaced?.retained === undefined || replaced.inFlight === true) {
+			session.fresh.add(entry);
+		} else {
+			const { attempts, cause } = replaced.retained.failure;
+			const failure = createWorkFailure(work, attempts, cause);
+			this._retain(entry, session, { ...replaced.retained, failure });
+			this._list(entry, 'ready');
+		}
 		this._listOldestFresh(session);
+	}
+
+	private _retain(entry: QueueEntry, session: SessionEntries, retained: RetainedFailure): void {
+		if (entry.retained !== undefined) this._retainedFailures.delete(entry.retained.failedToken);
+		entry.retained = { ...retained, failure: Object.freeze({ ...retained.failure }) };
+		session.failed.add(entry);
+		this._retainedFailures.set(retained.failedToken, entry);
 	}
 
 	/** Removes a written entry and lists what its session may send next. */
@@ -623,12 +649,14 @@ export class PersistenceWorkQueue {
 		this._listOldestFresh(session);
 	}
 
-	/** Takes an entry out of the indexes. A heap that still lists it drops it when it comes up. */
+	/** Takes an entry out of the indexes. A heap drops the slot it leaves behind when it comes up. */
 	private _detach(entry: QueueEntry, session: SessionEntries): void {
 		this._entries.delete(entry.work.token);
 		this._passedOver.delete(entry);
+		if (entry.slot !== undefined) entry.slot.entry = undefined;
 		session.fresh.delete(entry);
-		if (session.failed.delete(entry)) this._retainedFailures -= 1;
+		session.failed.delete(entry);
+		if (entry.retained !== undefined) this._retainedFailures.delete(entry.retained.failedToken);
 		const coordinate = snapshotCoordinate(entry.work);
 		if (coordinate !== undefined) {
 			session.snapshots.delete(coordinate);
@@ -648,10 +676,17 @@ export class PersistenceWorkQueue {
 	}
 
 	private _list(entry: QueueEntry, listing: Listing): void {
-		if (entry.listing !== undefined) return;
-		entry.listing = listing;
-		if (listing === 'ready') this._ready.push(entry.acceptedSequence, entry);
-		else this._backoff.push(entry.retry?.retryAfter ?? 0, entry);
+		if (entry.slot !== undefined) return;
+		entry.slot = { entry };
+		if (listing === 'ready') this._ready.push(entry.acceptedSequence, entry.slot);
+		else this._backoff.push(entry.retained?.retryAfter ?? 0, entry.slot);
+	}
+
+	/** Takes the front slot off a heap. @returns Its entry, or `undefined` when it was empty. */
+	private _unlistFront(heap: MinHeap<HeapSlot>): QueueEntry | undefined {
+		const entry = heap.pop()?.entry;
+		if (entry !== undefined) entry.slot = undefined;
+		return entry;
 	}
 
 	/** Later fresh entries follow one by one, so a long queue lists one entry per session. */
@@ -690,18 +725,19 @@ export class PersistenceWorkQueue {
 		if (identities.size === 0) this._thoughtIdentities.delete(sessionId);
 	}
 
+	/** A failure belongs to the generation that attempted it, also after its snapshot is replaced. */
 	private _failedEntries(
 		selectedTokens: ReadonlySet<PersistenceWorkToken> | undefined,
 		sessionId: SessionId | undefined
 	): QueueEntry[] {
-		if (sessionId !== undefined) return [...(this._sessions.get(sessionId)?.failed ?? [])];
-		if (selectedTokens === undefined) {
-			return Array.from(this._sessions.values(), (session) => [...session.failed]).flat();
+		if (sessionId !== undefined) {
+			return [...(this._sessions.get(sessionId)?.failed ?? [])].filter(
+				({ retained }) => !retained || selectedTokens?.has(retained.failedToken) !== false
+			);
 		}
-		return [...selectedTokens].flatMap((token) => {
-			const entry = this._entries.get(token);
-			return entry?.terminalFailure === undefined ? [] : [entry];
-		});
+		return Array.from(selectedTokens ?? this._retainedFailures.keys(), (token) =>
+			this._retainedFailures.get(token)
+		).filter((entry) => entry !== undefined);
 	}
 
 	private _findEligible(
@@ -757,18 +793,17 @@ export class PersistenceWorkQueue {
 		if (waive && this._backoffWaived) return;
 		this._backoffWaived = waive;
 		while ((this._backoff.minKey ?? Number.NaN) <= (waive ? Number.POSITIVE_INFINITY : now)) {
-			const entry = this._backoff.pop();
-			if (entry === undefined) return;
-			entry.listing = undefined;
-			if (this._entries.has(entry.work.token)) this._list(entry, 'ready');
+			const entry = this._unlistFront(this._backoff);
+			if (entry !== undefined) this._list(entry, 'ready');
 		}
 	}
 
 	private _oldestReady(mode: PersistenceSelectionMode, now: number): QueueEntry | undefined {
-		for (let entry = this._ready.peek(); entry !== undefined; entry = this._ready.peek()) {
-			const session = this._sessions.get(entry.work.sessionId);
-			if (session === undefined || !this._entries.has(entry.work.token)) {
-				this._takeReady();
+		for (let slot = this._ready.peek(); slot !== undefined; slot = this._ready.peek()) {
+			const { entry } = slot;
+			const session = entry && this._sessions.get(entry.work.sessionId);
+			if (entry === undefined || session === undefined) {
+				this._unlistFront(this._ready);
 				continue;
 			}
 			if (this._selection.has(entry.work.token)) {
@@ -777,21 +812,15 @@ export class PersistenceWorkQueue {
 			}
 			const held = this._retryWaiting.has(entry.work.sessionId) || this._isHeld(entry, session);
 			if (!held && this._modeAllows(mode, entry, now)) return entry;
-			this._takeReady();
+			this._unlistFront(this._ready);
 			if (!held) this._list(entry, 'backoff');
 		}
 		return undefined;
 	}
 
-	private _takeReady(): QueueEntry | undefined {
-		const entry = this._ready.pop();
-		if (entry !== undefined) entry.listing = undefined;
-		return entry;
-	}
-
 	/** Leaves the front entry, which `_selection` contains, for the next generation. */
 	private _passOverReady(): void {
-		const entry = this._takeReady();
+		const entry = this._unlistFront(this._ready);
 		if (entry === undefined) return;
 		this._passedOver.add(entry);
 		const session = this._sessions.get(entry.work.sessionId);
@@ -807,7 +836,7 @@ export class PersistenceWorkQueue {
 			case 'explicit':
 				return true;
 			case 'background':
-				return entry.retry === undefined || entry.retry.retryAfter <= now;
+				return entry.retained === undefined || entry.retained.retryAfter <= now;
 			default:
 				return assertNever(mode);
 		}
