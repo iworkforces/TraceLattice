@@ -2206,6 +2206,20 @@ describe.each([
 		expect(await surface()).toEqual(before);
 	});
 
+	it('registers no branch for a frozen backtrack, which cannot take its target', async () => {
+		// Given
+		const { manager } = await fullSession();
+		const frozen = Object.freeze(numbered(4, { thought_type: 'backtrack', backtrack_target: 1 }));
+
+		// When
+		const add = () => manager.addThought(frozen, { registerBranchId: NEW });
+
+		// Then
+		expect(add).toThrow(TypeError);
+		expect(manager.getBranchIds(SESSION_ID)).toEqual([OLD, KEPT]);
+		expect(manager.getHistory(SESSION_ID).map((thought) => thought.id)).not.toContain('t-4');
+	});
+
 	it('evicts the oldest branch only once the thought is accepted', async () => {
 		// Given
 		const { backend, manager } = await fullSession();

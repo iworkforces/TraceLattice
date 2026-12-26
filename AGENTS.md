@@ -54,7 +54,7 @@ Refs = production `.ts` files that contain the identifier as a word, its own fil
 | `ThoughtData` / `ValidatedThought`  | type   | `src/core/thought.ts`                      | 46/2 | Branded schema output. `ValidatedThought` is 7 arms over 11 `ThoughtType`s |
 | `PersistenceBackend`                | iface  | `src/contracts/PersistenceBackend.ts`      | 16   | Session-scoped sink contract                                               |
 | `SequentialThinkingSchema`          | schema | `src/schema.ts`                            | 7    | Thought input SSOT (11 `thought_type` values)                              |
-| `HistoryManager`                    | class  | `src/core/HistoryManager.ts`               | 7    | Session maps + mutation coordinator (~1264L)                               |
+| `HistoryManager`                    | class  | `src/core/HistoryManager.ts`               | 7    | Session maps + mutation coordinator (~1265L)                               |
 | `IHistoryManager`                   | iface  | `src/core/IHistoryManager.ts`              | 8    | Stays in core                                                              |
 | `ThoughtProcessor`                  | class  | `src/core/ThoughtProcessor.ts`             | 10   | Ingest seam (~935L)                                                        |
 | `ToolAwareSequentialThinkingServer` | class  | `src/lib.ts`                               | 3    | Public server; wires 20 DI keys (~1118L)                                   |
@@ -106,7 +106,7 @@ Refs = production `.ts` files that contain the identifier as a word, its own fil
 - Layers: types → crosscutting → config → core → domain → infrastructure → di → app → cli. `contracts/` and `utils.ts` are unlayered.
 - `ConnectionPool` is off CLI/DI. `HttpTransport` is a **library export**; CLI never selects it. `cluster/` does not exist (still a sentrux boundary).
 - `maxHistorySize` default and cap are **10000**. Persistence buffer size, flush interval, retries, and write timeout are file-only (no `TRACELATTICE_*` override).
-- Large files: `HistoryManager` 1264, `ThoughtProcessor` 935, `StreamableHttpTransport` 923, `lib` 1118, `schema` 809, `errors` 923, `PersistenceBuffer` 1399, `ConnectionPool` 640, `PersistenceWorkQueue` 1084.
+- Large files: `HistoryManager` 1265, `ThoughtProcessor` 935, `StreamableHttpTransport` 923, `lib` 1118, `schema` 809, `errors` 923, `PersistenceBuffer` 1399, `ConnectionPool` 640, `PersistenceWorkQueue` 1084.
 - Tests: `src/__tests__/` mirrors source; flags via constructor; all three local `*.eval.ts` suites run by default in `npm test`, `npm run test:coverage`, and `npm run verify:release`.
 
 ## COMMANDS

@@ -645,6 +645,8 @@ export class HistoryManager implements IHistoryManager {
 		const queuedThought =
 			this._persistenceBuffer?.prepareThought({ ...thought, ...added }) ?? thought;
 		const session = this._getOrCreateSession(sessionId, owner);
+		// Fails for a frozen thought.
+		Object.assign(thought, added);
 		// Nothing below refuses the thought, so its branch can be registered and evict another one.
 		const droppedIds = new Set<ThoughtId>();
 		if (registerBranchId !== undefined) {
@@ -657,7 +659,6 @@ export class HistoryManager implements IHistoryManager {
 			'Total thought requests added to history'
 		);
 
-		Object.assign(thought, added);
 		session.lists.record(thought);
 		session.thought_history.push(thought);
 		this._referenceIndex.add(sessionId, thought);
