@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { PersistenceBackend } from '../../contracts/PersistenceBackend.js';
-import { asBranchId, asSessionId, asThoughtId } from '../../contracts/ids.js';
+import { asBranchId, asSessionId, asThoughtId, type BranchId } from '../../contracts/ids.js';
 import { HistoryManager } from '../../core/HistoryManager.js';
 import type { ThoughtData } from '../../core/thought.js';
 import { FilePersistence } from '../../persistence/FilePersistence.js';
@@ -256,6 +256,53 @@ describe.each(fixtures)(
 				await fixture.cleanup();
 			}
 		});
+
+		it.each([
+			{ backtrackIn: 'the branch of its target', backtrackBranch: branchId },
+			{ backtrackIn: 'a branch of its own', backtrackBranch: asBranchId('backtrack-branch') },
+		])(
+			'retracts the right thought when history dropped all of them and the backtrack is in $backtrackIn',
+			async ({ backtrackBranch }) => {
+				// Given
+				const fixture = await create(5);
+				try {
+					const live = manage(fixture.backend);
+					const add = (id: string, number: number, fields: Partial<ThoughtData> = {}) =>
+						live.addThought(
+							createTestThought({ id, session_id: sessionId, thought_number: number, ...fields })
+						);
+					const reuse = asBranchId('reuse-branch');
+					add('one', 1);
+					add('first-two', 2, { branch_id: branchId, branch_from_thought: 1 });
+					add('back-out', 3, {
+						branch_id: backtrackBranch,
+						branch_from_thought: 1,
+						thought_type: 'backtrack',
+						backtrack_target: 2,
+					});
+					add('second-two', 2, { branch_id: reuse, branch_from_thought: 1 });
+					for (let number = 4; number <= 9; number++) add(`later-${number}`, number);
+					await live.shutdown();
+
+					// When
+					const restarted = manage(await fixture.reopen());
+					await restarted.loadFromPersistence();
+
+					// Then
+					const marks = (name: BranchId) =>
+						restarted
+							.getBranch(name, sessionId)
+							?.filter((thought) => thought.thought_number === 2)
+							.map((thought) => [thought.id, thought.retracted === true]);
+					expect(restarted.getHistory(sessionId)).toHaveLength(5);
+					expect(marks(branchId)).toEqual([['first-two', true]]);
+					expect(marks(reuse)).toEqual([['second-two', false]]);
+					await restarted.shutdown();
+				} finally {
+					await fixture.cleanup();
+				}
+			}
+		);
 	}
 );
 

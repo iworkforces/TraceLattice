@@ -506,6 +506,24 @@ describe('retained backtrack repair', () => {
 		expect(repair([], branch('b', target), branch('c', back))).toEqual(expected);
 	});
 
+	it('takes the thought before the backtrack in its branch, not one of another branch', () => {
+		const own = branch('b', row('first', 2), backtrackTo('back', 3, 2));
+		const expected = { marked: { b: ['first'] }, repairedBranchIds: ['b'] };
+
+		expect(repair([], own, branch('c', row('second', 2)))).toEqual(expected);
+		expect(repair([], branch('a', row('second', 2)), own)).toEqual(expected);
+	});
+
+	it('takes the retracted one when several other branches hold the number', () => {
+		const target = row('first', 2, { retracted: true });
+		const back = branch('a', backtrackTo('back', 3, 2));
+
+		expect(repair([], back, branch('b', target), branch('c', row('second', 2)))).toEqual({
+			marked: { b: ['first'] },
+			repairedBranchIds: [],
+		});
+	});
+
 	it.each([
 		{
 			name: 'two history rows',
@@ -526,6 +544,29 @@ describe('retained backtrack repair', () => {
 			name: 'an earlier thought that is already retracted',
 			history: [row('first', 2, { retracted: true }), row('second', 2), backtrackTo('back', 3, 2)],
 			branches: [],
+		},
+		{
+			name: 'two rows before it in its own branch',
+			history: [],
+			branches: [branch('a', row('first', 2), row('second', 2), backtrackTo('back', 3, 2))],
+		},
+		{
+			name: 'unmarked rows of two other branches',
+			history: [],
+			branches: [
+				branch('a', backtrackTo('back', 3, 2)),
+				branch('b', row('first', 2)),
+				branch('c', row('second', 2)),
+			],
+		},
+		{
+			name: 'retracted rows of two other branches',
+			history: [],
+			branches: [
+				branch('a', backtrackTo('back', 3, 2)),
+				branch('b', row('first', 2, { retracted: true })),
+				branch('c', row('second', 2, { retracted: true })),
+			],
 		},
 	])('fails closed when $name share the number before the backtrack', ({ history, branches }) => {
 		expect(() => repairRetainedBacktracks(SESSION_ID, history, branches)).toThrow(
