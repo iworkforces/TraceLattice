@@ -33,7 +33,7 @@ import {
 	assertThoughtScope,
 	compareCodePoint,
 	parsePersistenceBranchId,
-} from './PersistenceScope.js';
+} from '../core/PersistenceScope.js';
 import { initializeOrValidateSqliteV2 } from './SqliteSchemaV2.js';
 import { SqliteThoughtState } from './SqliteThoughtState.js';
 import {
@@ -43,7 +43,7 @@ import {
 	withRetractions,
 	type PersistedBranchSnapshot,
 	type StagedThoughtState,
-} from './BacktrackPersistence.js';
+} from '../core/BacktrackPersistence.js';
 
 type SqliteOptions = PersistenceConfig['options'] & PersistenceBackendServices;
 

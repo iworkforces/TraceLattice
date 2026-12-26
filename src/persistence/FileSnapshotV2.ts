@@ -15,7 +15,7 @@ import {
 	compareCodePoint,
 	compareCreatedThenId,
 	parsePersistenceBranchId,
-} from './PersistenceScope.js';
+} from '../core/PersistenceScope.js';
 import { validateFileSnapshotV2 } from './FileSnapshotValidation.js';
 
 const SessionIdStringSchema = v.pipe(v.string(), v.regex(/^[A-Za-z0-9_-]{1,100}$/));

@@ -25,7 +25,7 @@ import {
 	stageBacktrackPersistence,
 	stageBranchPersistence,
 	type StagedThoughtState,
-} from './BacktrackPersistence.js';
+} from '../core/BacktrackPersistence.js';
 import {
 	FILE_WRITER_LOCK_NAME,
 	FileWriter,
@@ -48,7 +48,7 @@ import {
 	assertThoughtScope,
 	compareCodePoint,
 	parsePersistenceBranchId,
-} from './PersistenceScope.js';
+} from '../core/PersistenceScope.js';
 
 type FilePersistenceOptions = NonNullable<PersistenceConfig['options']> &
 	PersistenceBackendServices & { readonly writerOperations?: FileWriterOperations };

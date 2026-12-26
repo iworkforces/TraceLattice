@@ -8,7 +8,7 @@ import {
 	compareCodePoint,
 	compareCreatedThenId,
 	type PersistedThoughtCollection,
-} from './PersistenceScope.js';
+} from '../core/PersistenceScope.js';
 
 function assertUniqueOrderedRecords(
 	records: readonly { readonly sessionId: SessionId }[],

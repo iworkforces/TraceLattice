@@ -11,7 +11,7 @@ import {
 	stageBacktrackPersistence,
 	stageBranchPersistence,
 	type StagedThoughtState,
-} from './BacktrackPersistence.js';
+} from '../core/BacktrackPersistence.js';
 import { PersistenceTimer, type PersistenceBackendServices } from './PersistenceTimer.js';
 import {
 	assertBranchScope,
@@ -24,7 +24,7 @@ import {
 	compareCreatedThenId,
 	parsePersistenceBranchId,
 	type PersistedThoughtCollection,
-} from './PersistenceScope.js';
+} from '../core/PersistenceScope.js';
 
 export interface MemoryPersistenceOptions extends PersistenceBackendServices {
 	maxSize?: number;

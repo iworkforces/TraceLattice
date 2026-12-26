@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
-import type { ThoughtData } from '../core/thought.js';
-import type { Edge } from '../core/graph/Edge.js';
-import type { Summary } from '../core/compression/Summary.js';
+import type { ThoughtData } from './thought.js';
+import type { Edge } from './graph/Edge.js';
+import type { Summary } from './compression/Summary.js';
 import { asBranchId, asSessionId, type BranchId, type SessionId } from '../contracts/ids.js';
 import { PersistenceCompatibilityError } from '../errors.js';
 import {

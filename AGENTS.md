@@ -85,7 +85,7 @@ Refs = production `.ts` files containing the identifier (tests excluded). LSP is
 - No mixing `lib.ts` (public API) and `cli.ts` (bin).
 - No stdout logs (MCP). No empty catch. No sync I/O except startup `existsSync` / `readFileSync` in `ConfigLoader`.
 - Forbidden sentrux edges: `transport→core`, `transport→registry`, `watchers→persistence`, `cluster→registry`, `persistence→transport`, `registry→core/HistoryManager.ts`.
-- `BaseTransport` imports `SESSION_ID_PATTERN` and `MAX_SESSION_ID_LENGTH` from `core/ids.ts`. Do not add more `transport→core` imports. `asSessionId` stays in `contracts/ids.ts`.
+- `SESSION_ID_PATTERN`, `MAX_SESSION_ID_LENGTH` and `asSessionId` stay in `contracts/ids.ts`, so that transports need nothing from `core`.
 - Max CC 25, max function 100 lines (sentrux). `generateUlid` is not a real ULID — do not rename.
 - Do not “fix” evaluator `type_diversity` divisor `log2(6)` without a scoring-compat decision.
 
@@ -102,7 +102,7 @@ Refs = production `.ts` files containing the identifier (tests excluded). LSP is
 - CI: Node **24.x + 26.x** (library); native/packed **26.x**. Hard gates: `verify:library`, `verify:native`, `verify:packed`. Soft: `npm audit` only.
 - CD `publish` (Node 24) ships the `gates` tarball (`npm publish --ignore-scripts --provenance`). It does not build a second time. Packed CLI shebang is **Bun 1.4.2**.
 - Coverage: branches 90 / functions 60 / lines 65 / statements 65.
-- Sentrux caps are CC 25 and 100 lines; `check_rules` passes with no violations. Split long or branchy functions (scripts and tests included) instead of raising the caps.
+- Sentrux caps are CC 25 and 100 lines; `sentrux check .` and `check_rules` pass with no violations. In `rules.toml` a lower `order` is a higher layer (`cli` 0, `types` 8); turned round, the check reports every ordinary import. Split long or branchy functions (scripts and tests included) instead of raising the caps.
 - Layers: types → crosscutting → config → core → domain → infrastructure → di → app → cli. `contracts/` and `utils.ts` are unlayered.
 - `ConnectionPool` is off CLI/DI. `HttpTransport` is a **library export**; CLI never selects it. `cluster/` does not exist (still a sentrux boundary).
 - `maxHistorySize` default and cap are **10000**. Persistence buffer size, flush interval, retries, and write timeout are file-only (no `TRACELATTICE_*` override).

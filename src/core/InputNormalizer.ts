@@ -15,7 +15,7 @@ import {
 	sanitizeSuggestedInputs,
 } from '../sanitize.js';
 import type { ThoughtData } from './thought.js';
-import { SESSION_ID_PATTERN, MAX_SESSION_ID_LENGTH } from './ids.js';
+import { SESSION_ID_PATTERN, MAX_SESSION_ID_LENGTH } from '../contracts/ids.js';
 import { asBranchId, asSessionId, generateThoughtId, type BranchId } from '../contracts/ids.js';
 
 /**

@@ -1,5 +1,5 @@
 import type { BranchId, SessionId, ThoughtId } from '../contracts/ids.js';
-import type { ThoughtData } from '../core/thought.js';
+import type { ThoughtData } from './thought.js';
 import { PersistenceCompatibilityError } from '../errors.js';
 import {
 	assertBranchScope,

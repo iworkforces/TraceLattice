@@ -17,7 +17,7 @@ import { PersistenceCompatibilityError } from '../../errors.js';
 import {
 	repairRetainedBacktracks,
 	type PersistedBranchSnapshot,
-} from '../../persistence/BacktrackPersistence.js';
+} from '../../core/BacktrackPersistence.js';
 import { createMockToolRegistry, createTestThought } from '../helpers/factories.js';
 
 const FEATURES: FeatureFlags = {

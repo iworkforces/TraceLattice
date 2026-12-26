@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 import type { BranchId } from '../contracts/ids.js';
 import type { ThoughtData } from '../core/thought.js';
 import { PersistenceCorruptionError } from '../errors.js';
-import type { PersistedBranchSnapshot, StagedThoughtState } from './BacktrackPersistence.js';
+import type { PersistedBranchSnapshot, StagedThoughtState } from '../core/BacktrackPersistence.js';
 import { decodeThoughtRow } from './SqlitePayload.js';
 
 type StoredThought = { readonly thought: ThoughtData; collections: number };

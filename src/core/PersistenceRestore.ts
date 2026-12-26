@@ -16,11 +16,11 @@ import {
 	compareCodePoint,
 	parsePersistenceBranchId,
 	type PersistedThoughtCollection,
-} from '../persistence/PersistenceScope.js';
+} from './PersistenceScope.js';
 import type { Edge } from './graph/Edge.js';
 import { EdgeStore } from './graph/EdgeStore.js';
 import type { ThoughtData } from './thought.js';
-import { repairRetainedBacktracks } from '../persistence/BacktrackPersistence.js';
+import { repairRetainedBacktracks } from './BacktrackPersistence.js';
 
 export type RestoredBranch = {
 	readonly branchId: BranchId;

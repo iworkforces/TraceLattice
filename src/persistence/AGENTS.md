@@ -5,7 +5,7 @@
 
 ## OVERVIEW
 
-Dumb session-scoped sinks. Buffering and flush live in `src/core/`. `repairRetainedBacktracks` here rewrites restored copies in memory only. Contract is `src/contracts/PersistenceBackend.ts`.
+Dumb session-scoped sinks. Buffering, flush and the rules shared with the restore (`BacktrackPersistence.ts`, `PersistenceScope.ts`, `PersistenceErrors.ts`) live in `src/core/`. Contract is `src/contracts/PersistenceBackend.ts`.
 
 ## STRUCTURE
 
@@ -20,8 +20,7 @@ persistence/
 ├── SqliteDriverLoader.ts     # runtime selection; no driver fallback
 ├── bun-sqlite.d.ts           # local ambient declaration, no Bun globals required
 ├── PersistenceTimer.ts       # call time histogram shared by the three backends
-├── BacktrackPersistence.ts   # stageBacktrackPersistence + repairRetainedBacktracks
-└── PersistenceScope.ts / PersistenceCodec.ts / PersistenceErrors.ts
+└── PersistenceCodec.ts       # JSON of rows and records, parsed against the schemas
 ```
 
 ## BACKENDS

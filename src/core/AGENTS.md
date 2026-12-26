@@ -30,6 +30,7 @@ Reasoning engine: ingest → graph mutation → quality signals → strategy. `H
 | `reasoning/`        | `OutcomeRecorder` + `strategies/`                                                                       |
 | Session cluster     | `SessionManager` (policy only), `SessionLock`, `SessionLifecycleCoordinator`, `SessionResetCoordinator` |
 | Persistence cluster | `PersistenceBuffer` / `PersistenceWriter` / `PersistenceWorkQueue` / `PersistenceRestore`               |
+| Persistence rules   | `BacktrackPersistence` (staging, restore repair), `PersistenceScope`: no I/O, shared with the backends  |
 
 ## WHERE TO LOOK
 

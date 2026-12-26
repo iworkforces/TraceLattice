@@ -21,7 +21,7 @@ import {
 } from '../core/PersistenceBufferErrors.js';
 import { StallingPersistence } from './helpers/StallingPersistence.js';
 import { PersistenceUnavailableError, ValidationError } from '../errors.js';
-import { stageBacktrackPersistence } from '../persistence/BacktrackPersistence.js';
+import { stageBacktrackPersistence } from '../core/BacktrackPersistence.js';
 
 import { asBranchId, type BranchId } from '../contracts/ids.js';
 import type { SessionId } from '../contracts/ids.js';

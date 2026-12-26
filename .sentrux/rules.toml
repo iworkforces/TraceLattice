@@ -7,28 +7,28 @@ max_cc = 25             # Max cyclomatic complexity per function
 max_fn_lines = 100      # Max function length in lines
 no_god_files = false    # Allow large files for now (composition root exception)
 
-# Layer definitions: higher order depends on lower order only.
-# Dependencies must flow downward (lower order → higher order).
+# Layer definitions: a layer may import layers with a higher order, never one with a lower order.
+# So `cli` (0) may import everything and `types` (8) nothing above it.
 
 [[layers]]
 name = "types"
 paths = ["src/types/*", "src/types.ts", "src/errors.ts", "src/schema.ts", "src/sanitize.ts"]
-order = 0
+order = 8
 
 [[layers]]
 name = "crosscutting"
 paths = ["src/context/*", "src/logger/*", "src/metrics/*", "src/telemetry/*", "src/cache/*"]
-order = 1
+order = 7
 
 [[layers]]
 name = "config"
 paths = ["src/config/*", "src/ServerConfig.ts"]
-order = 2
+order = 6
 
 [[layers]]
 name = "core"
 paths = ["src/core/*"]
-order = 3
+order = 5
 
 [[layers]]
 name = "domain"
@@ -38,22 +38,22 @@ order = 4
 [[layers]]
 name = "infrastructure"
 paths = ["src/transport/*", "src/cluster/*", "src/watchers/*"]
-order = 5
+order = 3
 
 [[layers]]
 name = "di"
 paths = ["src/di/*"]
-order = 6
+order = 2
 
 [[layers]]
 name = "app"
 paths = ["src/lib.ts", "src/index.ts"]
-order = 7
+order = 1
 
 [[layers]]
 name = "cli"
 paths = ["src/cli.ts"]
-order = 8
+order = 0
 
 # Boundary rules: prevent forbidden cross-layer shortcuts.
 # These catch architectural drift where a module reaches across layers.

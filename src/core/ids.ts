@@ -24,18 +24,3 @@ export function generateUlid(): string {
 	const random = crypto.randomBytes(10).toString('hex');
 	return `${timestamp}${random}`;
 }
-
-/**
- * Valid session ID pattern: alphanumeric, hyphens, underscores.
- *
- * Length is enforced separately via {@link MAX_SESSION_ID_LENGTH}.
- * Same character set as branch IDs.
- */
-export const SESSION_ID_PATTERN = /^[a-zA-Z0-9_-]+$/;
-
-/**
- * Maximum session ID length (in characters).
- *
- * Allows compound identifiers (e.g. `user-123_task-abc`).
- */
-export const MAX_SESSION_ID_LENGTH = 100;

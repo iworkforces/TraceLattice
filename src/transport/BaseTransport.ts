@@ -21,7 +21,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { HealthChecker } from '../health/HealthChecker.js';
 import type { Logger, LogLevel } from '../logger/StructuredLogger.js';
-import { SESSION_ID_PATTERN, MAX_SESSION_ID_LENGTH } from '../core/ids.js';
+import { SESSION_ID_PATTERN, MAX_SESSION_ID_LENGTH } from '../contracts/ids.js';
 import type { McpServer } from 'tmcp';
 
 /**

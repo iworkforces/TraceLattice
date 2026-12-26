@@ -13,7 +13,7 @@ import type { ThoughtData } from '../core/thought.js';
 import type { StepRecommendation } from '../core/step.js';
 import { EdgeSchema, SequentialThinkingSchema } from '../schema.js';
 import { PersistenceCompatibilityError } from '../errors.js';
-import { parsePersistenceBranchId } from './PersistenceScope.js';
+import { parsePersistenceBranchId } from '../core/PersistenceScope.js';
 
 type PersistedToolRecommendation = {
 	readonly tool_name: string;
