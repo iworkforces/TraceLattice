@@ -1,9 +1,9 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { asBranchId, asEdgeId, asSessionId, asThoughtId } from '../../../contracts/ids.js';
 import { buildActiveEvidenceProjection } from '../../../core/reasoning/ActiveEvidenceProjection.js';
 import { EdgeStore } from '../../../core/graph/EdgeStore.js';
 import type { Edge, EdgeKind } from '../../../core/graph/Edge.js';
-import type { GraphView } from '../../../core/graph/GraphView.js';
+import { GraphView } from '../../../core/graph/GraphView.js';
 import { createTestThought } from '../../helpers/factories.js';
 
 const SESSION_ID = asSessionId('active-evidence');
@@ -167,6 +167,49 @@ describe('buildActiveEvidenceProjection', () => {
 		expect(graph.leaves(SESSION_ID)).toEqual([asThoughtId('leaf')]);
 		expect(Object.isFrozen(projection.mainHistory)).toBe(true);
 		expect(Object.isFrozen(projection.activeThoughts)).toBe(true);
+	});
+
+	it('computes each root distance once per projection and afresh for the next one', () => {
+		// Given
+		const store = new EdgeStore();
+		addEdge(store, 'middle', 'leaf', 'sequence', 1);
+		const input = {
+			sessionId: SESSION_ID,
+			history: ['root', 'middle', 'leaf', 'never-edge'].map((id, index) =>
+				createTestThought({ id, thought_number: index + 1 })
+			),
+			branches: {},
+			edgeStore: store,
+		};
+		const computed = vi.spyOn(GraphView.prototype, 'depthFromRoots');
+		const depths = (graph: GraphView | undefined, sessionId = SESSION_ID) =>
+			['leaf', 'middle', 'never-edge'].map((id) =>
+				graph?.depthFromRoots(sessionId, asThoughtId(id))
+			);
+
+		try {
+			// When/Then: a repeated question is answered from the first computation
+			const first = buildActiveEvidenceProjection(input).graph;
+			expect(depths(first)).toEqual([1, 0, undefined]);
+			expect(depths(first)).toEqual([1, 0, undefined]);
+			expect(computed).toHaveBeenCalledTimes(3);
+
+			// When/Then: a changed graph is seen by the next projection only
+			addEdge(store, 'root', 'middle', 'sequence', 2);
+			const second = buildActiveEvidenceProjection(input).graph;
+			expect(depths(second)).toEqual([2, 1, undefined]);
+			expect(depths(first)).toEqual([1, 0, undefined]);
+			expect(computed).toHaveBeenCalledTimes(6);
+
+			// Then: another session has no distances here, whatever was asked before
+			expect(depths(second, asSessionId('other-session'))).toEqual([
+				undefined,
+				undefined,
+				undefined,
+			]);
+		} finally {
+			computed.mockRestore();
+		}
 	});
 
 	it('does not make id-less records graph-visible even when an audit edge uses their number', () => {

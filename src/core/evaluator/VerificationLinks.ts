@@ -1,8 +1,11 @@
 import type { ThoughtId } from '../../contracts/ids.js';
 import type { ResolvedThoughtReferences } from '../IHistoryManager.js';
 import type { ThoughtData } from '../thought.js';
-
-export type ActiveThoughtBranches = Readonly<Record<string, readonly ThoughtData[]>>;
+import {
+	collectActiveEvidence,
+	type ActiveEvidence,
+	type ActiveThoughtBranches,
+} from './ActiveEvidence.js';
 
 export interface VerificationLinks {
 	readonly thoughts: readonly ThoughtData[];
@@ -24,12 +27,18 @@ export function resolvedVerificationTarget(
 		: undefined;
 }
 
+/**
+ * Link verifiers to the hypotheses they target, comparing the live thoughts by identity.
+ *
+ * @param active - Evidence already collected from `history` and `branches`; never frozen copies
+ */
 export function resolveVerificationLinks(
 	history: readonly ThoughtData[],
 	branches: ActiveThoughtBranches,
-	admissionTargets: ReadonlyMap<ThoughtId, ThoughtId> = new Map()
+	admissionTargets: ReadonlyMap<ThoughtId, ThoughtId> = new Map(),
+	active: ActiveEvidence = collectActiveEvidence(history, branches)
 ): VerificationLinks {
-	const thoughts = collectActiveThoughts(history, branches);
+	const { thoughts } = active;
 	const hypotheses = thoughts.filter(
 		(thought) => thought.thought_type === 'hypothesis' && Boolean(thought.id)
 	);
@@ -66,7 +75,7 @@ export function resolveVerificationLinks(
 		[...verifiedHypotheses].flatMap((thought) => (thought.id ? [thought.id] : []))
 	);
 	return Object.freeze({
-		thoughts: Object.freeze(thoughts),
+		thoughts,
 		hypotheses: Object.freeze(hypotheses),
 		hypothesisIds: new Set(hypothesisIds),
 		verifiedHypothesisIds: new Set(verifiedHypothesisIds),
@@ -76,56 +85,6 @@ export function resolveVerificationLinks(
 		verifies: (verifier: ThoughtData, hypothesis: ThoughtData) =>
 			targetsByVerifier.get(verifier) === hypothesis,
 	});
-}
-
-export function collectActiveMainThoughts(
-	history: readonly ThoughtData[],
-	branches: ActiveThoughtBranches
-): ThoughtData[] {
-	const { thoughts, mainCount } = collectActiveEvidence(history, branches);
-	return thoughts.slice(0, mainCount);
-}
-
-export function collectActiveThoughts(
-	history: readonly ThoughtData[],
-	branches: ActiveThoughtBranches
-): ThoughtData[] {
-	return collectActiveEvidence(history, branches).thoughts;
-}
-
-/** Visit each retained record once; later retractions delete earlier copies without reordering. */
-export function collectActiveEvidence(
-	history: readonly ThoughtData[],
-	branches: ActiveThoughtBranches
-): { readonly thoughts: ThoughtData[]; readonly mainCount: number } {
-	const retained = new Map<ThoughtId | symbol, { thought: ThoughtData; main: boolean }>();
-	const retractedIds = new Set<ThoughtId>();
-	const lists = [history, ...Object.values(branches)];
-	for (const [index, list] of lists.entries()) {
-		for (const thought of list) {
-			const id = thought.id;
-			if (thought.retracted === true) {
-				if (id) {
-					retractedIds.add(id);
-					retained.delete(id);
-				}
-				continue;
-			}
-			if (!id) {
-				if (index === 0) retained.set(Symbol(), { thought, main: true });
-				continue;
-			}
-			if (retractedIds.has(id) || retained.has(id)) continue;
-			retained.set(id, { thought, main: index === 0 });
-		}
-	}
-	const thoughts: ThoughtData[] = [];
-	let mainCount = 0;
-	for (const entry of retained.values()) {
-		thoughts.push(entry.thought);
-		if (entry.main) mainCount++;
-	}
-	return { thoughts, mainCount };
 }
 
 function uniqueLegacyTargets(hypotheses: readonly ThoughtData[]): ReadonlyMap<string, ThoughtData> {

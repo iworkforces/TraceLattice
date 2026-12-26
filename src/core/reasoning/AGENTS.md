@@ -18,7 +18,7 @@ reasoning/
 
 ## ACTIVE EVIDENCE
 
-`buildActiveEvidenceProjection` deep-copies retained main history plus branch-only thoughts and induces a graph on active endpoints only. `decide()` reads that projection, not the live `EdgeStore`.
+`buildActiveEvidenceProjection` deep-copies retained main history plus branch-only thoughts and induces a graph on active endpoints only. `decide()` reads that projection, not the live `EdgeStore`. The projected graph remembers root distances, so a strategy and `graph_context` share one computation; the memory ends with the projection. Verification links use the live thoughts of the same collection, never the copies.
 
 ## OUTCOMERECORDER
 

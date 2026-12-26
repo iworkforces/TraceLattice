@@ -16,8 +16,8 @@ Reasoning engine: ingest → graph mutation → quality signals → strategy. `H
 4. **inside the lock**: cross-ref → verification-outcome check → optional reset → identity admission → `registerBranch`
 5. **persist**: `tool_call` returns a suspend envelope and skips the rest; `tool_observation` → `compareAndAdmit`; else `addThought`
 6. **outcome** + calibrator `refit` (verification only)
-7. **log** (one info line with session, number and type; `formatThought` runs at debug only) → build active-evidence projection **once** (one clone per active thought) → `computeAdmissionSignals` shares live verification links and filtered branches across graph-aware signals/stats/patterns → max-3 warning hints (cooldown on processor, not detector)
-8. **strategy** `decide()` and response `graph_context` read that same projection. On `terminate` + `branch_id` + compression wired → rollup
+7. **log** (one info line with session, number and type; `formatThought` runs at debug only) → collect the live active evidence **once** (`evaluator/ActiveEvidence.ts`) → build the frozen projection from it (one clone per active thought) → `computeAdmissionSignals` shares live verification links and filtered branches across graph-aware signals/stats/patterns → max-3 warning hints (cooldown on processor, not detector)
+8. **strategy** `decide()` and response `graph_context` read that same projection, whose graph computes each root distance once. Nothing is kept for the next admission. On `terminate` + `branch_id` + compression wired → rollup
 
 ## SUBSYSTEMS
 

@@ -15,6 +15,7 @@ import type { ThoughtData } from './thought.js';
 import { Aggregator } from './evaluator/Aggregator.js';
 import { PatternDetector } from './evaluator/PatternDetector.js';
 import { SignalComputer } from './evaluator/SignalComputer.js';
+import type { ActiveEvidence } from './evaluator/ActiveEvidence.js';
 import { resolveVerificationLinks } from './evaluator/VerificationLinks.js';
 import type { VerificationLinks } from './evaluator/VerificationLinks.js';
 import { GraphSignalComputer } from './evaluator/GraphSignalComputer.js';
@@ -34,6 +35,11 @@ export interface PatternSignalContext extends VerificationLinkContext, GraphAwar
 export interface ConfidenceSignalContext extends VerificationLinkContext, GraphAwareContext {
 	readonly currentThought: ThoughtData;
 	readonly sessionId: SessionId;
+}
+
+export interface AdmissionSignalContext extends ConfidenceSignalContext {
+	/** The live evidence of `history` and `branches`, collected once for the whole admission. */
+	readonly activeEvidence: ActiveEvidence;
 }
 
 /**
@@ -136,13 +142,18 @@ export class ThoughtEvaluator {
 	public computeAdmissionSignals(
 		history: ThoughtData[],
 		branches: Record<string, ThoughtData[]>,
-		context: ConfidenceSignalContext
+		context: AdmissionSignalContext
 	): {
 		readonly confidenceSignals: ConfidenceSignals;
 		readonly reasoningStats: ReasoningStats;
 		readonly patternSignals: PatternSignal[];
 	} {
-		const links = resolveVerificationLinks(history, branches, context.verificationTargets);
+		const links = resolveVerificationLinks(
+			history,
+			branches,
+			context.verificationTargets,
+			context.activeEvidence
+		);
 		const active = filterRetracted(history, branches);
 		return {
 			confidenceSignals: this._computeConfidenceSignals(links, active.branches, context),

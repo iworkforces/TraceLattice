@@ -40,6 +40,7 @@ import { getErrorMessage, WARNING_CODES } from '../errors.js';
 import { enforceJsonShape, JsonShapeError } from '../sanitize.js';
 import { SequentialThinkingSchema } from '../schema.js';
 import { GraphView } from './graph/GraphView.js';
+import { collectActiveEvidence, type ActiveEvidence } from './evaluator/ActiveEvidence.js';
 import { buildActiveEvidenceProjection } from './reasoning/ActiveEvidenceProjection.js';
 import { buildGraphContext, type GraphContext } from './reasoning/GraphContext.js';
 import { assertNever } from '../utils.js';
@@ -557,7 +558,8 @@ export class ThoughtProcessor {
 		const sessionId = input.session_id;
 		const history = this.historyManager.getHistory(sessionId);
 		const branches = this.historyManager.getBranches(sessionId);
-		const evidence = this._buildActiveEvidence(sessionId, history, branches);
+		const activeEvidence = collectActiveEvidence(history, branches);
+		const evidence = this._buildActiveEvidence(sessionId, history, branches, activeEvidence);
 		const graphScope =
 			evidence?.graph === undefined ? {} : { activeGraph: { sessionId, view: evidence.graph } };
 		const verificationTargets = this.historyManager.getVerificationTargets(sessionId);
@@ -566,6 +568,7 @@ export class ThoughtProcessor {
 				currentThought: input,
 				sessionId,
 				verificationTargets,
+				activeEvidence,
 				...graphScope,
 			});
 		const reasoningHints = this._generateHints(patternSignals, input.thought_number, sessionId);
@@ -581,13 +584,15 @@ export class ThoughtProcessor {
 	private _buildActiveEvidence(
 		sessionId: SessionId,
 		history: readonly ThoughtData[],
-		branches: Record<BranchId, ThoughtData[]>
+		branches: Record<BranchId, ThoughtData[]>,
+		active: ActiveEvidence
 	): ActiveEvidenceProjection | undefined {
 		try {
 			return buildActiveEvidenceProjection({
 				sessionId,
 				history,
 				branches,
+				active,
 				edgeStore: this._getEdgeStore(),
 			});
 		} catch (error) {

@@ -18,7 +18,8 @@ Specialists only. Facade is parent `ThoughtEvaluator`. Patterns drop `retracted`
 | `Calibrator.ts`          | Shrinkage + optional temperature                      |
 | `calibration-math.ts`    | `TEMPERATURE_GRID`, `MIN_OUTCOMES_FOR_TEMPERATURE=10` |
 | `internals.ts`           | `ALL_THOUGHT_TYPES` — **must stay 11-wide**           |
-| `VerificationLinks.ts`   | Active set + canonical verification targets           |
+| `ActiveEvidence.ts`      | Collects the live active set, once per admission      |
+| `VerificationLinks.ts`   | Canonical verification targets, live thoughts only    |
 
 ## SIGNALCOMPUTER
 
