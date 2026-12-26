@@ -117,7 +117,19 @@ export class FilePersistence implements PersistenceBackend {
 	public async saveThoughtForSession(sessionId: SessionId, thought: ThoughtData): Promise<void> {
 		const validatedSessionId = asSessionId(sessionId);
 		assertThoughtScope('saveThoughtForSession', validatedSessionId, thought);
-		await this._saveThought(validatedSessionId, thought);
+		await this._saveThoughts('save_thought', validatedSessionId, [thought]);
+	}
+
+	public async saveThoughtsForSession(
+		sessionId: SessionId,
+		thoughts: readonly ThoughtData[]
+	): Promise<void> {
+		const validatedSessionId = asSessionId(sessionId);
+		for (const thought of thoughts) {
+			assertThoughtScope('saveThoughtsForSession', validatedSessionId, thought);
+		}
+		if (thoughts.length === 0) return;
+		await this._saveThoughts('save_thoughts', validatedSessionId, thoughts);
 	}
 
 	public async saveBacktrackForSession(
@@ -140,12 +152,17 @@ export class FilePersistence implements PersistenceBackend {
 		});
 	}
 
-	private async _saveThought(sessionId: SessionId, thought: ThoughtData): Promise<void> {
-		assertPersistableThoughts([thought], `${sessionId}/thoughts`);
-		await this._mutate('save_thought', (snapshot) => {
+	/** Checks all ids before retention, so several thoughts never pass where single saves fail. */
+	private async _saveThoughts(
+		operation: 'save_thought' | 'save_thoughts',
+		sessionId: SessionId,
+		thoughts: readonly ThoughtData[]
+	): Promise<void> {
+		assertPersistableThoughts(thoughts, `${sessionId}/thoughts`);
+		await this._mutate(operation, (snapshot) => {
 			const current =
 				snapshot.thoughts.find((record) => record.sessionId === sessionId)?.thoughts ?? [];
-			const prospective = [...current, thought];
+			const prospective = [...current, ...thoughts];
 			assertPersistableThoughtCollections(
 				[
 					{ sessionId, thoughts: prospective },

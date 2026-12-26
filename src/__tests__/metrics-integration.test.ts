@@ -702,7 +702,7 @@ describe('persistence call times', () => {
 	const BRANCH = asBranchId('timed-branch');
 	const THOUGHT = asThoughtId('timed-thought');
 	const BACKENDS = ['file', 'sqlite', 'memory'] as const;
-	/** Every operation name, for every built-in backend. */
+	/** The operation names that every built-in backend shares. */
 	const OPERATIONS = [
 		'clear_all',
 		'clear_session',
@@ -779,6 +779,10 @@ describe('persistence call times', () => {
 			backtrack_target: 1,
 		});
 		await backend.saveThoughtForSession(SESSION, target);
+		await backend.saveThoughtsForSession?.(SESSION, [
+			createTestThought({ id: 'next', session_id: SESSION }),
+			createTestThought({ id: 'last', session_id: SESSION }),
+		]);
 		await backend.saveBacktrackForSession(SESSION, correction, asThoughtId('target'));
 		await backend.saveBranchForSession(SESSION, BRANCH, []);
 		await backend.saveEdges(SESSION, []);
@@ -831,8 +835,9 @@ describe('persistence call times', () => {
 		await backend.close();
 
 		// Then
+		const operations = name === 'file' ? [...OPERATIONS, 'save_thoughts'] : OPERATIONS;
 		expect(callCounts(metrics.export())).toEqual(
-			Object.fromEntries(OPERATIONS.map((operation) => [`{operation="${operation}"}`, 1]))
+			Object.fromEntries(operations.map((operation) => [`{operation="${operation}"}`, 1]))
 		);
 	});
 

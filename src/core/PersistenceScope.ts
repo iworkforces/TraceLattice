@@ -119,7 +119,7 @@ function thoughtScope(thought: ThoughtData): PersistenceScope {
 export function assertThoughtScope(
 	operation: Extract<
 		PersistenceWriteOperation,
-		'saveThought' | 'saveThoughtForSession' | 'saveBacktrackForSession'
+		'saveThought' | 'saveThoughtForSession' | 'saveThoughtsForSession' | 'saveBacktrackForSession'
 	>,
 	sessionId: SessionId,
 	thought: ThoughtData

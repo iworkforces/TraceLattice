@@ -739,6 +739,92 @@ describe('FilePersistence', () => {
 		});
 	});
 
+	describe('several thoughts in one save', () => {
+		const snapshotIn = (dataDir: string) => readFileSync(join(dataDir, 'snapshot.json'), 'utf-8');
+		const thoughts = (...ids: string[]) =>
+			ids.map((id, index) => createTestThought({ id, thought_number: index + 1 }));
+
+		async function stored(
+			maxHistorySize: number,
+			save: (target: FilePersistence, thoughts: ThoughtData[]) => Promise<void>
+		): Promise<unknown> {
+			const dataDir = createTestDirectory('several-thoughts-');
+			const target = await FilePersistence.create({ dataDir, maxHistorySize });
+			await target.saveThoughtForSession(TEST_SESSION_ID, createTestThought({ id: 'first' }));
+			await save(target, thoughts('a', 'b', 'c', 'd'));
+			await target.close();
+			return JSON.parse(snapshotIn(dataDir));
+		}
+
+		it.each([0, 2, 100])(
+			'leaves what single saves leave with maxHistorySize %s',
+			async (maxHistorySize) => {
+				const single = await stored(maxHistorySize, async (target, saved) => {
+					for (const thought of saved) await target.saveThoughtForSession(TEST_SESSION_ID, thought);
+				});
+
+				const several = await stored(maxHistorySize, (target, saved) =>
+					target.saveThoughtsForSession(TEST_SESSION_ID, saved)
+				);
+
+				expect(several).toEqual(single);
+			}
+		);
+
+		it.each([
+			{
+				reason: 'one of another session',
+				saved: [...thoughts('a'), createTestThought({ id: 'b', session_id: 'other' })],
+				code: 'PERSISTENCE_SCOPE_MISMATCH',
+			},
+			{ reason: 'two with one id', saved: thoughts('a', 'b', 'a') },
+			{ reason: 'one that is stored already', saved: thoughts('a', 'first') },
+			{ reason: 'one without an id', saved: [...thoughts('a'), createBaseTestThought()] },
+			{ reason: 'one that differs from its copy in a branch', saved: thoughts('a', 'branched') },
+			{
+				reason: 'a file that cannot be replaced',
+				saved: thoughts('a', 'b'),
+				code: 'PERSISTENCE_PUBLICATION',
+				failRename: true,
+			},
+		])('stores none of the thoughts because of $reason', async ({ saved, code, failRename }) => {
+			let fails = false;
+			const target = new FilePersistence({
+				dataDir: testDir,
+				writerOperations: {
+					...nodeFileWriterOperations,
+					rename: async (source, destination) => {
+						if (fails) throw new Error('injected');
+						await nodeFileWriterOperations.rename(source, destination);
+					},
+				},
+			});
+			const branchId = asBranchId('several-branch');
+			await target.saveThoughtForSession(TEST_SESSION_ID, createTestThought({ id: 'first' }));
+			await target.saveBranchForSession(TEST_SESSION_ID, branchId, [
+				createTestThought({ id: 'branched', branch_id: branchId }),
+			]);
+			const before = snapshotIn(testDir);
+
+			fails = failRename === true;
+			await expect(target.saveThoughtsForSession(TEST_SESSION_ID, saved)).rejects.toMatchObject({
+				code: code ?? 'PERSISTENCE_COMPATIBILITY',
+			});
+
+			expect(snapshotIn(testDir)).toBe(before);
+			fails = false;
+			await target.saveThoughtsForSession(TEST_SESSION_ID, thoughts('next', 'last'));
+			const history = await target.loadHistoryForSession(TEST_SESSION_ID);
+			expect(history.map(({ id }) => id)).toEqual(['first', 'next', 'last']);
+			await target.close();
+		});
+
+		it('writes nothing for no thoughts', async () => {
+			await backend.saveThoughtsForSession(TEST_SESSION_ID, []);
+			expect(existsSync(join(testDir, 'snapshot.json'))).toBe(false);
+		});
+	});
+
 	describe('snapshot publication', () => {
 		const branchId = asBranchId('published-branch');
 		const edge: Edge = {
@@ -795,6 +881,14 @@ describe('FilePersistence', () => {
 				'a thought',
 				(target) =>
 					target.saveThoughtForSession(TEST_SESSION_ID, createTestThought({ id: 'next' })),
+			],
+			[
+				'several thoughts',
+				(target) =>
+					target.saveThoughtsForSession(TEST_SESSION_ID, [
+						createTestThought({ id: 'next' }),
+						createTestThought({ id: 'last' }),
+					]),
 			],
 			[
 				'a backtrack',
@@ -1798,6 +1892,7 @@ describe('FilePersistence kept snapshot against a new backend per operation', ()
 			saveThought,
 			saveThought,
 			saveThought,
+			(backend) => backend.saveThoughtsForSession(sessionId, thoughts),
 			(backend) => backend.saveBranchForSession(sessionId, branchId, thoughts),
 			(backend) => backend.saveBacktrackForSession(sessionId, backtrack, target),
 			(backend) => backend.saveEdges(sessionId, edges),

@@ -2,7 +2,7 @@ import type { IMetrics } from '../contracts/interfaces.js';
 import { getErrorMessage } from '../errors.js';
 import type { Logger } from '../logger/StructuredLogger.js';
 
-/** Label values of the call time histogram, the same for every built-in backend. */
+/** Label values of the call time histogram. All built-in backends share them; File has `save_thoughts`. */
 export type PersistenceOperation =
 	| 'clear_all'
 	| 'clear_session'
@@ -19,7 +19,8 @@ export type PersistenceOperation =
 	| 'save_branch'
 	| 'save_edges'
 	| 'save_summaries'
-	| 'save_thought';
+	| 'save_thought'
+	| 'save_thoughts';
 
 /** What the server lends a backend. Configuration cannot set or replace any of it. */
 export interface PersistenceBackendServices {

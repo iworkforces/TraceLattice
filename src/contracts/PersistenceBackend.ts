@@ -6,6 +6,16 @@ import type { BranchId, SessionId, ThoughtId } from './ids.js';
 export interface PersistenceBackend {
 	saveThoughtForSession(sessionId: SessionId, thought: ThoughtData): Promise<void>;
 	/**
+	 * Append several thoughts of one session, in the given order, as one all-or-none operation.
+	 *
+	 * Optional: the server calls it for queued ordinary thoughts of one session when it exists and
+	 * saves them one at a time when it does not. Implement it when a save costs much more than the
+	 * thoughts in it, like the File backend, which writes its whole file every time. The result must
+	 * be what single saves in this order leave behind. The call may only reject when it stored none
+	 * of the thoughts, because they are then sent again one by one.
+	 */
+	saveThoughtsForSession?(sessionId: SessionId, thoughts: readonly ThoughtData[]): Promise<void>;
+	/**
 	 * Atomically persist a backtrack correction for one session.
 	 *
 	 * Implementations must retract every retained stable-ID copy of `targetThoughtId`, append
