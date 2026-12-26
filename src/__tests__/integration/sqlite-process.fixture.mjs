@@ -1,11 +1,15 @@
 import { fstatSync, readdirSync, statSync } from 'node:fs';
 import { copyFile } from 'node:fs/promises';
+import { createInterface } from 'node:readline';
+import { asSessionId } from '../../contracts/ids.js';
 import { runSqliteReadTransaction } from '../../persistence/SqliteDriver.js';
 import { loadSqliteDatabaseConstructor } from '../../persistence/SqliteDriverLoader.js';
 import { SqlitePersistence } from '../../persistence/SqlitePersistence.js';
+import { createTestThought } from '../helpers/factories.js';
+import { STARTUP_SCENARIOS } from './SqliteStartupScenarios.js';
 
 // Runs SqlitePersistence from source in a process of its own, on the driver of that runtime.
-// Usage: <mode> <JSON configuration>. The report is the only output on stdout.
+// Usage: <mode> <JSON configuration>. Reports are JSON lines and the only output on stdout.
 
 function describeError(error) {
 	return {
@@ -100,6 +104,27 @@ const modes = {
 			descriptorsAfterClose.push(countDescriptors(dbPath));
 		}
 		return { openWhileInUse, descriptorsAfterClose };
+	},
+	/** Waits until all modules are loaded, then starts the backend once per line on stdin. */
+	async 'concurrent-starts'({ name }) {
+		const session = asSessionId(name);
+		const thought = createTestThought({ id: name, session_id: session });
+		const start = async (options) => {
+			const backend = await SqlitePersistence.create(options);
+			await backend.saveThoughtForSession(session, thought);
+			const history = await backend.loadHistoryForSession(session);
+			await backend.close();
+			return history.map(({ id }) => id);
+		};
+		process.stdout.write('"ready"\n');
+		for await (const line of createInterface({ input: process.stdin })) {
+			const report = await start(JSON.parse(line)).catch(describeError);
+			process.stdout.write(`${JSON.stringify(report)}\n`);
+		}
+		return 'done';
+	},
+	async startup({ scenario, root }) {
+		return STARTUP_SCENARIOS[scenario].run(root);
 	},
 };
 

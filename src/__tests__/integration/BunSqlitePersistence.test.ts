@@ -7,7 +7,14 @@ import type { SqliteDatabase } from '../../persistence/SqliteDriver.js';
 import { numberField } from '../../persistence/SqlitePayload.js';
 import { SqlitePersistence } from '../../persistence/SqlitePersistence.js';
 import { createTestSessionId, createTestThought } from '../helpers/factories.js';
-import { BUN_AVAILABLE, runBunSqliteProcess } from './SqliteProcessHarness.js';
+import {
+	BUN_AVAILABLE,
+	concurrentStarts,
+	EVERY_START_SUCCEEDED,
+	runBunSqliteProcess,
+	startTogether,
+} from './SqliteProcessHarness.js';
+import { STARTUP_SCENARIOS } from './SqliteStartupScenarios.js';
 
 // Optional native dependency: import('better-sqlite3') probe controls local skipIf.
 const nativeModule = await import('better-sqlite3').catch((error: unknown) => {
@@ -94,10 +101,10 @@ it.skipIf(!SQLITE_AVAILABLE).each([true, false])(
 			version: 2,
 		});
 		expect(sqlLog.filter((sql) => sql.startsWith('PRAGMA '))).toEqual([
+			'PRAGMA busy_timeout = 5000',
 			...(enableWAL ? ['PRAGMA journal_mode = WAL'] : []),
 			'PRAGMA synchronous = NORMAL',
 			'PRAGMA foreign_keys = ON',
-			'PRAGMA busy_timeout = 5000',
 			'PRAGMA cache_size = -64000',
 			'PRAGMA temp_store = MEMORY',
 		]);
@@ -319,3 +326,17 @@ it.skipIf(!BUN_AVAILABLE)('releases its database files on every close', async ()
 		descriptorsAfterClose: Array.from({ length: cycles }, () => 0),
 	});
 });
+
+it.skipIf(!BUN_AVAILABLE).each(Object.entries(STARTUP_SCENARIOS))(
+	'%s under real Bun',
+	async (scenario, { expected }) => {
+		expect(await runBunSqliteProcess('startup', { scenario, root })).toEqual(expected);
+	}
+);
+
+it.skipIf(!BUN_AVAILABLE)(
+	'brings up 12 Bun processes that start together on a missing path, 20 times with and 20 times without WAL',
+	async () => {
+		expect(await startTogether('bun', root, concurrentStarts(root))).toEqual(EVERY_START_SUCCEEDED);
+	}
+);

@@ -1,6 +1,7 @@
 import { existsSync } from 'node:fs';
+import { mkdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import type {
 	PersistedSessionRecord,
 	PersistenceConfig,
@@ -14,7 +15,7 @@ import type { ThoughtData } from '../core/thought.js';
 import { PersistenceCorruptionError } from '../errors.js';
 import type { SqliteDatabase } from './SqliteDriver.js';
 import { loadSqliteDatabaseConstructor, type SqliteDriverRuntime } from './SqliteDriverLoader.js';
-import { runSqliteReadTransaction, runSqliteTransaction } from './SqliteDriver.js';
+import { enableSqliteWal, runSqliteReadTransaction, runSqliteTransaction } from './SqliteDriver.js';
 import {
 	decodeEdgeRow,
 	decodeSummaryRow,
@@ -42,6 +43,13 @@ type ValidatedThoughtState = {
 	readonly history: ThoughtData[];
 	readonly branches: ReadonlyMap<BranchId, ThoughtData[]>;
 };
+
+/** SQLite creates a missing file but not its directory. A `file:` URI is left to the driver. */
+async function createDatabaseDirectory(dbPath: string): Promise<void> {
+	const filename = dbPath.trim();
+	if (filename === '' || filename === ':memory:' || filename.startsWith('file:')) return;
+	await mkdir(dirname(filename), { recursive: true });
+}
 
 function closeFailedStart(database: SqliteDatabase): unknown[] {
 	try {
@@ -83,13 +91,15 @@ export class SqlitePersistence implements PersistenceBackend {
 			: join(homedir(), '.claude/data');
 		const dbPath = options?.dbPath ?? join(defaultDataDir, 'history.db');
 		const Database = await loadSqliteDatabaseConstructor(dbPath, runtime);
+		await createDatabaseDirectory(dbPath);
 		const database = new Database(dbPath);
 		try {
+			database.pragma('busy_timeout = 5000');
+			// Validation comes before the journal mode, so a rejected file keeps its own.
 			const persistence = SqlitePersistence.createWithDatabase(database, options, dbPath);
-			if (options?.enableWAL !== false) database.pragma('journal_mode = WAL');
+			if (options?.enableWAL !== false) enableSqliteWal(database);
 			database.pragma('synchronous = NORMAL');
 			database.pragma('foreign_keys = ON');
-			database.pragma('busy_timeout = 5000');
 			database.pragma('cache_size = -64000');
 			database.pragma('temp_store = MEMORY');
 			return persistence;

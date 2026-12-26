@@ -20,6 +20,13 @@ import type { SqliteDatabase, SqliteStatement } from '../../persistence/SqliteDr
 import { numberField } from '../../persistence/SqlitePayload.js';
 import { SqlitePersistence } from '../../persistence/SqlitePersistence.js';
 import { createTestThought } from '../helpers/factories.js';
+import {
+	CONCURRENT_PROCESSES,
+	concurrentStarts,
+	EVERY_START_SUCCEEDED,
+	startTogether,
+} from './SqliteProcessHarness.js';
+import { STARTUP_SCENARIOS } from './SqliteStartupScenarios.js';
 
 type NamespaceState = {
 	readonly history: ThoughtData;
@@ -401,6 +408,41 @@ describe('native SQLite conformance', () => {
 		} finally {
 			writerConnection.close();
 			await reader.close();
+		}
+	});
+});
+
+describe('native SQLite startup', () => {
+	beforeEach(async () => {
+		root = await mkdtemp(join(tmpdir(), 'tracelattice-native-startup-'));
+	});
+
+	afterEach(async () => {
+		await rm(root, { recursive: true, force: true });
+	});
+
+	it.each(Object.entries(STARTUP_SCENARIOS))('%s', async (_name, { run, expected }) => {
+		expect(await run(root)).toEqual(expected);
+	});
+
+	it('brings up 12 processes that start together on a missing path, 20 times with and 20 times without WAL', async () => {
+		// Given
+		const starts = concurrentStarts(root);
+
+		// When
+		const rounds = await startTogether('node', root, starts);
+
+		// Then
+		expect(rounds).toEqual(EVERY_START_SUCCEEDED);
+		for (const { dbPath, enableWAL } of starts) {
+			const inspection = new Database(dbPath, { readonly: true, fileMustExist: true });
+			expect(inspection.pragma('journal_mode')).toEqual([
+				{ journal_mode: enableWAL ? 'wal' : 'delete' },
+			]);
+			expect(inspection.prepare('SELECT COUNT(*) AS count FROM thoughts').get()).toEqual({
+				count: CONCURRENT_PROCESSES,
+			});
+			inspection.close();
 		}
 	});
 });

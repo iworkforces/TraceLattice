@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { describe, expect, it, vi } from 'vitest';
 import type { PersistenceConfig } from '../contracts/PersistenceBackend.js';
 import {
@@ -65,13 +67,15 @@ function schemaRowsFromDdl(): SchemaRow[] {
 }
 
 class StructuralDatabase implements SqliteDatabase {
-	public readonly commands: string[] = [];
+	public readonly commands: string[];
+	public beforeBegin: (() => void) | undefined;
 	public schemaRows: SchemaRow[];
 	public versionRows: unknown[];
 	public failCommand: string | undefined;
 	public inTransaction = false;
 
-	constructor(schemaRows: SchemaRow[] = [], versionRows: unknown[] = []) {
+	constructor(schemaRows: SchemaRow[] = [], versionRows: unknown[] = [], commands: string[] = []) {
+		this.commands = commands;
 		this.schemaRows = schemaRows;
 		this.versionRows = versionRows;
 	}
@@ -81,7 +85,10 @@ class StructuralDatabase implements SqliteDatabase {
 		if (this.failCommand !== undefined && sql.includes(this.failCommand)) {
 			throw new Error(`injected ${this.failCommand} failure`);
 		}
-		if (sql.startsWith('BEGIN')) this.inTransaction = true;
+		if (sql.startsWith('BEGIN')) {
+			this.beforeBegin?.();
+			this.inTransaction = true;
+		}
 		if (sql === 'COMMIT' || sql === 'ROLLBACK') this.inTransaction = false;
 		if (sql === SQLITE_V2_SCHEMA_DDL) this.schemaRows = schemaRowsFromDdl();
 		if (sql === SQLITE_V2_VERSION_INSERT) this.versionRows = [{ singleton: 1, version: 2 }];
@@ -101,9 +108,33 @@ class StructuralDatabase implements SqliteDatabase {
 	}
 
 	public close(): void {}
-	public pragma(): unknown {
+	public pragma(_source?: string): unknown {
 		return undefined;
 	}
+}
+
+const WAL_PRAGMA = 'PRAGMA journal_mode = WAL';
+
+type StartupFixture = {
+	readonly commands: string[];
+	readonly schemaRows?: SchemaRow[];
+	readonly walFailures?: Error[];
+};
+
+/** A driver whose connection logs exec and pragma commands together and can fail the WAL switch. */
+function startupDatabase({ commands, schemaRows, walFailures = [] }: StartupFixture) {
+	return class StartupDatabase extends StructuralDatabase {
+		constructor() {
+			super(schemaRows, [], commands);
+		}
+		public override pragma(source?: string): unknown {
+			const command = `PRAGMA ${source}`;
+			commands.push(command);
+			const failure = command === WAL_PRAGMA ? walFailures.shift() : undefined;
+			if (failure !== undefined) throw failure;
+			return undefined;
+		}
+	};
 }
 
 type StructuralPersistenceFixture = {
@@ -261,6 +292,36 @@ describe('SQLite v2 frozen schema', () => {
 		expect(unknown.commands).toEqual([]);
 	});
 
+	it('validates the schema another process created before the write lock was granted', () => {
+		// Given
+		const database = new StructuralDatabase();
+		database.beforeBegin = () => {
+			database.schemaRows = schemaRowsFromDdl();
+			database.versionRows = [{ singleton: 1, version: 2 }];
+		};
+
+		// When
+		initializeOrValidateSqliteV2(database, 'raced.db');
+
+		// Then
+		expect(database.commands).toEqual(['BEGIN IMMEDIATE', 'COMMIT']);
+	});
+
+	it('rejects an incompatible schema another process created before the write lock was granted', () => {
+		// Given
+		const database = new StructuralDatabase();
+		database.beforeBegin = () => {
+			database.schemaRows = schemaRowsFromDdl().slice(1);
+		};
+
+		// When
+		const start = () => initializeOrValidateSqliteV2(database, 'raced.db');
+
+		// Then
+		expect(start).toThrowError(PersistenceCompatibilityError);
+		expect(database.commands).toEqual(['BEGIN IMMEDIATE', 'ROLLBACK']);
+	});
+
 	it('rolls back operation and commit failures', () => {
 		for (const failure of ['statement', 'COMMIT']) {
 			const database = new StructuralDatabase();
@@ -383,6 +444,105 @@ describe('SqlitePersistence startup', () => {
 				? startupError
 				: expect.objectContaining({ cause: startupError, errors: [startupError, closeFailure] })
 		);
+	});
+
+	it.each([true, false])(
+		'sets the busy timeout first and the journal mode after the schema with WAL %s',
+		async (enableWAL) => {
+			// Given
+			const commands: string[] = [];
+
+			// When
+			await SqlitePersistence.create(
+				{ dbPath: 'history.db', enableWAL },
+				nodeRuntime(startupDatabase({ commands }))
+			);
+
+			// Then
+			expect(commands).toEqual([
+				'PRAGMA busy_timeout = 5000',
+				'BEGIN IMMEDIATE',
+				SQLITE_V2_SCHEMA_DDL,
+				SQLITE_V2_VERSION_INSERT,
+				'COMMIT',
+				...(enableWAL ? [WAL_PRAGMA] : []),
+				'PRAGMA synchronous = NORMAL',
+				'PRAGMA foreign_keys = ON',
+				'PRAGMA cache_size = -64000',
+				'PRAGMA temp_store = MEMORY',
+			]);
+		}
+	);
+
+	it('changes nothing in an incompatible database', async () => {
+		const commands: string[] = [];
+		await expect(
+			SqlitePersistence.create(
+				{ dbPath: 'incompatible.db' },
+				nodeRuntime(startupDatabase({ commands, schemaRows: [incompatibleRow] }))
+			)
+		).rejects.toBeInstanceOf(PersistenceCompatibilityError);
+		expect(commands).toEqual(['PRAGMA busy_timeout = 5000']);
+	});
+
+	it('waits for the lock before each retry of a busy WAL switch', async () => {
+		// Given
+		const commands: string[] = [];
+		const busy = Object.assign(new Error('database is locked'), { code: 'SQLITE_BUSY' });
+		const recovering = Object.assign(new Error('database is locked'), {
+			code: 'SQLITE_BUSY_RECOVERY',
+		});
+
+		// When
+		await SqlitePersistence.create(
+			{ dbPath: 'history.db' },
+			nodeRuntime(startupDatabase({ commands, walFailures: [busy, recovering] }))
+		);
+
+		// Then
+		const firstSwitch = commands.indexOf(WAL_PRAGMA);
+		expect(commands.slice(firstSwitch, commands.indexOf('PRAGMA synchronous = NORMAL'))).toEqual([
+			WAL_PRAGMA,
+			'BEGIN EXCLUSIVE',
+			'COMMIT',
+			WAL_PRAGMA,
+			'BEGIN EXCLUSIVE',
+			'COMMIT',
+			WAL_PRAGMA,
+		]);
+	});
+
+	it('gives up on a WAL switch that stays busy', async () => {
+		const commands: string[] = [];
+		const busy = Object.assign(new Error('database is locked'), { code: 'SQLITE_BUSY' });
+		await expect(
+			SqlitePersistence.create(
+				{ dbPath: 'history.db' },
+				nodeRuntime(startupDatabase({ commands, walFailures: Array(1000).fill(busy) }))
+			)
+		).rejects.toBe(busy);
+		expect(commands.filter((sql) => sql === WAL_PRAGMA)).toHaveLength(20);
+	});
+
+	it('does not retry a WAL switch that fails for another reason', async () => {
+		const commands: string[] = [];
+		const failure = Object.assign(new Error('disk I/O error'), { code: 'SQLITE_IOERR' });
+		await expect(
+			SqlitePersistence.create(
+				{ dbPath: 'history.db' },
+				nodeRuntime(startupDatabase({ commands, walFailures: [failure] }))
+			)
+		).rejects.toBe(failure);
+		expect(commands.at(-1)).toBe(WAL_PRAGMA);
+	});
+
+	it('passes a file URI through without creating a directory for it', async () => {
+		const directory = `file:tracelattice-${randomUUID()}`;
+		await SqlitePersistence.create(
+			{ dbPath: `${directory}/history.db?mode=memory` },
+			nodeRuntime(startupDatabase({ commands: [] }))
+		);
+		expect(existsSync(directory)).toBe(false);
 	});
 });
 
