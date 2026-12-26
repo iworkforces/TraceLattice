@@ -12,6 +12,7 @@
  *
  * **Rate Limiting:**
  * - Tracks requests per IP address within a time window
+ * - Takes the address from `X-Forwarded-For` only behind known proxies (`trustProxyHops`)
  * - Returns 429 Too Many Requests when limit exceeded
  * - Remembers a fixed number of clients: a full table forgets a client that is still under its
  *   limit, never one that is over it
@@ -19,6 +20,7 @@
  */
 
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { isIP } from 'node:net';
 import type { HealthChecker } from '../health/HealthChecker.js';
 import type { Logger, LogLevel } from '../logger/StructuredLogger.js';
 import { SESSION_ID_PATTERN, MAX_SESSION_ID_LENGTH } from '../contracts/ids.js';
@@ -68,6 +70,11 @@ function rateLimitKey(client: string): string {
 	return Buffer.from(client.slice(0, MAX_RATE_LIMIT_KEY_LENGTH)).toString();
 }
 
+function assertProxyHops(hops: number): number {
+	if (Number.isSafeInteger(hops) && hops >= 0) return hops;
+	throw new RangeError(`trustProxyHops must be a non-negative safe integer, got ${hops}`);
+}
+
 export interface TransportOptions {
 	readonly port?: number;
 	readonly host?: string;
@@ -76,6 +83,13 @@ export interface TransportOptions {
 	readonly enableCors?: boolean;
 	readonly enableRateLimit?: boolean;
 	readonly maxRequestsPerMinute?: number;
+	/**
+	 * Number of proxies in front of this server that append to `X-Forwarded-For`. The rate limiter
+	 * then counts clients by the entry that the outermost of them wrote. With more hops than there are
+	 * proxies, clients can choose the address they are counted under.
+	 * @default 0 (the header is ignored)
+	 */
+	readonly trustProxyHops?: number;
 	readonly logger?: Logger;
 	readonly healthChecker?: HealthChecker;
 }
@@ -88,6 +102,8 @@ export abstract class BaseTransport {
 	protected _rateLimitEnabled: boolean;
 	protected _maxRequestsPerMinute: number;
 	protected _allowedHosts: Set<string>;
+	private readonly _trustProxyHops: number;
+	private _warnedOfProxyHeader = false;
 	/** Clients that may still send in their window, oldest window first. */
 	protected _rateLimitMap: Map<string, RateLimitRecord> = new Map();
 	/** Clients that used up their window. A key is in at most one of the two maps. */
@@ -109,6 +125,7 @@ export abstract class BaseTransport {
 		this._rateLimitEnabled = options.enableRateLimit ?? true;
 		this._maxRequestsPerMinute = options.maxRequestsPerMinute ?? RATE_LIMIT_REQUESTS;
 		this._allowedHosts = this._buildAllowedHosts(options.allowedHosts);
+		this._trustProxyHops = assertProxyHops(options.trustProxyHops ?? 0);
 		this._isShuttingDown = false;
 		this._logger = options.logger ?? new NoopLogger();
 		this._healthChecker = options.healthChecker ?? null;
@@ -236,16 +253,35 @@ export abstract class BaseTransport {
 	/**
 	 * Get client IP address from request.
 	 *
+	 * Every proxy appends the address it was called from to `X-Forwarded-For`, so only the last
+	 * `trustProxyHops` entries come from trusted proxies. The client can send any others itself. When
+	 * the entry of the outermost trusted proxy is missing or no address, the connection counts.
+	 *
 	 * @param req - The incoming request
 	 * @returns The client IP address
 	 */
 	protected getClientIp(req: IncomingMessage): string {
 		const forwardedFor = req.headers['x-forwarded-for'];
-		if (forwardedFor && typeof forwardedFor === 'string') {
-			return forwardedFor.split(',')[0]!.trim();
+		if (typeof forwardedFor === 'string') {
+			if (this._trustProxyHops === 0) {
+				this._warnOfIgnoredProxyHeader();
+			} else {
+				const client = forwardedFor.split(',').at(-this._trustProxyHops)?.trim();
+				if (client !== undefined && isIP(client) !== 0) return client;
+			}
 		}
 		const remoteAddress = req.socket.remoteAddress;
 		return remoteAddress || 'unknown';
+	}
+
+	/** Tells an operator with a proxy, once, that all clients behind it share one count. */
+	private _warnOfIgnoredProxyHeader(): void {
+		if (!this._rateLimitEnabled || this._warnedOfProxyHeader) return;
+		this._warnedOfProxyHeader = true;
+		this.log(
+			'warn',
+			'Ignoring X-Forwarded-For: the rate limiter counts clients by the address of their connection. Behind a proxy, set trustProxyHops (TRACELATTICE_TRUST_PROXY_HOPS for the CLI) to the number of proxies.'
+		);
 	}
 
 	/**

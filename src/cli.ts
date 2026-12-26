@@ -126,6 +126,7 @@ async function startStreamableHttpTransport(
 		corsOrigin: config.corsOrigin,
 		enableCors: config.enableCors,
 		allowedHosts: config.allowedHosts,
+		trustProxyHops: config.trustProxyHops,
 		logger,
 		metrics: container.resolve('Metrics'),
 		metricsProvider: () => thinkingServer.getMetricsSnapshot(),

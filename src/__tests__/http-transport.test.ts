@@ -157,6 +157,17 @@ describe('HttpTransport', () => {
 		expect(secondResponse.body).toContain('Too many requests');
 	});
 
+	it('counts a client by its connection, whatever X-Forwarded-For says', async () => {
+		const answers: number[] = [];
+		for (const address of ['1.2.3.4', '5.6.7.8']) {
+			const headers = { 'x-forwarded-for': address };
+			answers.push(
+				(await httpRequest({ port, method: 'GET', path: '/metrics', headers })).statusCode
+			);
+		}
+		expect(answers).toEqual([200, 429]);
+	});
+
 	it('handles OPTIONS preflight with CORS headers', async () => {
 		const response = await httpRequest({
 			port,

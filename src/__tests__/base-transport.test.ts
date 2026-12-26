@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { EventEmitter } from 'node:events';
 import type { IncomingMessage } from 'node:http';
 import { BaseTransport, type TransportOptions } from '../transport/BaseTransport.js';
@@ -317,27 +317,90 @@ describe('BaseTransport', () => {
 	});
 
 	describe('getClientIp', () => {
-		beforeEach(() => {
-			transport = new TestableTransport();
-		});
+		const SOCKET_ADDRESS = '10.0.0.1';
 
-		it('should extract IP from X-Forwarded-For header', () => {
-			const req = createMockRequest({
-				headers: { 'x-forwarded-for': '1.2.3.4, 5.6.7.8' },
+		function requestFrom(remoteAddress: string | undefined, forwardedFor?: string) {
+			return createMockRequest({
+				headers: forwardedFor === undefined ? {} : { 'x-forwarded-for': forwardedFor },
+				socket: { remoteAddress } as unknown as IncomingMessage['socket'],
 			});
-			expect(transport.getClientIp(req)).toBe('1.2.3.4');
-		});
+		}
 
-		it('should fall back to remoteAddress', () => {
-			const socket = { remoteAddress: '10.0.0.1' };
-			const req = createMockRequest({ headers: {}, socket: socket as unknown as IncomingMessage['socket'] });
-			expect(transport.getClientIp(req)).toBe('10.0.0.1');
+		afterEach(() => transport.stop());
+
+		it('should use the address of the connection and ignore X-Forwarded-For by default', () => {
+			transport = new TestableTransport();
+			expect(transport.getClientIp(requestFrom(SOCKET_ADDRESS))).toBe(SOCKET_ADDRESS);
+			expect(transport.getClientIp(requestFrom(SOCKET_ADDRESS, '1.2.3.4'))).toBe(SOCKET_ADDRESS);
 		});
 
 		it('should return "unknown" when no IP is available', () => {
-			const socket = { remoteAddress: undefined };
-			const req = createMockRequest({ headers: {}, socket: socket as unknown as IncomingMessage['socket'] });
-			expect(transport.getClientIp(req)).toBe('unknown');
+			transport = new TestableTransport();
+			expect(transport.getClientIp(requestFrom(undefined))).toBe('unknown');
+		});
+
+		it.each([
+			{ trustProxyHops: 1, forwardedFor: '1.2.3.4', client: '1.2.3.4' },
+			{ trustProxyHops: 1, forwardedFor: '6.6.6.6, 1.2.3.4', client: '1.2.3.4' },
+			{ trustProxyHops: 2, forwardedFor: '6.6.6.6, 1.2.3.4 ,5.6.7.8', client: '1.2.3.4' },
+			{ trustProxyHops: 1, forwardedFor: '2001:db8::7', client: '2001:db8::7' },
+		])(
+			'should trust $trustProxyHops hops of "$forwardedFor"',
+			({ trustProxyHops, forwardedFor, client }) => {
+				transport = new TestableTransport({ trustProxyHops });
+				expect(transport.getClientIp(requestFrom(SOCKET_ADDRESS, forwardedFor))).toBe(client);
+			}
+		);
+
+		it.each([
+			{ why: 'missing', forwardedFor: undefined },
+			{ why: 'empty', forwardedFor: '' },
+			{ why: 'shorter than the trusted hops', forwardedFor: '1.2.3.4' },
+			{ why: 'empty at the trusted entry', forwardedFor: '1.2.3.4, , 5.6.7.8' },
+			{ why: 'no address at the trusted entry', forwardedFor: 'unknown, 5.6.7.8' },
+			{ why: 'an address with a port at the trusted entry', forwardedFor: '1.2.3.4:80, 5.6.7.8' },
+		])('should use the address of the connection when the header is $why', ({ forwardedFor }) => {
+			transport = new TestableTransport({ trustProxyHops: 2 });
+			expect(transport.getClientIp(requestFrom(SOCKET_ADDRESS, forwardedFor))).toBe(SOCKET_ADDRESS);
+		});
+
+		it.each([-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY])(
+			'should refuse %s trusted hops',
+			(trustProxyHops) => {
+				expect(() => new TestableTransport({ trustProxyHops })).toThrow(RangeError);
+			}
+		);
+
+		it.each([
+			{ name: 'once about an ignored header', options: {}, forwardedFor: '6.6.6.6', warnings: 1 },
+			{ name: 'nothing without the header', options: {}, forwardedFor: undefined, warnings: 0 },
+			{
+				name: 'nothing about a header it uses',
+				options: { trustProxyHops: 1 },
+				forwardedFor: '6.6.6.6',
+				warnings: 0,
+			},
+			{
+				name: 'nothing when it does not limit requests',
+				options: { enableRateLimit: false },
+				forwardedFor: '6.6.6.6',
+				warnings: 0,
+			},
+		])('should log $name', ({ options, forwardedFor, warnings }) => {
+			const logger = {
+				info: vi.fn(),
+				warn: vi.fn(),
+				error: vi.fn(),
+				debug: vi.fn(),
+				setLevel: vi.fn(),
+				getLevel: () => 'info' as const,
+			};
+			transport = new TestableTransport({ ...options, logger });
+			for (let count = 0; count < 3; count++) {
+				transport.getClientIp(requestFrom(SOCKET_ADDRESS, forwardedFor));
+			}
+			expect(logger.warn).toHaveBeenCalledTimes(warnings);
+			expect(JSON.stringify(logger.warn.mock.calls)).not.toContain('6.6.6.6');
 		});
 	});
 });

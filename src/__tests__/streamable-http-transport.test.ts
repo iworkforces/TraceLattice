@@ -762,6 +762,30 @@ describe('StreamableHttpTransport', () => {
 			for (const path of ['/health', '/ready']) expect((await get(path)).statusCode).toBe(200);
 		});
 
+		it.each([
+			{ trustProxyHops: undefined, statusCodes: [200, 429, 429] },
+			{ trustProxyHops: 1, statusCodes: [200, 429, 200] },
+		])(
+			'counts the clients behind $trustProxyHops trusted proxies: $statusCodes',
+			async ({ trustProxyHops, statusCodes }) => {
+				await startTransport({
+					enableRateLimit: true,
+					maxRequestsPerMinute: 1,
+					metricsProvider: () => 'served 1',
+					...(trustProxyHops === undefined ? {} : { trustProxyHops }),
+				});
+				const answers: number[] = [];
+				// The client chooses everything before the entry that the proxy adds.
+				for (const chain of ['6.6.6.1, 1.2.3.4', '6.6.6.2, 1.2.3.4', '6.6.6.2, 5.6.7.8']) {
+					const headers = { 'x-forwarded-for': chain };
+					answers.push(
+						(await httpRequest({ port, method: 'GET', path: '/metrics', headers })).statusCode
+					);
+				}
+				expect(answers).toEqual(statusCodes);
+			}
+		);
+
 		it('CORS headers are present when enabled', async () => {
 			await startTransport({ enableCors: true, corsOrigin: '*' });
 			const res = await httpRequest({

@@ -126,6 +126,7 @@ async function startReadyCli(persistence: 'disabled' | 'file') {
 describe('built CLI invalid transport configuration rollback', () => {
 	it.each([
 		{ TRACELATTICE_STREAMABLE_HTTP_PORT: '9007oops' },
+		{ TRACELATTICE_TRUST_PROXY_HOPS: '-1' },
 		{ TRACELATTICE_STREAMABLE_HTTP_MAX_SESSIONS: '1' },
 		{ TRACELATTICE_TRANSPORT_TYPE: 'streamble-http' },
 		{ ...retention, TRACELATTICE_STREAMABLE_HTTP_MAX_SESSIONS: '0' },
@@ -146,6 +147,29 @@ describe('built CLI invalid transport configuration rollback', () => {
 		await expect(
 			fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(1000) })
 		).rejects.toThrow();
+	});
+});
+
+describe('built CLI behind a proxy', () => {
+	it('counts requests by the address that the trusted proxy reports', async () => {
+		const { running, origin } = await startHttpCli({ TRACELATTICE_TRUST_PROXY_HOPS: '1' });
+		const ask = async (chain: string) => {
+			const response = await fetch(`${origin}/metrics`, {
+				headers: { 'x-forwarded-for': chain },
+				signal: AbortSignal.timeout(5000),
+			});
+			await response.arrayBuffer();
+			return response.status;
+		};
+
+		const answers: number[] = [];
+		for (let index = 0; index <= 100; index++) {
+			answers.push(await ask(`10.0.0.${index}, 203.0.113.7`));
+		}
+
+		expect(answers).toEqual([...Array<number>(100).fill(200), 429]);
+		expect(await ask('10.0.0.1, 203.0.113.8')).toBe(200);
+		await expectCleanExit(running);
 	});
 });
 
