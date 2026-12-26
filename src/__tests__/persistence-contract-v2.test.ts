@@ -9,6 +9,7 @@ import { nodeFileWriterOperations } from '../persistence/FileWriter.js';
 import { MemoryPersistence } from '../persistence/MemoryPersistence.js';
 import { parseFileSnapshotV2 } from '../persistence/FileSnapshotV2.js';
 import { parseThoughtData } from '../persistence/PersistenceCodec.js';
+import { SqlitePersistence } from '../persistence/SqlitePersistence.js';
 import { ServerConfig } from '../ServerConfig.js';
 import { createTestThought } from './helpers/factories.js';
 
@@ -837,6 +838,53 @@ describe('non-finite numbers and storage', () => {
 				expect(server.history.getHistory(TEST_SESSION_ID)).toMatchObject([
 					{ id: 'first', thought_number: 1.5, current_step: step },
 				]);
+			} finally {
+				await server.stop();
+				await rm(dataDir, { recursive: true, force: true });
+			}
+		}
+	);
+});
+
+describe('tool results nested deeper than admission allows', () => {
+	it.each(['file', 'sqlite'] as const)(
+		'still loads a deep row that an older version stored in %s',
+		async (backend) => {
+			// Given: written through the backend, as a version without the limit did.
+			const dataDir = await mkdtemp(join(tmpdir(), 'tracelattice-deep-row-'));
+			const dbPath = join(dataDir, 'history.db');
+			let tool_result: unknown = 'leaf';
+			for (let level = 0; level < 1_000; level++) tool_result = { nested: [tool_result] };
+			const older =
+				backend === 'file'
+					? await FilePersistence.create({ dataDir })
+					: await SqlitePersistence.create({ dbPath });
+			await older.saveThoughtForSession(
+				TEST_SESSION_ID,
+				createTestThought({ id: 'deep', thought_type: 'tool_observation', tool_result })
+			);
+			await older.close();
+
+			// When
+			const server = await createServer({
+				autoDiscover: false,
+				config: new ServerConfig({
+					persistence: {
+						enabled: true,
+						backend,
+						options: backend === 'file' ? { dataDir } : { dbPath },
+					},
+				}),
+			});
+
+			// Then
+			try {
+				expect(server.history.getHistory(TEST_SESSION_ID)).toMatchObject([{ id: 'deep' }]);
+				expect(server.history.getHistory(TEST_SESSION_ID)[0]?.tool_result).toEqual(tool_result);
+				const next = await server.processThought(
+					createTestThought({ id: 'next', thought_number: 2 })
+				);
+				expect(next.isError).toBeUndefined();
 			} finally {
 				await server.stop();
 				await rm(dataDir, { recursive: true, force: true });

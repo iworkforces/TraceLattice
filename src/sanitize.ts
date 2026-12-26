@@ -91,7 +91,6 @@ export function sanitizeString(input: string): string {
 	return stripDangerousTags(stripControlChars(input));
 }
 
-
 /**
  * Forbidden object keys that enable prototype pollution.
  * These keys allow attackers to inject properties onto Object.prototype,
@@ -193,6 +192,45 @@ export function enforceJsonShape(value: unknown, opts: EnforceJsonShapeOptions =
 	const bytes = Buffer.byteLength(serialized, 'utf8');
 	if (bytes > maxBytes) {
 		throw new JsonShapeError(`exceeds max serialized size of ${maxBytes} bytes (got ${bytes})`);
+	}
+}
+
+/**
+ * Deepest nesting of objects and arrays accepted in a `tool_result`.
+ *
+ * Far above any real tool result, and far below the few thousand levels at which the recursive
+ * steps behind admission (sanitizing, cloning, freezing) overflow the stack.
+ */
+export const MAX_TOOL_RESULT_DEPTH = 256;
+
+/**
+ * Enforce a nesting limit on a JSON-shaped value, without a limit on its size.
+ *
+ * Works level by level instead of recursing, so its own stack use does not grow with the depth.
+ * A value referenced several times on one level is visited once; a cycle has no end and is refused.
+ *
+ * @param value - The value to check; primitives have depth 0, `{}` and `[]` have depth 1
+ * @param maxDepth - Deepest level at which an object or array may still occur
+ * @throws {JsonShapeError} when an object or array is nested deeper than `maxDepth`
+ *
+ * @example
+ * ```ts
+ * enforceJsonDepth({ rows: [1, 2] }, 2); // ok
+ * enforceJsonDepth({ rows: [{ id: 1 }] }, 2); // throws
+ * ```
+ */
+export function enforceJsonDepth(value: unknown, maxDepth: number): void {
+	const isContainer = (node: unknown): node is object => typeof node === 'object' && node !== null;
+	let level = new Set(isContainer(value) ? [value] : []);
+	for (let depth = 1; level.size > 0; depth++) {
+		if (depth > maxDepth) throw new JsonShapeError(`exceeds max depth of ${maxDepth}`);
+		const next = new Set<object>();
+		for (const container of level) {
+			for (const nested of Object.values(container)) {
+				if (isContainer(nested)) next.add(nested);
+			}
+		}
+		level = next;
 	}
 }
 
@@ -309,12 +347,12 @@ const MAX_SUGGESTED_INPUT_VALUE_LENGTH = 512;
  * ```
  */
 export function sanitizeSuggestedInputs(
-	inputs: Record<string, unknown>,
+	inputs: Record<string, unknown>
 ): Record<string, string | number | boolean | null> {
 	const keys = Object.keys(inputs);
 	if (keys.length > MAX_SUGGESTED_INPUTS_KEYS) {
 		throw new Error(
-			`suggested_inputs exceeds max keys of ${MAX_SUGGESTED_INPUTS_KEYS} (got ${keys.length})`,
+			`suggested_inputs exceeds max keys of ${MAX_SUGGESTED_INPUTS_KEYS} (got ${keys.length})`
 		);
 	}
 	const result: Record<string, string | number | boolean | null> = {};
@@ -323,7 +361,7 @@ export function sanitizeSuggestedInputs(
 		if (typeof value === 'string') {
 			if (value.length > MAX_SUGGESTED_INPUT_VALUE_LENGTH) {
 				throw new Error(
-					`suggested_inputs value for key '${key}' exceeds max length of ${MAX_SUGGESTED_INPUT_VALUE_LENGTH}`,
+					`suggested_inputs value for key '${key}' exceeds max length of ${MAX_SUGGESTED_INPUT_VALUE_LENGTH}`
 				);
 			}
 			result[key] = sanitizeString(value);

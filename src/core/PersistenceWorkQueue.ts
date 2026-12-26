@@ -141,6 +141,7 @@ export class PersistenceWorkQueue {
 	private readonly _summaryVersions = new Map<SessionId, number>();
 	private _nextSequence = 1;
 	private readonly _retrySchedule: PersistenceRetrySchedule;
+	private readonly _preparedThoughts = new WeakSet<ThoughtData>();
 
 	public constructor(
 		durableHistorySize = 10_000,
@@ -152,6 +153,16 @@ export class PersistenceWorkQueue {
 		);
 		this._persistBranches = persistBranches;
 		this._retrySchedule = retrySchedule;
+	}
+
+	/**
+	 * Makes the copy that {@link enqueueThought} and {@link enqueueBacktrack} would store, so that
+	 * a caller can fail on it before it changes its own state. They store it without another copy.
+	 */
+	public prepareThought(thought: ThoughtData): ThoughtData {
+		const prepared = this._freezeClone(thought);
+		this._preparedThoughts.add(prepared);
+		return prepared;
 	}
 
 	/**
@@ -167,7 +178,7 @@ export class PersistenceWorkQueue {
 			kind: 'thought',
 			token: acceptance.token,
 			sessionId,
-			thought: this._freezeClone(thought),
+			thought: this._preparedThoughts.has(thought) ? thought : this._freezeClone(thought),
 		});
 		this._insert(work, acceptance.sequence);
 		if (thought.id !== undefined) this._addThoughtIdentity(sessionId, thought.id);
@@ -184,7 +195,7 @@ export class PersistenceWorkQueue {
 			kind: 'backtrack',
 			token: acceptance.token,
 			sessionId,
-			thought: this._freezeClone(thought),
+			thought: this._preparedThoughts.has(thought) ? thought : this._freezeClone(thought),
 			targetThoughtId,
 		});
 		this._insert(work, acceptance.sequence);

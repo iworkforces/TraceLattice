@@ -279,6 +279,11 @@ export class PersistenceBuffer {
 		this._eventEmitter = emitter;
 	}
 
+	/** Makes the frozen copy {@link bufferThought} and {@link bufferBacktrack} store as it is. */
+	public prepareThought(thought: ThoughtData): ThoughtData {
+		return this._queue.prepareThought(thought);
+	}
+
 	/**
 	 * Accepts a thought with authoritative session attribution.
 	 *

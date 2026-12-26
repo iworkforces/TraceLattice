@@ -603,6 +603,8 @@ export class HistoryManager implements IHistoryManager {
 		this._authorizeExistingSession(sessionId, owner);
 		this.assertThoughtIdentityAvailable(thought);
 		const resolvedReferences = this._resolveAdmissionReferences(sessionId, thought, context);
+		// Copying can fail on the thought's own values, so it comes before any change.
+		const queuedThought = this._persistenceBuffer?.prepareThought(thought) ?? thought;
 		const session = this._getOrCreateSession(sessionId, owner);
 		this._metrics?.counter(
 			'thought_requests_total',
@@ -652,7 +654,7 @@ export class HistoryManager implements IHistoryManager {
 		this._bufferRetainedState(
 			sessionId,
 			session,
-			thought,
+			queuedThought,
 			evictedBranchIds,
 			edgeAdded,
 			prunedEdges,

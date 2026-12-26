@@ -37,7 +37,12 @@ import {
 	ValidationError,
 } from '../errors.js';
 import { getErrorMessage, WARNING_CODES } from '../errors.js';
-import { enforceJsonShape, JsonShapeError } from '../sanitize.js';
+import {
+	enforceJsonDepth,
+	enforceJsonShape,
+	JsonShapeError,
+	MAX_TOOL_RESULT_DEPTH,
+} from '../sanitize.js';
 import { SequentialThinkingSchema } from '../schema.js';
 import { GraphView } from './graph/GraphView.js';
 import { collectActiveEvidence, type ActiveEvidence } from './evaluator/ActiveEvidence.js';
@@ -358,6 +363,10 @@ export class ThoughtProcessor {
 	}
 
 	private _prepareInput(input: ThoughtProcessInput): PreparedThought {
+		// Before normalization, which already recurses into every nested value.
+		this._validateJsonShape('tool_result', () =>
+			enforceJsonDepth(input?.tool_result, MAX_TOOL_RESULT_DEPTH)
+		);
 		const normalized = normalizeInput(input);
 		if (typeof normalized === 'object' && normalized !== null) {
 			this._validateToolArgumentsShape(normalized.tool_arguments);
@@ -437,12 +446,14 @@ export class ThoughtProcessor {
 	}
 
 	private _validateToolArgumentsShape(toolArguments: unknown): void {
+		this._validateJsonShape('tool_arguments', () => enforceJsonShape(toolArguments ?? {}));
+	}
+
+	private _validateJsonShape(field: string, enforce: () => void): void {
 		try {
-			enforceJsonShape(toolArguments ?? {});
+			enforce();
 		} catch (error) {
-			if (error instanceof JsonShapeError) {
-				throw new ValidationError('tool_arguments', error.reason);
-			}
+			if (error instanceof JsonShapeError) throw new ValidationError(field, error.reason);
 			throw error;
 		}
 	}

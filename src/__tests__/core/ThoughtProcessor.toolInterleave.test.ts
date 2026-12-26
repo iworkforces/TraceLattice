@@ -537,74 +537,78 @@ describe('ThoughtProcessor — tool interleave', () => {
 	});
 });
 
-describe('ThoughtProcessor — pending tool call limit', () => {
-	const SESSION = asSessionId('busy-agent');
-	const LIMIT = MAX_PENDING_TOOL_CALLS_PER_SESSION;
-	const histories = new Set<HistoryManager>();
+const SESSION = asSessionId('busy-agent');
+const histories = new Set<HistoryManager>();
 
-	afterEach(async () => {
-		vi.useRealTimers();
-		for (const history of histories) await history.shutdown();
-		histories.clear();
+/** Processor over a real history with edges and a write queue. */
+function persistentHarness(store: ISuspensionStore = new InMemorySuspensionStore()) {
+	const persistence = new MemoryPersistence();
+	const edgeStore = new EdgeStore();
+	const lifecycle = new SessionLifecycleCoordinator();
+	const lock = new SessionLock();
+	const history = new HistoryManager({
+		persistence,
+		persistenceBufferSize: 1_000,
+		maxBranches: 1,
+		edgeStore,
+		dagEdges: true,
+		sessionLock: lock,
+		lifecycleCoordinator: lifecycle,
+		clearSessionAuxiliaryState: (sessionId) => processor.clearSessionAuxiliaryState(sessionId),
 	});
-
-	function limitHarness(store: ISuspensionStore = new InMemorySuspensionStore()) {
-		const edgeStore = new EdgeStore();
-		const lifecycle = new SessionLifecycleCoordinator();
-		const lock = new SessionLock();
-		const history = new HistoryManager({
-			persistence: new MemoryPersistence(),
-			persistenceBufferSize: 1_000,
-			maxBranches: 1,
-			edgeStore,
-			dagEdges: true,
-			sessionLock: lock,
-			lifecycleCoordinator: lifecycle,
-			clearSessionAuxiliaryState: (sessionId) => processor.clearSessionAuxiliaryState(sessionId),
+	const processor = new ThoughtProcessor(
+		history,
+		new ThoughtFormatter(),
+		createDisabledThoughtEvaluator(),
+		undefined,
+		new SequentialStrategy(),
+		undefined,
+		store,
+		createMockToolRegistry(['search']),
+		makeFeatures({ dagEdges: true }),
+		lock,
+		undefined,
+		lifecycle
+	);
+	histories.add(history);
+	const surface = (): unknown =>
+		structuredClone({
+			session: history.inspectSession(SESSION),
+			edges: edgeStore.edgesForSession(SESSION),
+			queued: history.getWriteBufferLength(),
+			suspensions: store.size(SESSION),
 		});
-		const processor = new ThoughtProcessor(
-			history,
-			new ThoughtFormatter(),
-			createDisabledThoughtEvaluator(),
-			undefined,
-			new SequentialStrategy(),
-			undefined,
-			store,
-			createMockToolRegistry(['search']),
-			makeFeatures({ dagEdges: true }),
-			lock,
-			undefined,
-			lifecycle
-		);
-		histories.add(history);
-		const surface = (): unknown =>
-			structuredClone({
-				session: history.inspectSession(SESSION),
-				edges: edgeStore.edgesForSession(SESSION),
-				queued: history.getWriteBufferLength(),
-				suspensions: store.size(SESSION),
-			});
-		return { history, processor, store, surface };
-	}
+	return { history, persistence, processor, store, surface };
+}
 
-	type Harness = ReturnType<typeof limitHarness>;
-	async function send(
-		{ processor }: Harness,
-		fields: Partial<ThoughtData> & { register_branch_id?: string } = {}
-	): Promise<Record<string, unknown>> {
-		const result = await processor.process({
-			thought: 'invoke search',
-			thought_number: 1,
-			total_thoughts: 200,
-			next_thought_needed: true,
-			session_id: SESSION,
-			thought_type: 'tool_call',
-			tool_name: 'search',
-			tool_arguments: {},
-			...fields,
-		});
-		return JSON.parse(result.content[0]!.text) as Record<string, unknown>;
-	}
+type Harness = ReturnType<typeof persistentHarness>;
+/** Sends a `tool_call` unless `fields` says otherwise, and returns the parsed answer. */
+async function send(
+	{ processor }: Harness,
+	fields: Partial<ThoughtData> & { register_branch_id?: string } = {}
+): Promise<Record<string, unknown>> {
+	const result = await processor.process({
+		thought: 'invoke search',
+		thought_number: 1,
+		total_thoughts: 200,
+		next_thought_needed: true,
+		session_id: SESSION,
+		thought_type: 'tool_call',
+		tool_name: 'search',
+		tool_arguments: {},
+		...fields,
+	});
+	return JSON.parse(result.content[0]!.text) as Record<string, unknown>;
+}
+
+afterEach(async () => {
+	vi.useRealTimers();
+	for (const history of histories) await history.shutdown();
+	histories.clear();
+});
+
+describe('ThoughtProcessor — pending tool call limit', () => {
+	const LIMIT = MAX_PENDING_TOOL_CALLS_PER_SESSION;
 
 	async function fill(harness: Harness, count: number): Promise<SuspensionToken[]> {
 		const tokens: SuspensionToken[] = [];
@@ -618,7 +622,7 @@ describe('ThoughtProcessor — pending tool call limit', () => {
 
 	it('refuses a call at the limit before the session changes', async () => {
 		// Given
-		const harness = limitHarness();
+		const harness = persistentHarness();
 		await send(harness, { thought_type: 'regular', register_branch_id: 'kept' });
 		const tokens = await fill(harness, LIMIT);
 		const before = harness.surface();
@@ -649,7 +653,7 @@ describe('ThoughtProcessor — pending tool call limit', () => {
 
 	it('accepts the same call again once a pending one is observed', async () => {
 		// Given
-		const harness = limitHarness();
+		const harness = persistentHarness();
 		const [oldest] = await fill(harness, LIMIT);
 		const call = { id: asThoughtId('retried'), thought_number: 90 };
 		expect((await send(harness, call)).code).toBe('SUSPENSION_LIMIT_REACHED');
@@ -671,7 +675,7 @@ describe('ThoughtProcessor — pending tool call limit', () => {
 
 	it('accepts exactly one of two concurrent calls at limit minus one', async () => {
 		// Given
-		const harness = limitHarness();
+		const harness = persistentHarness();
 		await fill(harness, LIMIT - 1);
 
 		// When
@@ -692,7 +696,7 @@ describe('ThoughtProcessor — pending tool call limit', () => {
 	it('suspends again as soon as every pending call has expired, without a sweep', async () => {
 		// Given
 		vi.useFakeTimers({ now: 0 });
-		const harness = limitHarness(new InMemorySuspensionStore({ ttlMs: 1_000 }));
+		const harness = persistentHarness(new InMemorySuspensionStore({ ttlMs: 1_000 }));
 		await fill(harness, LIMIT);
 		vi.setSystemTime(999);
 		expect((await send(harness, { thought_number: 90 })).code).toBe('SUSPENSION_LIMIT_REACHED');
@@ -708,7 +712,7 @@ describe('ThoughtProcessor — pending tool call limit', () => {
 
 	it('gives every place back when the session is reset or evicted', async () => {
 		// Given
-		const harness = limitHarness();
+		const harness = persistentHarness();
 		await fill(harness, LIMIT);
 
 		// When: the call that resets the session is itself a tool call.
@@ -748,9 +752,125 @@ describe('ThoughtProcessor — pending tool call limit', () => {
 		};
 
 		// When
-		const tokens = await fill(limitHarness(unlimited), LIMIT + 6);
+		const tokens = await fill(persistentHarness(unlimited), LIMIT + 6);
 
 		// Then
 		expect(tokens).toHaveLength(LIMIT + 6);
+	});
+});
+
+describe('ThoughtProcessor — tool result nesting', () => {
+	/** A leaf inside `levels` alternating objects and arrays. */
+	function nested(levels: number): unknown {
+		let value: unknown = 'leaf';
+		for (let level = 0; level < levels; level++) value = level % 2 === 0 ? { value } : [value];
+		return value;
+	}
+
+	async function suspendedHarness() {
+		const harness = persistentHarness();
+		const { continuation_token } = await send(harness);
+		const token = continuation_token as SuspensionToken;
+		const observe = (tool_result: unknown): Promise<Record<string, unknown>> =>
+			send(harness, {
+				id: asThoughtId('observation'),
+				thought: 'observed',
+				thought_type: 'tool_observation',
+				thought_number: 2,
+				continuation_token: token,
+				tool_result,
+			});
+		return { ...harness, observe, token };
+	}
+
+	it.each([1, 255, 256])('accepts and stores a result nested %i levels', async (levels) => {
+		// Given
+		const { history, observe, persistence } = await suspendedHarness();
+
+		// When
+		const observed = await observe(nested(levels));
+		await history.drainSession(SESSION);
+
+		// Then
+		expect(observed.status).not.toBe('failed');
+		const [, stored] = await persistence.loadHistoryForSession(SESSION);
+		expect(stored).toMatchObject({ id: 'observation', tool_result: nested(levels) });
+	});
+
+	it.each([257, 3_000, 10_000, 100_000])(
+		'refuses a result nested %i levels and leaves session and token as they were',
+		async (levels) => {
+			// Given
+			const { history, observe, store, surface, token } = await suspendedHarness();
+			const before = surface();
+
+			// When
+			const refused = await observe(nested(levels));
+
+			// Then
+			expect(refused).toMatchObject({ status: 'failed', code: 'VALIDATION_ERROR' });
+			expect(refused.message).toContain("'tool_result'");
+			expect(surface()).toEqual(before);
+			expect(store.peek(token)).not.toBeNull();
+			const retried = await observe(nested(3));
+			expect(retried.status).not.toBe('failed');
+			expect(history.getHistory(SESSION).map((thought) => thought.thought_type)).toEqual([
+				'tool_call',
+				'tool_observation',
+			]);
+		}
+	);
+
+	it('checks the result of every thought type that carries one', async () => {
+		const harness = persistentHarness();
+		const refused = await send(harness, { thought_type: 'regular', tool_result: nested(257) });
+		expect(refused.message).toContain("'tool_result'");
+		expect(harness.history.getSessionIds()).toEqual([]);
+	});
+
+	it('accepts a large shallow result without a size limit', async () => {
+		// Given
+		const { history, observe, persistence } = await suspendedHarness();
+		const rows = Array.from({ length: 5_000 }, (_, index) => ({ index, text: 'x'.repeat(100) }));
+
+		// When
+		const observed = await observe({ rows });
+		await history.drainSession(SESSION);
+
+		// Then
+		expect(observed.status).not.toBe('failed');
+		const [, stored] = await persistence.loadHistoryForSession(SESSION);
+		expect(stored?.tool_result).toEqual({ rows });
+	});
+
+	it('changes nothing when the copy for the write queue cannot be made', async () => {
+		// Given: a function survives validation but cannot be cloned.
+		const { history, observe, store, surface, token } = await suspendedHarness();
+		const before = surface();
+
+		// When
+		const failed = await observe({ callback: () => undefined });
+
+		// Then
+		expect(failed.status).toBe('failed');
+		expect(history.getHistoryLength(SESSION)).toBe(1);
+		expect(surface()).toEqual(before);
+		expect(store.peek(token)).not.toBeNull();
+		expect((await observe({ rows: 1 })).status).not.toBe('failed');
+	});
+
+	it('creates no session when the copy of its first thought cannot be made', async () => {
+		// Given
+		const harness = persistentHarness();
+		const first = { id: asThoughtId('first'), thought_type: 'regular' } as const;
+
+		// When
+		const failed = await send(harness, { ...first, tool_result: () => undefined });
+
+		// Then
+		expect(failed.status).toBe('failed');
+		expect(harness.history.getSessionIds()).toEqual([]);
+		expect(harness.history.getWriteBufferLength()).toBe(0);
+		expect((await send(harness, { ...first, tool_result: 1 })).status).not.toBe('failed');
 	});
 });
