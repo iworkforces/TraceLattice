@@ -42,6 +42,7 @@ import type {
 } from './IHistoryManager.js';
 import { InheritedLists } from './InheritedLists.js';
 import { PersistenceBuffer, type PersistenceEventEmitter } from './PersistenceBuffer.js';
+import { LoggedPersistenceCause } from './PersistenceBufferErrors.js';
 import { SessionManager } from './SessionManager.js';
 import { SessionResetCoordinator, type ReplacementSlot } from './SessionResetCoordinator.js';
 import {
@@ -480,8 +481,9 @@ export class HistoryManager implements IHistoryManager {
 			sessionIds.map((sessionId) => this._evictSession(sessionId))
 		);
 		const failures = results.flatMap((result) =>
-			result.status === 'rejected' ? [result.reason] : []
+			result.status === 'rejected' ? [LoggedPersistenceCause.from(result.reason)] : []
 		);
+		// The cleanup timer logs this error, so it must not carry what a backend put into its own.
 		if (failures.length > 0) throw new AggregateError(failures, 'Session eviction failed');
 	}
 
