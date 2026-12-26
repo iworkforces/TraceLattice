@@ -303,6 +303,48 @@ describe.each(fixtures)(
 				}
 			}
 		);
+
+		it('retracts no later thought when the target is gone and only a branch keeps the backtrack', async () => {
+			// Given
+			const fixture = await create(5);
+			try {
+				const live = manage(fixture.backend);
+				const add = (id: string, number: number, fields: Partial<ThoughtData> = {}) =>
+					live.addThought(
+						createTestThought({ id, session_id: sessionId, thought_number: number, ...fields })
+					);
+				const reuse = ['reuse-one', 'reuse-two'].map(asBranchId);
+				add('one', 1);
+				add('first-two', 2);
+				add('back-out', 3, {
+					branch_id: branchId,
+					branch_from_thought: 1,
+					thought_type: 'backtrack',
+					backtrack_target: 2,
+				});
+				for (const name of reuse) {
+					for (let number = 4; number <= 8; number++) add(`${name}-${number}`, number);
+					add(`${name}-two`, 2, { branch_id: name, branch_from_thought: 8 });
+				}
+				for (let number = 4; number <= 8; number++) add(`last-${number}`, number);
+				await live.shutdown();
+
+				// When
+				const restarted = manage(await fixture.reopen());
+				await restarted.loadFromPersistence();
+
+				// Then
+				expect(restarted.getBranch(branchId, sessionId)?.map(({ id }) => id)).toEqual(['back-out']);
+				for (const name of reuse) {
+					const [second] = restarted.getBranch(name, sessionId) ?? [];
+					expect(second).toMatchObject({ id: `${name}-two`, thought_number: 2 });
+					expect(second?.retracted).toBeUndefined();
+				}
+				await restarted.shutdown();
+			} finally {
+				await fixture.cleanup();
+			}
+		});
 	}
 );
 

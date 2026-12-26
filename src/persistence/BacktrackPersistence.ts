@@ -103,7 +103,6 @@ export type RepairedThoughtState = StagedThoughtState & {
 type ThoughtRow = {
 	readonly id: ThoughtId;
 	readonly number: number;
-	readonly retracted: boolean;
 	/** Number of the thought a backtrack names. */
 	readonly target: number | undefined;
 };
@@ -112,22 +111,18 @@ function toRows(thoughts: readonly ThoughtData[]): ThoughtRow[] {
 	return thoughts.flatMap((thought) => {
 		const { id, thought_number: number, thought_type: type, backtrack_target: target } = thought;
 		if (id === undefined) return [];
-		const retracted = thought.retracted === true;
-		return [{ id, number, retracted, target: type === 'backtrack' ? target : undefined }];
+		return [{ id, number, target: type === 'backtrack' ? target : undefined }];
 	});
 }
 
-class RowsByNumber {
+/** Ids of the thoughts admitted before the current one, by thought number. */
+class EarlierRows {
 	private readonly _ids = new Map<number, Set<ThoughtId>>();
 
 	add({ id, number }: ThoughtRow): void {
 		const ids = this._ids.get(number);
 		if (ids === undefined) this._ids.set(number, new Set([id]));
 		else ids.add(id);
-	}
-
-	remove({ id, number }: ThoughtRow): void {
-		this._ids.get(number)?.delete(id);
 	}
 
 	/** Ids a backtrack could name, without its own: two at most, which is already ambiguous. */
@@ -141,40 +136,13 @@ class RowsByNumber {
 	}
 }
 
-/** Branch-only rows of other branches than the backtrack's. Storage keeps no order between them. */
-class UnorderedRows {
-	private readonly _all = new RowsByNumber();
-	private readonly _retracted = new RowsByNumber();
-
-	add(row: ThoughtRow): void {
-		this._all.add(row);
-		if (row.retracted) this._retracted.add(row);
-	}
-
-	remove(row: ThoughtRow): void {
-		this._all.remove(row);
-		this._retracted.remove(row);
-	}
-
-	/**
-	 * Saving a backtrack marks its target in the same write, so among several rows with the number
-	 * the only marked one is the target.
-	 */
-	candidatesFor(backtrack: ThoughtRow): readonly ThoughtId[] {
-		const all = this._all.candidatesFor(backtrack);
-		if (all.length < 2) return all;
-		const retracted = this._retracted.candidatesFor(backtrack);
-		return retracted.length === 1 ? retracted : all;
-	}
-}
-
 /**
- * Resolves every retained backtrack in one pass over admission order: branch-only rows first,
+ * Resolves the retained backtracks in one pass over admission order: branch-only rows first,
  * because retention dropped them from the front of the history, then the history itself.
  *
- * Admission refuses a backtrack whose number two retained thoughts share. A row that precedes the
- * backtrack in its own branch is therefore the target, and rows of other branches with that number
- * came later. They are candidates only when no such row exists.
+ * Storage keeps no order between rows that survive only in different branches, so such a backtrack
+ * is resolved within its own branch. A target in another branch needs no repair: saving the
+ * backtrack marked it in the same write. Any other row with its number there came later.
  */
 function resolveRetractedTargets(
 	sessionId: SessionId,
@@ -182,11 +150,9 @@ function resolveRetractedTargets(
 	branches: readonly PersistedBranchSnapshot[]
 ): ReadonlySet<ThoughtId> {
 	const targets = new Set<ThoughtId>();
-	const unordered = new UnorderedRows();
-	const admitInOrder = (rows: readonly ThoughtRow[], earlier: RowsByNumber): void => {
+	const admitInOrder = (rows: readonly ThoughtRow[], earlier: EarlierRows): void => {
 		for (const row of rows) {
-			const preceding = earlier.candidatesFor(row);
-			const candidates = preceding.length > 0 ? preceding : unordered.candidatesFor(row);
+			const candidates = earlier.candidatesFor(row);
 			if (candidates.length > 1) {
 				throw new PersistenceCompatibilityError(
 					`restore:${sessionId}`,
@@ -200,19 +166,11 @@ function resolveRetractedTargets(
 
 	const historyRows = toRows(history);
 	const historyIds = new Set(historyRows.map(({ id }) => id));
-	const branchOnly = branches.map(({ thoughts }) =>
-		toRows(thoughts).filter(({ id }) => !historyIds.has(id))
-	);
-	for (const row of branchOnly.flat()) unordered.add(row);
-	for (const rows of branchOnly) {
-		for (const row of rows) unordered.remove(row);
-		admitInOrder(rows, new RowsByNumber());
-		for (const row of rows) unordered.add(row);
-	}
-	const beforeHistory = new RowsByNumber();
-	for (const row of branchOnly.flat()) {
-		unordered.remove(row);
-		beforeHistory.add(row);
+	const beforeHistory = new EarlierRows();
+	for (const { thoughts } of branches) {
+		const branchOnly = toRows(thoughts).filter(({ id }) => !historyIds.has(id));
+		admitInOrder(branchOnly, new EarlierRows());
+		for (const row of branchOnly) beforeHistory.add(row);
 	}
 	admitInOrder(historyRows, beforeHistory);
 	return targets;
@@ -238,8 +196,7 @@ function cloneWithRetractions(
  * Reapplies retained backtracks to restored copies in memory, resolving each target the way
  * admission did: only thoughts admitted before the backtrack are candidates.
  *
- * @throws {PersistenceCompatibilityError} If two earlier thoughts share the target number, or if
- *   storage does not show which of several branches holds the target.
+ * @throws {PersistenceCompatibilityError} If two earlier thoughts share the target number.
  */
 export function repairRetainedBacktracks(
 	sessionId: SessionId,
