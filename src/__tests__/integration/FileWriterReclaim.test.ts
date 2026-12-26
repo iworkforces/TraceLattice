@@ -1,10 +1,20 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
+import {
+	mkdir,
+	mkdtemp,
+	readFile,
+	readdir,
+	realpath,
+	rm,
+	utimes,
+	writeFile,
+} from 'node:fs/promises';
 import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { Worker } from 'node:worker_threads';
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { asSessionId } from '../../contracts/ids.js';
 import {
 	PersistenceCompatibilityError,
@@ -391,6 +401,232 @@ describe('FileWriter stale lock races', () => {
 
 		// Then
 		expect(await readFile(layout.markerPath, 'utf-8')).toBe(successor);
+	});
+});
+
+describe('FileWriter lock with the pid of this process', () => {
+	const PROCESS_START = performance.timeOrigin;
+
+	/** Dates the marker, because the file system stamps a planted one with the present. */
+	async function dateMarker(layout: LockLayout, time: number): Promise<void> {
+		await utimes(layout.markerPath, new Date(time), new Date(time));
+	}
+
+	async function plantOwnPidLock(layout: LockLayout, time?: number): Promise<void> {
+		await plantLock(layout, staleMarker(process.pid));
+		if (time !== undefined) await dateMarker(layout, time);
+	}
+
+	/** Loads the module again, as a second installed copy of the package in this process would. */
+	async function importSecondCopy(): Promise<typeof FilePersistence> {
+		vi.resetModules();
+		const copy = await import('../../persistence/FilePersistence.js');
+		expect(copy.FilePersistence).not.toBe(FilePersistence);
+		return copy.FilePersistence;
+	}
+
+	async function expectRefused(layout: LockLayout, operations?: FileWriterOperations) {
+		const before = await lockState(layout.lockPath);
+		await expect(create(layout.dataDir, operations)).rejects.toMatchObject({
+			code: 'PERSISTENCE_OWNERSHIP',
+			ownerPid: process.pid,
+		});
+		expect(await lockState(layout.lockPath)).toEqual(before);
+	}
+
+	it('reclaims a lock that an earlier process with this pid left behind', async () => {
+		// Given
+		const layout = await createLayout('tracelattice-same-pid-old-');
+		await seedSnapshot(layout.dataDir, 'before-kill');
+		await plantOwnPidLock(layout, PROCESS_START - 1000);
+		const orphan = `.snapshot.json.${process.pid}.${randomUUID()}.tmp`;
+		await writeFile(join(layout.dataDir, orphan), '{"partial":', 'utf-8');
+		const stale = await readFile(layout.markerPath, 'utf-8');
+
+		// When
+		const backend = await create(layout.dataDir);
+
+		// Then
+		expect(
+			(await backend.loadHistoryForSession(SESSION)).map((thought) => thought.thought)
+		).toEqual(['before-kill']);
+		expect((await readdir(layout.dataDir)).sort()).toEqual([
+			FILE_WRITER_LOCK_NAME,
+			'snapshot.json',
+		]);
+		expect(await readdir(layout.lockPath)).toEqual([FILE_WRITER_MARKER_NAME]);
+		const current = await readFile(layout.markerPath, 'utf-8');
+		expect(current).not.toBe(stale);
+		expect(JSON.parse(current)).toEqual({
+			format: FILE_WRITER_MARKER_FORMAT,
+			hostname: hostname(),
+			pid: process.pid,
+			token: expect.stringMatching(/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/),
+		});
+		await expectRefused(layout);
+	});
+
+	it('refuses a lock that was taken after this process started', async () => {
+		// Given
+		const layout = await createLayout('tracelattice-same-pid-fresh-');
+		await plantOwnPidLock(layout);
+
+		// When / Then
+		await expectRefused(layout);
+	});
+
+	it('refuses a lock that a second copy of the module holds, whatever its marker time', async () => {
+		// Given
+		const layout = await createLayout('tracelattice-same-pid-copy-');
+		const SecondCopy = await importSecondCopy();
+		const holder = await SecondCopy.create({ dataDir: layout.dataDir });
+
+		try {
+			// When / Then
+			await expectRefused(layout);
+			await dateMarker(layout, PROCESS_START - 60_000);
+			await expectRefused(layout);
+		} finally {
+			await holder.close();
+		}
+		await (await create(layout.dataDir)).close();
+	});
+
+	it('lets exactly one of two simultaneous starts reclaim the lock', async () => {
+		// Given
+		const layout = await createLayout('tracelattice-same-pid-race-');
+		const SecondCopy = await importSecondCopy();
+		await plantOwnPidLock(layout, PROCESS_START - 60_000);
+
+		// When
+		const outcomes = await Promise.allSettled([
+			create(layout.dataDir),
+			SecondCopy.create({ dataDir: layout.dataDir }),
+		]);
+
+		// Then
+		const owners = outcomes.filter((outcome) => outcome.status === 'fulfilled');
+		const rejections = outcomes.filter((outcome) => outcome.status === 'rejected');
+		expect(owners).toHaveLength(1);
+		expect(rejections.map((outcome) => outcome.reason)).toEqual([
+			expect.objectContaining({ code: 'PERSISTENCE_OWNERSHIP' }),
+		]);
+		expect(await readdir(layout.lockPath)).toEqual([FILE_WRITER_MARKER_NAME]);
+		await expectRefused(layout);
+		await Promise.all(owners.map(async (outcome) => await outcome.value.close()));
+	});
+
+	it.each([
+		['the marker is older than both readings of the start', -1000, -1000, true],
+		['the marker is as old as the process', 0, 0, false],
+		['the clock was set back before the marker was written', -3_600_000, 1000, false],
+		['the clock was set forward after the marker was written', 1000, -3_600_000, false],
+	])(
+		'takes over only what no single change of the clock explains: %s',
+		async (_label, sinceStart, sinceStartByUptime, reclaims) => {
+			// Given
+			const layout = await createLayout('tracelattice-same-pid-clock-');
+			const writtenAt = Math.ceil(PROCESS_START) + 5000;
+			await plantOwnPidLock(layout, writtenAt);
+			const uptime = 10_000;
+			const operations: FileWriterOperations = {
+				...nodeFileWriterOperations,
+				processClock: () => ({
+					startedAt: writtenAt - sinceStart,
+					now: writtenAt - sinceStartByUptime + uptime,
+					uptime,
+				}),
+			};
+
+			// When / Then
+			if (reclaims) await create(layout.dataDir, operations);
+			else await expectRefused(layout, operations);
+		}
+	);
+
+	it.each<[string, Partial<FileWriterOperations>]>([
+		['the thread cannot tell when the process started', { processClock: () => undefined }],
+		[
+			'the marker time cannot be read',
+			{
+				modifiedAt: async () => {
+					throw Object.assign(new Error('injected'), { code: 'EIO' });
+				},
+			},
+		],
+	])('refuses the lock when %s', async (_label, faulty) => {
+		// Given
+		const layout = await createLayout('tracelattice-same-pid-unknown-');
+		await plantOwnPidLock(layout, PROCESS_START - 60_000);
+
+		// When / Then
+		await expectRefused(layout, { ...nodeFileWriterOperations, ...faulty });
+	});
+
+	describe('from a worker thread', () => {
+		const LIMIT_MS = 20_000;
+
+		function startWorker(dataDir: string) {
+			const worker = new Worker(new URL('./file-writer-worker.fixture.mjs', import.meta.url), {
+				execArgv: ['--import', new URL('./typescript-source.hooks.mjs', import.meta.url).href],
+				workerData: { dataDir, sessionId: SESSION },
+			});
+			onTestFinished(async () => {
+				await worker.terminate();
+			});
+			const signal = AbortSignal.timeout(LIMIT_MS);
+			const exited = once(worker, 'exit', { signal });
+			const report = once(worker, 'message', { signal }).then(([message]: unknown[]) => message);
+			return {
+				report,
+				async release(): Promise<void> {
+					worker.postMessage('release');
+					expect(await exited).toEqual([0]);
+				},
+			};
+		}
+
+		it('reclaims a lock older than the process', async () => {
+			// Given
+			const layout = await createLayout('tracelattice-worker-old-');
+			await seedSnapshot(layout.dataDir, 'before-kill');
+			await plantOwnPidLock(layout, PROCESS_START - 1000);
+
+			// When
+			const worker = startWorker(layout.dataDir);
+
+			// Then
+			expect(await worker.report).toEqual({ history: ['before-kill'] });
+			await worker.release();
+		});
+
+		it('refuses a lock taken after the process but before the thread started', async () => {
+			// Given
+			const layout = await createLayout('tracelattice-worker-fresh-');
+			await plantOwnPidLock(layout);
+			const before = await lockState(layout.lockPath);
+
+			// When
+			const worker = startWorker(layout.dataDir);
+
+			// Then
+			expect(await worker.report).toMatchObject({ code: 'PERSISTENCE_OWNERSHIP' });
+			expect(await lockState(layout.lockPath)).toEqual(before);
+		});
+
+		it('keeps its lock against the main thread, whatever its marker time', async () => {
+			// Given
+			const layout = await createLayout('tracelattice-worker-holds-');
+			const worker = startWorker(layout.dataDir);
+			expect(await worker.report).toEqual({ history: [] });
+
+			// When / Then
+			await expectRefused(layout);
+			await dateMarker(layout, PROCESS_START - 60_000);
+			await expectRefused(layout);
+			await worker.release();
+			expect(await readdir(layout.dataDir)).toEqual([]);
+		});
 	});
 });
 

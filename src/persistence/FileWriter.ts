@@ -5,12 +5,15 @@ import {
 	realpath,
 	rename,
 	rmdir,
+	stat,
 	unlink,
 	writeFile,
 } from 'node:fs/promises';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { hostname } from 'node:os';
 import { basename, dirname, join } from 'node:path';
+import { performance } from 'node:perf_hooks';
+import { isMainThread } from 'node:worker_threads';
 import {
 	isFileNotFound,
 	PersistenceClosedError,
@@ -26,6 +29,15 @@ const UUID_SOURCE = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12
 const TOKEN_PATTERN = new RegExp(`^${UUID_SOURCE}$`);
 const LEGACY_PID_PATTERN = /^([1-9]\d*)\n?$/;
 
+/** Clock readings in milliseconds about the whole process, never about one of its threads. */
+export interface ProcessClock {
+	/** The wall clock as it read when the process started: one value for all of its threads. */
+	readonly startedAt: number;
+	readonly now: number;
+	/** How long the process has been running, by a clock that nobody can set. */
+	readonly uptime: number;
+}
+
 export interface FileWriterOperations {
 	readonly mkdir: (path: string) => Promise<void>;
 	readonly mkdirExclusive: (path: string) => Promise<void>;
@@ -39,6 +51,10 @@ export interface FileWriterOperations {
 	readonly hostname: () => string;
 	/** Throws when signal 0 cannot reach `pid`; only the thrown error's `code` is consulted. */
 	readonly probeProcess: (pid: number) => void;
+	/** Milliseconds since the epoch, by the clock of the file system. */
+	readonly modifiedAt: (path: string) => Promise<number>;
+	/** `undefined` in a thread that cannot tell when its process started. */
+	readonly processClock: () => ProcessClock | undefined;
 }
 
 export const nodeFileWriterOperations: FileWriterOperations = {
@@ -58,6 +74,16 @@ export const nodeFileWriterOperations: FileWriterOperations = {
 	hostname: () => hostname(),
 	probeProcess: (pid) => {
 		process.kill(pid, 0);
+	},
+	modifiedAt: async (path) => (await stat(path)).mtimeMs,
+	processClock: () => {
+		// A Bun worker thread only knows when the thread itself started. Node reports the process.
+		if (!isMainThread && process.versions['bun'] !== undefined) return undefined;
+		return {
+			startedAt: performance.timeOrigin,
+			now: Date.now(),
+			uptime: process.uptime() * 1000,
+		};
 	},
 };
 
@@ -94,6 +120,16 @@ type WriterLockMarker = {
 	readonly pid: number;
 	readonly token: string;
 };
+
+/** The first token segment for one run of a process, the same in each thread and module copy. */
+function processRunSegment(clock: ProcessClock): string {
+	return createHash('sha256').update(String(clock.startedAt)).digest('hex').slice(0, 8);
+}
+
+function createToken(clock: ProcessClock | undefined): string {
+	const token = randomUUID();
+	return clock === undefined ? token : `${processRunSegment(clock)}${token.slice(8)}`;
+}
 
 function serializeMarker(marker: WriterLockMarker): string {
 	return `${JSON.stringify({
@@ -146,10 +182,43 @@ type TakeoverVerdict =
 	| { readonly stale: true; readonly marker: WriterLockMarker }
 	| { readonly stale: false; readonly reason: string };
 
-function judgeRecordedOwner(
-	recorded: RecordedOwner,
+/**
+ * Tells a lock that an earlier process with this pid left behind from one that this process holds.
+ *
+ * The token settles it for every writer that shares this process's start time: each thread in Node,
+ * each copy of the module in one thread. Another version of the module or a Bun worker thread writes
+ * a token that does not tell, so the marker must also be older than the process. The start counts
+ * as the earlier of its reading back then and now minus the uptime. One change of the clock, in
+ * either direction, can therefore only refuse a stale lock, never take over a live one.
+ */
+async function judgeOwnPid(
+	marker: WriterLockMarker,
+	markerPath: string,
 	operations: FileWriterOperations
-): TakeoverVerdict {
+): Promise<TakeoverVerdict> {
+	const clock = operations.processClock();
+	if (clock === undefined) {
+		return { stale: false, reason: 'this thread cannot tell when its process started' };
+	}
+	if (marker.token.startsWith(processRunSegment(clock))) {
+		return { stale: false, reason: 'this process owns the lock' };
+	}
+	let writtenAt: number;
+	try {
+		writtenAt = await operations.modifiedAt(markerPath);
+	} catch (error) {
+		return { stale: false, reason: `the marker time is unknown (${String(errorCode(error))})` };
+	}
+	return writtenAt < Math.min(clock.startedAt, clock.now - clock.uptime)
+		? { stale: true, marker }
+		: { stale: false, reason: 'the lock was taken after this process started' };
+}
+
+async function judgeRecordedOwner(
+	recorded: RecordedOwner,
+	markerPath: string,
+	operations: FileWriterOperations
+): Promise<TakeoverVerdict> {
 	if (recorded.content === undefined) {
 		return { stale: false, reason: 'the lock has no readable owner marker' };
 	}
@@ -161,7 +230,7 @@ function judgeRecordedOwner(
 		return { stale: false, reason: `the owner ran on host '${marker.hostname}'` };
 	}
 	if (marker.pid === process.pid) {
-		return { stale: false, reason: 'this process owns the lock' };
+		return await judgeOwnPid(marker, markerPath, operations);
 	}
 	try {
 		operations.probeProcess(marker.pid);
@@ -297,7 +366,7 @@ export class FileWriter {
 		return serializeMarker({
 			hostname: this._operations.hostname(),
 			pid: process.pid,
-			token: randomUUID(),
+			token: createToken(this._operations.processClock()),
 		});
 	}
 
@@ -331,16 +400,17 @@ export class FileWriter {
 	}
 
 	/**
-	 * Single takeover attempt for a lock whose marker names a dead owner on this host. The lock
-	 * directory is never removed or renamed. The exclusive claim file `<staleToken>.claim` admits
-	 * one reclaimer of that owner at a time; the winner re-reads the marker inside the claim and
-	 * renames the claim, which already holds its own marker, over the stale marker. A late racer
-	 * that wins the claim after that rename finds a different marker and rejects.
+	 * Single takeover attempt for a lock whose marker names a dead owner on this host, or an earlier
+	 * process with this pid. The lock directory is never removed or renamed. The exclusive claim
+	 * file `<staleToken>.claim` admits one reclaimer of that owner at a time; the winner re-reads
+	 * the marker inside the claim and renames the claim, which already holds its own marker, over
+	 * the stale marker. A late racer that wins the claim after that rename finds a different marker
+	 * and rejects.
 	 */
 	private async _reclaimStaleLock(target: LockTarget, cause: unknown): Promise<DirectoryOwnership> {
 		const { canonicalDataDir, lockPath, markerPath } = target;
 		const recorded = await this._readRecordedOwner(markerPath);
-		const verdict = judgeRecordedOwner(recorded, this._operations);
+		const verdict = await judgeRecordedOwner(recorded, markerPath, this._operations);
 		if (!verdict.stale) {
 			throw new PersistenceOwnershipError(
 				canonicalDataDir,

@@ -23,6 +23,7 @@ Cross-module + child-process harnesses. New multi-module work goes HERE, not sui
 - `*Harness.ts` owns spawn / probe / teardown. Specs stay thin.
 - Child fixtures: `*.fixture.mjs`, `stdio-server.fixture.ts`. Spawn with `process.execPath`. `afterEach` kill + drain.
 - `SqliteProcessHarness.ts` runs `sqlite-process.fixture.mjs` from TypeScript source in real Bun or Node processes, so it needs no build. Node loads the source through `typescript-source.hooks.mjs`. Bun cases skip when `bun` is not on `PATH`. Only the fixture may load `bun:sqlite`, never a test.
+- `file-writer-worker.fixture.mjs` opens the File backend from source in a worker thread and holds its lock until it gets a message. Bun runs it without the hooks.
 - `SqliteStartupScenarios.ts` and `SqliteSaveScenario.ts` hold the cases both drivers must pass; `NativeSqliteConformance` runs them in Node and `BunSqlitePersistence` under Bun.
 - `spawnCli` / `spawnFixture` give the child `hostFreeEnvironment()`: no host `TRACELATTICE_*` variable or home directory. `spawnCli` also starts it in `HOST_FREE_DIRECTORY`, away from the repository's config. Pass every setting a case needs.
 - IPC / JSON-RPC over stdio. Do not write logs to stdout (MCP).
