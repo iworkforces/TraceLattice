@@ -12,7 +12,7 @@ MCP HTTP channels. Contract is `ITransport` in `src/contracts/transport.ts`: `ki
 ```
 transport/
 ├── BaseTransport.ts            # host allowlist, CORS, rate limit, health
-├── StreamableHttpTransport.ts  # ~847L production MCP path (not a lib export)
+├── StreamableHttpTransport.ts  # ~917L production MCP path (not a lib export)
 ├── HttpTransport.ts            # stateless JSON-RPC; library export; CLI does not select it
 ├── HttpHelpers.ts              # readRequestBody, parseJsonRpcBody + shared writers
 └── HttpRequestLifecycle.ts     # PreDispatchTracker + AcceptedWorkTracker + ResponseFinalizer
@@ -41,12 +41,12 @@ Shared GET: `/health`, `/ready`, `/metrics`.
 ## NOTES
 
 - Factories: `createStreamableHttpTransport()`, `createHttpTransport()`. Lib exports only `HttpTransport` / `createHttpTransport`.
-- Stateful StreamableHTTP keys sessions by `Mcp-Session-Id` after init.
+- Stateful StreamableHTTP keys sessions by `Mcp-Session-Id`. `_resolveSession` decides from the method and `_meta` before anything is created: only `initialize` opens a session (`_openSession`, 503 at capacity); a header-less request whose `_meta` has any `io.modelcontextprotocol/*` per-request key runs without one and tmcp validates it (`-32602`/`-32022` become HTTP 400); every other header-less request is 400. Tests must open their session with `initialize`.
 - Idle reaper is **opt-in**: `maxSessions` + `sessionIdleTimeoutMs` + `sessionSweepIntervalMs` must all be set together. CLI passes all three when `TRACELATTICE_STREAMABLE_HTTP_MAX_SESSIONS`, `TRACELATTICE_STREAMABLE_HTTP_SESSION_IDLE_TIMEOUT_MS`, and `TRACELATTICE_STREAMABLE_HTTP_SESSION_SWEEP_INTERVAL_MS` are set. `src/config/CliTransportConfig.ts` parses them and rejects partial sets or stateless retention. With none set, sessions live until `stop()`.
 - `stop(timeout = 30000)` closes `PreDispatchTracker` then joins `_acceptedWork` until the timeout. Do not drop in-flight POSTs before it. At the timeout the transport's own ref'd timer (`boundStop`) force-closes connections and settles, not `closeAllConnections()` or `server.close`: it rejects with `TransportStopTimeoutError` (`timeoutMs`, `abandonedRequests` = `_acceptedWork.size`) while accepted work is pending and resolves otherwise. A rejected stop clears the memo, so a later `stop()` starts a new bounded join. No timer is armed when the server is not listening and no accepted work is pending. Cancel reasons: `peer` | `shutdown` | `timeout`.
 - `ConnectionPool` is unused here. Do not wire it in.
 - `HealthChecker` feeds `/health` + `/ready`. Readiness is 200 only for `ok`; any other status is 503. The CLI injects one. Keep probe routing in the `_isProbeRoute`/`_serveProbe` helpers and keep non-probe requests synchronous up to the body read.
-- ALS owner: stateful Streamable = `Mcp-Session-Id`. Stateless Streamable and every `HttpTransport` request run with a `requestId` and no owner, so one `session_id` spans requests and clients are not isolated from each other. Never derive an owner from the remote address, `X-Forwarded-For`, or `clientInfo`. Stdio never wraps ALS.
+- ALS owner: stateful Streamable = `Mcp-Session-Id`, or a fresh one per request when only per-request metadata came. Stateless Streamable and every `HttpTransport` request run with a `requestId` and no owner, so one `session_id` spans requests and clients are not isolated from each other. Never derive an owner from the remote address, `X-Forwarded-For`, or `clientInfo`. Stdio never wraps ALS.
 
 ## FORBIDDEN
 

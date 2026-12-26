@@ -166,7 +166,12 @@ const EARLY_EXIT_CASES = [
 	},
 	{
 		name: 'server not ready',
-		body: JSON.stringify({ jsonrpc: '2.0', id: 'not-ready', method: 'tools/list', params: {} }),
+		body: JSON.stringify({
+			jsonrpc: '2.0',
+			id: 'not-ready',
+			method: 'initialize',
+			params: INITIALIZE_PARAMS,
+		}),
 		expectedStatus: { HTTP: 200, 'Streamable HTTP': 503 },
 		expectedCode: -32603,
 		prepare: makeServerNotReady,
@@ -282,8 +287,8 @@ function predispatchBody(): Buffer {
 		JSON.stringify({
 			jsonrpc: '2.0',
 			id: 'predispatch-💡',
-			method: 'tools/list',
-			params: {},
+			method: 'initialize',
+			params: INITIALIZE_PARAMS,
 		})
 	);
 }
@@ -544,7 +549,7 @@ describe.each(LIFECYCLE_CASES)('$name pre-dispatch request lifecycle', (transpor
 });
 
 describe('Streamable HTTP retained session lifecycle', () => {
-	it('rejects a delayed headerless POST that completes after shutdown begins', async () => {
+	it('rejects a delayed initialize that completes after shutdown begins', async () => {
 		const sessionIdGenerator = vi.fn(() => 'delayed-body-session');
 		const protocol = createProtocolServer();
 		const receive = vi.spyOn(protocol.server, 'receive');
@@ -563,8 +568,8 @@ describe('Streamable HTTP retained session lifecycle', () => {
 		const body = JSON.stringify({
 			jsonrpc: '2.0',
 			id: 'delayed-body',
-			method: 'tools/list',
-			params: {},
+			method: 'initialize',
+			params: INITIALIZE_PARAMS,
 		});
 		const responseProbe = observeNextResponse(transport);
 		const delayed = startDelayedBodyRequest(endpoint, body);

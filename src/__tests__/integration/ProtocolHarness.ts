@@ -65,6 +65,12 @@ export const INITIALIZE_PARAMS = {
 	clientInfo: { name: 'transport-contract-test', version: '1.0.0' },
 } as const;
 
+/** `params._meta` of a request that carries its whole protocol context and needs no session. */
+export const PER_REQUEST_META = {
+	'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+	'io.modelcontextprotocol/clientCapabilities': {},
+} as const;
+
 export const ToolListResultSchema = v.object({
 	tools: v.array(v.object({ name: v.string() })),
 });

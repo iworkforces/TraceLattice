@@ -26,7 +26,12 @@ import { getErrorMessage } from '../errors.js';
 import { BaseTransport, type TransportOptions } from './BaseTransport.js';
 import type { ITransport, TransportKind } from '../contracts/transport.js';
 import { asSessionId, type SessionId } from '../contracts/ids.js';
-import { echoableRequestId, parseJsonRpcBody, readRequestBody } from './HttpHelpers.js';
+import {
+	echoableRequestId,
+	parseJsonRpcBody,
+	readRequestBody,
+	type JsonRpcRequestMessage,
+} from './HttpHelpers.js';
 import { runWithContext } from '../context/RequestContext.js';
 import {
 	AcceptedWorkTracker,
@@ -165,6 +170,32 @@ type AcceptedPostSession = {
 	readonly id: string | undefined;
 	readonly state: SessionState | null;
 };
+
+/** A request that runs without a transport session. */
+const NO_SESSION: AcceptedPostSession = { id: undefined, state: null };
+
+type McpResponse = Awaited<ReturnType<McpServer['receive']>>;
+
+/** The `_meta` keys that make tmcp read the protocol context from the request, not a session. */
+const PER_REQUEST_PROTOCOL_KEYS = [
+	'io.modelcontextprotocol/protocolVersion',
+	'io.modelcontextprotocol/clientCapabilities',
+	'io.modelcontextprotocol/clientInfo',
+	'io.modelcontextprotocol/logLevel',
+] as const;
+
+/** tmcp's error codes for per-request metadata it cannot use: invalid, or an unsupported version. */
+const PER_REQUEST_REFUSAL_CODES: ReadonlySet<number> = new Set([-32602, -32022]);
+
+function carriesPerRequestProtocol(request: JsonRpcRequestMessage): boolean {
+	const meta: unknown = request.params?.['_meta'];
+	if (typeof meta !== 'object' || meta === null) return false;
+	return PER_REQUEST_PROTOCOL_KEYS.some((key) => Reflect.get(meta, key) !== undefined);
+}
+
+function refusesPerRequestProtocol(response: McpResponse): boolean {
+	return !!response && 'error' in response && PER_REQUEST_REFUSAL_CODES.has(response.error.code);
+}
 
 /**
  * Streamable HTTP Transport for MCP server.
@@ -473,7 +504,7 @@ export class StreamableHttpTransport extends BaseTransport implements ITransport
 	private _parseJsonRpcRequest(
 		body: string,
 		responseFinalizer: ResponseFinalizer
-	): Parameters<McpServer['receive']>[0] | null {
+	): JsonRpcRequestMessage | null {
 		const parsed = parseJsonRpcBody(body);
 		if (parsed.success) return parsed.request;
 		const { code, message, id, data } = parsed.error;
@@ -488,8 +519,10 @@ export class StreamableHttpTransport extends BaseTransport implements ITransport
 	 *
 	 * Per the MCP Streamable HTTP spec:
 	 * - Accepts JSON-RPC request bodies
-	 * - Returns Mcp-Session-Id header for new sessions (stateful mode)
+	 * - Opens a session only for `initialize` and returns its Mcp-Session-Id (stateful mode)
 	 * - Validates Mcp-Session-Id for existing sessions (stateful mode)
+	 * - Answers 400 to other requests without that header, unless their `_meta` carries the whole
+	 *   protocol context; those run without a session (stateful mode)
 	 * - Content-Type: application/json for responses
 	 */
 	private async _handleMcpPost(
@@ -527,7 +560,7 @@ export class StreamableHttpTransport extends BaseTransport implements ITransport
 			const jsonRpcRequest = this._parseJsonRpcRequest(body, responseFinalizer);
 			if (jsonRpcRequest === null) return;
 
-			const session = this._acceptPostSession(req, responseFinalizer);
+			const session = this._acceptPostSession(req, jsonRpcRequest, responseFinalizer);
 			if (!session) return;
 			acceptedSession = session.state;
 
@@ -578,24 +611,27 @@ export class StreamableHttpTransport extends BaseTransport implements ITransport
 
 	private _acceptPostSession(
 		req: IncomingMessage,
+		jsonRpcRequest: JsonRpcRequestMessage,
 		responseFinalizer: ResponseFinalizer
 	): AcceptedPostSession | null {
-		if (!this._stateful) return { id: undefined, state: null };
+		if (!this._stateful) return NO_SESSION;
 		if (this.isShuttingDown) {
 			responseFinalizer.finalize((response) => {
 				this._sendJsonRpcError(response, 503, -32603, 'Server is shutting down');
 			});
 			return null;
 		}
-		const session = this._resolveSession(req);
+		const session = this._resolveSession(req, jsonRpcRequest);
 		if (!('state' in session)) {
+			const { statusCode, code, message } = session;
+			const requestId = echoableRequestId(jsonRpcRequest);
 			responseFinalizer.finalize((response) => {
-				this._sendJsonRpcError(response, session.statusCode, session.code, session.message);
+				this._sendJsonRpcError(response, statusCode, code, message, requestId);
 			});
 			return null;
 		}
-		session.state.acceptedPostCount++;
-		return { id: session.id, state: session.state };
+		if (session.state) session.state.acceptedPostCount++;
+		return session;
 	}
 
 	/**
@@ -610,7 +646,7 @@ export class StreamableHttpTransport extends BaseTransport implements ITransport
 	}
 
 	private async _receiveAndFinalize(
-		jsonRpcRequest: Parameters<McpServer['receive']>[0],
+		jsonRpcRequest: JsonRpcRequestMessage,
 		sessionId: string | undefined,
 		responseFinalizer: ResponseFinalizer
 	): Promise<void> {
@@ -620,10 +656,12 @@ export class StreamableHttpTransport extends BaseTransport implements ITransport
 		);
 		const responseHeaders: Record<string, string> = { 'Content-Type': 'application/json' };
 		if (sessionId) responseHeaders['Mcp-Session-Id'] = sessionId;
+		const lacksSession = this._stateful && sessionId === undefined;
+		const statusCode = lacksSession && refusesPerRequestProtocol(response) ? 400 : 200;
 
 		responseFinalizer.finalize((httpResponse) => {
 			if (response) {
-				httpResponse.writeHead(200, responseHeaders);
+				httpResponse.writeHead(statusCode, responseHeaders);
 				httpResponse.end(JSON.stringify(response));
 				return;
 			}
@@ -634,13 +672,18 @@ export class StreamableHttpTransport extends BaseTransport implements ITransport
 	}
 
 	/**
-	 * Resolve or create a session for a stateful request.
+	 * Find the session of a stateful request, or open one for `initialize`.
 	 *
-	 * @returns Session ID string on success, or the response error to finalize.
+	 * Without a session header, the method and `_meta` decide before anything is created: a request
+	 * whose `_meta` carries its protocol context runs without a session, and any other method is
+	 * refused.
+	 *
+	 * @returns The session to run in, or the response error to finalize.
 	 */
 	private _resolveSession(
-		req: IncomingMessage
-	): { readonly id: SessionId; readonly state: SessionState } | SessionError {
+		req: IncomingMessage,
+		jsonRpcRequest: JsonRpcRequestMessage
+	): AcceptedPostSession | SessionError {
 		const headerSessionId = this._getSessionIdFromHeader(req);
 
 		if (headerSessionId) {
@@ -664,7 +707,18 @@ export class StreamableHttpTransport extends BaseTransport implements ITransport
 			return { statusCode: 404, code: -32001, message: 'Session not found' };
 		}
 
-		// No session header — create new session
+		if (carriesPerRequestProtocol(jsonRpcRequest)) return NO_SESSION;
+		if (jsonRpcRequest.method !== 'initialize') {
+			return {
+				statusCode: 400,
+				code: -32600,
+				message: 'Missing Mcp-Session-Id header: send initialize first to open a session',
+			};
+		}
+		return this._openSession();
+	}
+
+	private _openSession(): AcceptedPostSession | SessionError {
 		if (this._sessionRetention && this._sessions.size >= this._sessionRetention.maxSessions) {
 			return { statusCode: 503, code: -32000, message: 'Session capacity reached' };
 		}

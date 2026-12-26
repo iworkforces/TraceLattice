@@ -7,6 +7,7 @@ import {
 	ECHO_INPUT,
 	EchoObservationSchema,
 	INITIALIZE_PARAMS,
+	PER_REQUEST_META,
 	ProtocolFixtureError,
 	ToolCallResultSchema,
 	ToolListResultSchema,
@@ -362,6 +363,36 @@ describe.each(ADAPTER_CASES.filter(({ stateful }) => stateful))(
 				expect(reset).toMatchObject({ code: 'SESSION_ACCESS_DENIED', status: 'failed' });
 				expect(continued).toMatchObject({ thought_history_length: 2 });
 				expect(thinking.history.getHistory('owned')).toHaveLength(2);
+			});
+		});
+
+		it('answers a request with only per-request metadata but keeps it out of owned thought sessions', async () => {
+			await withThoughtServer(adapterCase, async (endpoint, thinking) => {
+				const owner = await openTransportSession(endpoint);
+				await postThought(endpoint, { sessionId: 'owned', number: 1 }, owner);
+
+				const meta = PER_REQUEST_META;
+				const append = await postThought(endpoint, { sessionId: 'owned', number: 2, meta });
+				const reset = await postThought(endpoint, {
+					sessionId: 'owned',
+					number: 1,
+					resetState: true,
+					meta,
+				});
+				const first = await postThought(endpoint, { sessionId: 'one-off', number: 1, meta });
+				const second = await postThought(endpoint, { sessionId: 'one-off', number: 2, meta });
+				const continued = await postThought(endpoint, { sessionId: 'owned', number: 2 }, owner);
+
+				for (const denied of [append, reset, second]) {
+					expect(denied).toMatchObject({ code: 'SESSION_ACCESS_DENIED', status: 'failed' });
+					expect(denied).not.toHaveProperty('thought_history_length');
+				}
+				expect(first).toMatchObject({ session_id: 'one-off', thought_history_length: 1 });
+				expect(continued).toMatchObject({ thought_history_length: 2 });
+				expect(thinking.history.getHistory('owned').map(({ thought }) => thought)).toEqual([
+					'Thought 1',
+					'Thought 2',
+				]);
 			});
 		});
 	}

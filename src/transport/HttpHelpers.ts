@@ -176,8 +176,14 @@ export type JsonRpcBodyError = {
 	readonly data?: readonly InvalidRequestProblem[];
 };
 
+/** A client message that names a method: a request, or a notification when it has no id. */
+export type JsonRpcRequestMessage = Extract<
+	Parameters<McpServer['receive']>[0],
+	{ readonly method: string }
+>;
+
 export type JsonRpcBodyResult =
-	| { readonly success: true; readonly request: Parameters<McpServer['receive']>[0] }
+	| { readonly success: true; readonly request: JsonRpcRequestMessage }
 	| { readonly success: false; readonly error: JsonRpcBodyError };
 
 /**
@@ -239,7 +245,7 @@ export function parseJsonRpcBody(body: string): JsonRpcBodyResult {
 	}
 	const parsed = safeParse(JsonRpcRequestSchema, rawBody, { abortEarly: true });
 	if (parsed.success) {
-		return { success: true, request: parsed.output as Parameters<McpServer['receive']>[0] };
+		return { success: true, request: parsed.output as JsonRpcRequestMessage };
 	}
 	return {
 		success: false,

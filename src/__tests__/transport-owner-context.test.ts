@@ -12,7 +12,7 @@ import { ValibotJsonSchemaAdapter } from '@tmcp/adapter-valibot';
 import { HttpTransport } from '../transport/HttpTransport.js';
 import { StreamableHttpTransport } from '../transport/StreamableHttpTransport.js';
 import { getOwner, getRequestId } from '../context/RequestContext.js';
-import { getListeningPort } from './integration/ProtocolHarness.js';
+import { INITIALIZE_PARAMS, getListeningPort } from './integration/ProtocolHarness.js';
 
 interface CapturedContext {
 	owner: string | undefined;
@@ -182,8 +182,8 @@ describe('Transport owner identity propagation (WU-3.2)', () => {
 			const res1 = await postJson(port, '/mcp', {
 				jsonrpc: '2.0',
 				id: 1,
-				method: 'tools/list',
-				params: {},
+				method: 'initialize',
+				params: INITIALIZE_PARAMS,
 			});
 			const sessionId = res1.headers['mcp-session-id'] as string | undefined;
 			expect(sessionId).toBeDefined();
