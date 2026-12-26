@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as v from 'valibot';
@@ -297,6 +297,55 @@ describe('effective runtime configuration', () => {
 			level: 'warn',
 			message: 'configured warning',
 		});
+	});
+
+	it.each([
+		['persistence.enabled', { persistence: { enabled: 'false' } }],
+		['features.dagEdges', { persistence: { enabled: true }, features: { dagEdges: 'false' } }],
+		['features.compression', { persistence: { enabled: true }, features: { compression: 0 } }],
+	])('refuses a mistyped %s before it opens storage', async (setting, settings) => {
+		for (const backend of ['file', 'sqlite']) {
+			const directory = await mkdtemp(join(tmpdir(), 'tracelattice-mistyped-'));
+			temporaryDirectories.add(directory);
+			const options = { dataDir: join(directory, 'data'), dbPath: join(directory, 'history.db') };
+			const file = {
+				skillDirs: [],
+				toolDirs: [],
+				...settings,
+				persistence: { ...settings.persistence, backend, options },
+			};
+			const refusal = {
+				code: 'CONFIGURATION_ERROR',
+				message: expect.stringContaining(`${setting} must be true or false`),
+			};
+
+			vi.stubEnv('TRACELATTICE_CONFIG', await writeConfig(JSON.stringify(file)));
+			await expect(initializeServer()).rejects.toMatchObject(refusal);
+			await expect(
+				createServer({ fileConfig: file as unknown as ConfigFileOptions })
+			).rejects.toMatchObject(refusal);
+
+			expect(await readdir(directory)).toEqual([]);
+		}
+	});
+
+	it('starts with defaults after reporting a missing explicit file once', async () => {
+		const directory = await mkdtemp(join(tmpdir(), 'tracelattice-absent-'));
+		temporaryDirectories.add(directory);
+		const path = join(directory, 'config.yaml');
+		vi.stubEnv('TRACELATTICE_CONFIG', path);
+		vi.stubEnv('TRACELATTICE_SKILL_DIRS', '');
+		vi.stubEnv('TRACELATTICE_TOOL_DIRS', '');
+		vi.stubEnv('TRACELATTICE_MAX_HISTORY_SIZE', '432');
+		const output = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+		const server = await initializeServer();
+		liveServers.add(server);
+
+		const reports = output.mock.calls.filter((call) => call.join(' ').includes(path));
+		expect(reports).toHaveLength(1);
+		expect(server.config.maxHistorySize).toBe(432);
+		expect(server.config.persistence).toEqual({ enabled: false, backend: 'memory' });
 	});
 
 	it('applies false feature overrides and the selected strategy to running services', async () => {

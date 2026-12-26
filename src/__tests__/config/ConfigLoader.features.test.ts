@@ -230,6 +230,29 @@ describe('ConfigLoader feature flags', () => {
 		expect(config.features.calibration).toBe(true); // default (now ON)
 	});
 
+	it.each([
+		['a quoted boolean', "features:\n  calibration: 'false'", 'features.calibration'],
+		['a number', 'features:\n  compression: 0', 'features.compression'],
+		['a quoted persistence switch', 'persistence:\n  enabled: "false"', 'persistence.enabled'],
+	])('refuses %s from a YAML file', (_kind, yaml, setting) => {
+		mockExistsSync.mockImplementation((p: string) => p === '/x/config.yaml');
+		mockReadFileSync.mockReturnValue(yaml);
+		const loader = new ConfigLoader('/x/config.yaml');
+		const options = loader.toServerConfigOptions(loader.load()!);
+
+		expect(() => new ServerConfig(options)).toThrow(ConfigurationError);
+		expect(() => new ServerConfig(options)).toThrow(`${setting} must be true or false`);
+	});
+
+	it('keeps the defaults for flags a file leaves out or leaves empty', () => {
+		mockExistsSync.mockImplementation((p: string) => p === '/x/config.yaml');
+		mockReadFileSync.mockReturnValue('features:\n  calibration: false\n  compression:');
+		const loader = new ConfigLoader('/x/config.yaml');
+		const { features } = new ServerConfig(loader.toServerConfigOptions(loader.load()!));
+
+		expect(features).toMatchObject({ calibration: false, compression: true, dagEdges: true });
+	});
+
 	it('toJSON includes the features field', () => {
 		const config = new ServerConfig({ features: { dagEdges: true } });
 		const json = config.toJSON();

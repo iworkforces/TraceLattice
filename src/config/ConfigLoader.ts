@@ -239,6 +239,9 @@ export class ConfigLoader {
 	/** Array of config file paths to search, in priority order. */
 	private _configPaths: string[];
 
+	/** Whether the caller or `TRACELATTICE_CONFIG` named the file, so that it is expected to exist. */
+	private readonly _explicitPath: boolean;
+
 	/**
 	 * Creates a new ConfigLoader instance.
 	 *
@@ -255,6 +258,7 @@ export class ConfigLoader {
 	 */
 	constructor(customPath?: string) {
 		const configuredPath = customPath ?? process.env.TRACELATTICE_CONFIG;
+		this._explicitPath = Boolean(configuredPath);
 		this._configPaths = configuredPath
 			? [configuredPath]
 			: [
@@ -272,7 +276,8 @@ export class ConfigLoader {
 	 *
 	 * Searches for config files in the configured paths (in priority order),
 	 * parses the first match, and applies environment variable overrides.
-	 * A malformed file is logged and skipped. With no valid file, applies environment
+	 * A malformed file, or an explicitly named one that cannot be read, is logged and skipped;
+	 * missing default files are skipped silently. With no valid file, applies environment
 	 * overrides to an empty object (the declared nullable return type does not return null).
 	 *
 	 * @returns The loaded configuration with environment overrides applied, or an empty/overlaid object
@@ -292,13 +297,13 @@ export class ConfigLoader {
 		let config: ConfigFileOptions | null = null;
 
 		for (const configPath of this._configPaths) {
-			if (existsSync(configPath)) {
-				try {
-					config = this.parseConfig(configPath);
-					break;
-				} catch (error) {
-					console.error(`Failed to load config from ${configPath}:`, getErrorMessage(error));
-				}
+			// Missing default files are normal; reading a missing explicit one reports it below.
+			if (!this._explicitPath && !existsSync(configPath)) continue;
+			try {
+				config = this.parseConfig(configPath);
+				break;
+			} catch (error) {
+				console.error(`Failed to load config from ${configPath}:`, getErrorMessage(error));
 			}
 		}
 

@@ -398,7 +398,7 @@ export class ServerConfig {
 		}
 
 		return {
-			enabled: value.enabled ?? false,
+			enabled: this.validateBoolean(value.enabled, false, 'persistence.enabled'),
 			backend,
 			options: value.options ?? {},
 		};
@@ -533,15 +533,39 @@ export class ServerConfig {
 				`features.reasoningStrategy must be one of sequential, tot, got ${reasoningStrategy}`
 			);
 		}
+		const flag = (name: Exclude<keyof FeatureFlags, 'reasoningStrategy'>): boolean =>
+			this.validateBoolean(value?.[name], true, `features.${name}`);
 		return {
-			dagEdges: value?.dagEdges ?? true,
+			dagEdges: flag('dagEdges'),
 			reasoningStrategy,
-			calibration: value?.calibration ?? true,
-			compression: value?.compression ?? true,
-			toolInterleave: value?.toolInterleave ?? true,
-			newThoughtTypes: value?.newThoughtTypes ?? true,
-			outcomeRecording: value?.outcomeRecording ?? true,
+			calibration: flag('calibration'),
+			compression: flag('compression'),
+			toolInterleave: flag('toolInterleave'),
+			newThoughtTypes: flag('newThoughtTypes'),
+			outcomeRecording: flag('outcomeRecording'),
 		};
+	}
+
+	/**
+	 * Validates a switch. Text such as `"false"` is refused, because it would count as true.
+	 * @param value - The value to validate
+	 * @param defaultValue - Default applied if value is undefined/null
+	 * @param fieldName - Field name for error messages
+	 * @returns The validated value or the default
+	 * @private
+	 */
+	private validateBoolean(
+		value: boolean | undefined,
+		defaultValue: boolean,
+		fieldName: string
+	): boolean {
+		if (value === undefined || value === null) return defaultValue;
+		if (typeof value !== 'boolean') {
+			throw new ConfigurationError(
+				`${fieldName} must be true or false, got ${typeof value} ${value}`
+			);
+		}
+		return value;
 	}
 
 	/**
