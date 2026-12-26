@@ -56,5 +56,6 @@ Actual math: **raw-signal prior blended with the per-type empirical mean** (`pri
 - `refit` scores T against per-type leave-one-out blends; inference uses all observed type outcomes before T.
 - Mutable **per-session T map** (`refit` writes it). Grid in `calibration-math.ts`: `{0.5, 0.75, 1.0, 1.25, 1.5, 2.0}`. Exact ties prefer T=1, then grid order.
 - Brier + 10-bin ECE. `perTypeBrier` keyed by all 11 types.
+- Per-type sums and metrics are stored per session and recomputed in full only when `IOutcomeRecorder.outcomesVersion` changes. Do not update the sums in steps: a different order of additions changes the last digits. A recorder without `outcomesVersion` is read on every call; global metrics (no session id) are never stored.
 
 Outcomes come from `OutcomeRecorder` (verification path) — not this dir.

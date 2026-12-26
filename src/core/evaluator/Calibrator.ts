@@ -152,6 +152,21 @@ function perTypeBrier(
 	return result;
 }
 
+/** Everything {@link Calibrator} derives from the outcomes of one session. */
+interface SessionStatistics {
+	readonly perType: ReadonlyMap<ThoughtType, { readonly sum: number; readonly count: number }>;
+	readonly metrics: CalibrationMetrics;
+}
+
+function computeMetrics(outcomes: readonly VerificationOutcome[]): CalibrationMetrics {
+	return {
+		brierScore: brierScore(outcomes),
+		ece: expectedCalibrationError(outcomes),
+		sampleCount: outcomes.length,
+		perTypeBrier: perTypeBrier(outcomes),
+	};
+}
+
 /** Empty CalibrationMetrics returned when calibration is disabled. */
 function emptyMetrics(): CalibrationMetrics {
 	const perType = {} as Record<ThoughtType, number | null>;
@@ -169,7 +184,8 @@ function emptyMetrics(): CalibrationMetrics {
  *
  * Stateless w.r.t. outcome storage (delegated to {@link IOutcomeRecorder}),
  * but maintains a small per-session temperature cache that is recomputed
- * via {@link Calibrator.refit}.
+ * via {@link Calibrator.refit}, and the statistics of each session until its
+ * outcomes change.
  *
  * @example
  * ```typescript
@@ -182,6 +198,7 @@ export class Calibrator implements ICalibrator {
 	public readonly enabled: boolean;
 	private readonly _recorder: IOutcomeRecorder;
 	private readonly _temperatures = new Map<SessionId, number>();
+	private readonly _statistics = new Map<SessionId, SessionStatistics & { version: number }>();
 
 	constructor(outcomeRecorder: IOutcomeRecorder, enabled: boolean) {
 		this._recorder = outcomeRecorder;
@@ -197,15 +214,14 @@ export class Calibrator implements ICalibrator {
 		if (!this.enabled) {
 			return { raw, calibrated: raw, temperature: 1.0, priorWeight: 0 };
 		}
-		const outcomes = this._recorder.getOutcomes(sessionId);
-		const perType = aggregatePerType(outcomes);
+		const { perType, metrics } = this._statisticsFor(sessionId);
 		const typeStats = perType.get(type);
 		const n = typeStats?.count ?? 0;
 		const observedMean = typeStats === undefined ? 0.5 : typeStats.sum / typeStats.count;
 		const { blended, priorWeight } = blendWithRawPrior(raw, observedMean, n);
 		const temperature = this._temperatures.get(sessionId) ?? 1.0;
 		const calibrated =
-			outcomes.length >= MIN_OUTCOMES_FOR_TEMPERATURE
+			metrics.sampleCount >= MIN_OUTCOMES_FOR_TEMPERATURE
 				? applyTemperature(blended, temperature)
 				: blended;
 		return { raw, calibrated, temperature, priorWeight };
@@ -213,16 +229,9 @@ export class Calibrator implements ICalibrator {
 
 	public metrics(sessionId?: SessionId): CalibrationMetrics {
 		if (!this.enabled) return emptyMetrics();
-		const outcomes =
-			sessionId === undefined
-				? this._recorder.getAllOutcomes()
-				: this._recorder.getOutcomes(sessionId);
-		return {
-			brierScore: brierScore(outcomes),
-			ece: expectedCalibrationError(outcomes),
-			sampleCount: outcomes.length,
-			perTypeBrier: perTypeBrier(outcomes),
-		};
+		if (sessionId === undefined) return computeMetrics(this._recorder.getAllOutcomes());
+		const { metrics } = this._statisticsFor(sessionId);
+		return { ...metrics, perTypeBrier: { ...metrics.perTypeBrier } };
 	}
 
 	public refit(sessionId: SessionId): void {
@@ -234,10 +243,28 @@ export class Calibrator implements ICalibrator {
 	public clearSession(sessionId: SessionId): void {
 		if (!this.enabled) return;
 		this._temperatures.delete(sessionId);
+		this._statistics.delete(sessionId);
 	}
 
 	public clearAll(): void {
 		if (!this.enabled) return;
 		this._temperatures.clear();
+		this._statistics.clear();
+	}
+
+	/**
+	 * Statistics over a session's outcomes, computed in full when the recorder reports a new
+	 * version and read from the stored result otherwise. A recorder without versions is read
+	 * every time. Nothing is stored for a session without outcomes.
+	 */
+	private _statisticsFor(sessionId: SessionId): SessionStatistics {
+		const version = this._recorder.outcomesVersion?.(sessionId);
+		const stored = this._statistics.get(sessionId);
+		if (stored !== undefined && stored.version === version) return stored;
+		const outcomes = this._recorder.getOutcomes(sessionId);
+		const computed = { perType: aggregatePerType(outcomes), metrics: computeMetrics(outcomes) };
+		if (version === undefined || outcomes.length === 0) this._statistics.delete(sessionId);
+		else this._statistics.set(sessionId, { ...computed, version });
+		return computed;
 	}
 }

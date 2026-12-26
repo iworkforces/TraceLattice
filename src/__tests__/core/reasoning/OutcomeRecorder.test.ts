@@ -162,4 +162,37 @@ describe('OutcomeRecorder', () => {
 		expect(new OutcomeRecorder({ enabled: true }).enabled).toBe(true);
 		expect(new OutcomeRecorder({ enabled: false }).enabled).toBe(false);
 	});
+
+	it('gives a session a new version for every change of its outcomes', () => {
+		const recorder = new OutcomeRecorder({ enabled: true });
+		const sessionA = asSessionId('A');
+		const sessionB = asSessionId('B');
+		recorder.recordVerification(makeOutcome({ sessionId: 'B' }));
+		const versionB = recorder.outcomesVersion(sessionB);
+		const seen = [recorder.outcomesVersion(sessionA)];
+
+		recorder.recordVerification(makeOutcome({ sessionId: 'A', thoughtId: 't1' }));
+		seen.push(recorder.outcomesVersion(sessionA));
+		recorder.recordVerification(makeOutcome({ sessionId: 'A', thoughtId: 't2' }));
+		seen.push(recorder.outcomesVersion(sessionA));
+		recorder.clearOutcomes(sessionA);
+		expect(recorder.outcomesVersion(sessionA)).toBe(seen[0]);
+		recorder.recordVerification(makeOutcome({ sessionId: 'A', thoughtId: 't1' }));
+		seen.push(recorder.outcomesVersion(sessionA));
+
+		expect(new Set(seen).size).toBe(4);
+		expect(recorder.outcomesVersion(sessionA)).toBe(seen[3]);
+		expect(recorder.outcomesVersion(sessionB)).toBe(versionB);
+	});
+
+	it('keeps the version when it refuses a second outcome for a target', () => {
+		const recorder = new OutcomeRecorder({ enabled: true });
+		const sessionId = asSessionId('session-a');
+		recorder.recordVerification(makeOutcome());
+		const version = recorder.outcomesVersion(sessionId);
+
+		expect(() => recorder.recordVerification(makeOutcome())).toThrowError(ValidationError);
+
+		expect(recorder.outcomesVersion(sessionId)).toBe(version);
+	});
 });

@@ -108,6 +108,14 @@ export interface IOutcomeRecorder {
 	getOutcomes(sessionId: SessionId): VerificationOutcome[];
 
 	/**
+	 * Identifies the current outcomes of a session, so that a reader can keep what it computed
+	 * from them. Implementations must return a new number after every recorded outcome and must
+	 * not reuse one for different outcomes, also not after a clear.
+	 * Optional: readers compute from `getOutcomes` every time when it is missing.
+	 */
+	outcomesVersion?(sessionId: SessionId): number;
+
+	/**
 	 * Get outcomes across all sessions.
 	 * Returns empty array when disabled.
 	 */
