@@ -13,9 +13,12 @@
  * Regex matching dangerous HTML tags that can execute JavaScript or load external resources.
  * Targets: script, iframe, img, style, svg, embed, object, link, meta, base, form.
  * Preserves: `Array<string>`, `x < 5 && y > 3`, `<details>`, `<code>`, `<pre>`, etc.
+ *
+ * Linear only while every tag opening is followed by a `>`: attributes then end at the first one
+ * without backtracking. {@link stripDangerousTags} makes sure of that.
  */
 const DANGEROUS_TAG_REGEX =
-	/<\/?(script|iframe|img|style|svg|embed|object|link|meta|base|form)(\s[^>]*)?\s*\/?>/gi;
+	/<\/?(?:script|iframe|img|style|svg|embed|object|link|meta|base|form)(?:\s[^>]*|\/?)>/gi;
 
 /**
  * Null bytes and C0 control characters (except tab \t, newline \n, carriage return \r).
@@ -42,7 +45,10 @@ const CONTROL_CHAR_REGEX = /[\x00-\x08\x0B\x0C\x0E-\x1F]/g;
  * ```
  */
 export function stripDangerousTags(input: string): string {
-	return input.replace(DANGEROUS_TAG_REGEX, '');
+	// No tag can end after the last `>`. Leaving that rest alone keeps unclosed openings from being
+	// searched to the end of the input again and again.
+	const end = input.lastIndexOf('>') + 1;
+	return input.slice(0, end).replace(DANGEROUS_TAG_REGEX, '') + input.slice(end);
 }
 
 /**
