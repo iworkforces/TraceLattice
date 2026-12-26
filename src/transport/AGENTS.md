@@ -14,7 +14,7 @@ transport/
 ├── BaseTransport.ts            # host allowlist, CORS, rate limit, health
 ├── StreamableHttpTransport.ts  # ~847L production MCP path (not a lib export)
 ├── HttpTransport.ts            # stateless JSON-RPC; library export; CLI does not select it
-├── HttpHelpers.ts              # readRequestBody + shared writers
+├── HttpHelpers.ts              # readRequestBody, parseJsonRpcBody + shared writers
 └── HttpRequestLifecycle.ts     # PreDispatchTracker + AcceptedWorkTracker + ResponseFinalizer
 ```
 
@@ -35,7 +35,7 @@ Shared GET: `/health`, `/ready`, `/metrics`.
 - CORS preflight + headers
 - 100 req/min per-IP (`X-Forwarded-For` aware)
 - 10MB body, 30s request timeout
-- JSON-RPC via `safeParse(JsonRpcRequestSchema, raw)` — never `JSON.parse` as typed RPC
+- JSON-RPC via `parseJsonRpcBody(body)` (`safeParse(JsonRpcRequestSchema, raw)`) — never `JSON.parse` as typed RPC. An invalid request gets at most one problem per envelope field, built from the schema: never put Valibot issues, messages, or paths in an answer, because they quote the request. Error answers take their id from `echoableRequestId` (number, or string up to 256 characters, else `null`)
 - `PreDispatchTracker` + `AcceptedWorkTracker` so `stop()` aborts pre-body work then joins in-flight POSTs until its timeout
 
 ## NOTES

@@ -10,6 +10,9 @@
 
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { StringDecoder } from 'node:string_decoder';
+import type { McpServer } from 'tmcp';
+import { safeParse } from 'valibot';
+import { JsonRpcRequestSchema } from '../schema.js';
 
 export class RequestBodyAbortedError extends Error {
 	override readonly name = 'RequestBodyAbortedError';
@@ -152,4 +155,100 @@ export async function readRequestBody(
 		signal?.addEventListener('abort', onAborted, { once: true });
 		if (signal?.aborted) onAborted();
 	});
+}
+
+/** Longest string id copied into an error answer. */
+export const MAX_ECHOED_ID_LENGTH = 256;
+
+/** One wrong field of an invalid request, described without quoting anything it contained. */
+export type InvalidRequestProblem = {
+	/** Envelope field name, or `''` when the whole body is wrong. */
+	readonly path: string;
+	readonly reason: string;
+};
+
+/** What a transport answers, with HTTP status 200, for a body that is no JSON-RPC request. */
+export type JsonRpcBodyError = {
+	readonly kind: 'parse_error' | 'validation';
+	readonly code: number;
+	readonly message: string;
+	readonly id: string | number | null;
+	readonly data?: readonly InvalidRequestProblem[];
+};
+
+export type JsonRpcBodyResult =
+	| { readonly success: true; readonly request: Parameters<McpServer['receive']>[0] }
+	| { readonly success: false; readonly error: JsonRpcBodyError };
+
+/**
+ * The id an error answer may carry: the request's own number or short string, otherwise `null`.
+ *
+ * @param request - Parsed JSON body, valid or not
+ */
+export function echoableRequestId(request: unknown): string | number | null {
+	if (typeof request !== 'object' || request === null || !('id' in request)) return null;
+	const { id } = request;
+	if (typeof id === 'number') return id;
+	return typeof id === 'string' && id.length <= MAX_ECHOED_ID_LENGTH ? id : null;
+}
+
+function jsonTypeOf(value: unknown): string {
+	if (value === null) return 'null';
+	return Array.isArray(value) ? 'array' : typeof value;
+}
+
+/**
+ * Describe an invalid request, whatever its size, in at most one problem per envelope field.
+ *
+ * Each field stops at its first issue, so issues never pile up with the size of the request. Paths
+ * and expectations come from the schema: Valibot's own messages and paths would quote the request.
+ */
+function describeInvalidRequest(rawBody: unknown): readonly InvalidRequestProblem[] {
+	if (typeof rawBody !== 'object' || rawBody === null) {
+		return [{ path: '', reason: `Expected an object but received ${jsonTypeOf(rawBody)}` }];
+	}
+	const problems: InvalidRequestProblem[] = [];
+	for (const [path, schema] of Object.entries(JsonRpcRequestSchema.entries)) {
+		const value: unknown = Reflect.get(rawBody, path);
+		const issue = safeParse(schema, value, { abortEarly: true }).issues?.[0];
+		if (issue) {
+			const reason = `Invalid ${issue.type}: Expected ${issue.expected} but received ${jsonTypeOf(value)}`;
+			problems.push({ path, reason });
+		}
+	}
+	return problems;
+}
+
+/**
+ * Parse a request body as one JSON-RPC request.
+ *
+ * The error has a small fixed upper bound in size and contains nothing the client sent except a
+ * valid id.
+ *
+ * @param body - Raw request body
+ */
+export function parseJsonRpcBody(body: string): JsonRpcBodyResult {
+	let rawBody: unknown;
+	try {
+		rawBody = JSON.parse(body) as unknown;
+	} catch {
+		return {
+			success: false,
+			error: { kind: 'parse_error', code: -32700, message: 'Parse error', id: null },
+		};
+	}
+	const parsed = safeParse(JsonRpcRequestSchema, rawBody, { abortEarly: true });
+	if (parsed.success) {
+		return { success: true, request: parsed.output as Parameters<McpServer['receive']>[0] };
+	}
+	return {
+		success: false,
+		error: {
+			kind: 'validation',
+			code: -32600,
+			message: 'Invalid Request',
+			id: echoableRequestId(rawBody),
+			data: describeInvalidRequest(rawBody),
+		},
+	};
 }

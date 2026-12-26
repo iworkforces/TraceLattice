@@ -21,14 +21,12 @@
 import { randomUUID } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { McpServer } from 'tmcp';
-import { safeParse } from 'valibot';
 import type { IMetrics } from '../contracts/interfaces.js';
 import { getErrorMessage } from '../errors.js';
-import { JsonRpcRequestSchema } from '../schema.js';
 import { BaseTransport, type TransportOptions } from './BaseTransport.js';
 import type { ITransport, TransportKind } from '../contracts/transport.js';
 import { asSessionId, type SessionId } from '../contracts/ids.js';
-import { readRequestBody } from './HttpHelpers.js';
+import { echoableRequestId, parseJsonRpcBody, readRequestBody } from './HttpHelpers.js';
 import { runWithContext } from '../context/RequestContext.js';
 import {
 	AcceptedWorkTracker,
@@ -476,35 +474,13 @@ export class StreamableHttpTransport extends BaseTransport implements ITransport
 		body: string,
 		responseFinalizer: ResponseFinalizer
 	): Parameters<McpServer['receive']>[0] | null {
-		let rawBody: unknown;
-		try {
-			rawBody = JSON.parse(body) as unknown;
-		} catch {
-			responseFinalizer.finalize((response) => {
-				this._sendJsonRpcError(response, 200, -32700, 'Parse error');
-			});
-			return null;
-		}
-
-		const parseResult = safeParse(JsonRpcRequestSchema, rawBody);
-		const rawId =
-			rawBody && typeof rawBody === 'object' && 'id' in rawBody
-				? ((rawBody as { id?: unknown }).id ?? null)
-				: null;
-		if (!parseResult.success) {
-			responseFinalizer.finalize((response) => {
-				this._sendJsonRpcError(
-					response,
-					200,
-					-32600,
-					'Invalid Request',
-					rawId as string | number | null,
-					{ data: parseResult.issues }
-				);
-			});
-			return null;
-		}
-		return parseResult.output as Parameters<McpServer['receive']>[0];
+		const parsed = parseJsonRpcBody(body);
+		if (parsed.success) return parsed.request;
+		const { code, message, id, data } = parsed.error;
+		responseFinalizer.finalize((response) => {
+			this._sendJsonRpcError(response, 200, code, message, id, { data });
+		});
+		return null;
 	}
 
 	/**
@@ -557,7 +533,7 @@ export class StreamableHttpTransport extends BaseTransport implements ITransport
 
 			// Check if MCP server is ready
 			if (!this._mcpServer) {
-				const requestId = 'id' in jsonRpcRequest ? (jsonRpcRequest.id ?? null) : null;
+				const requestId = echoableRequestId(jsonRpcRequest);
 				responseFinalizer.finalize((response) => {
 					this._sendJsonRpcError(response, 503, -32603, 'Server not ready', requestId);
 				});

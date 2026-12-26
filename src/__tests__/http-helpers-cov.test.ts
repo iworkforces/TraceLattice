@@ -1,10 +1,13 @@
 import { describe, it, expect, vi } from 'vitest';
 import type { Mock } from 'vitest';
 import {
+	MAX_ECHOED_ID_LENGTH,
+	parseJsonRpcBody,
 	sendJsonRpcError,
 	sendJsonRpcResponse,
 	readRequestBody,
 	sendCorsPreflight,
+	type JsonRpcBodyError,
 } from '../transport/HttpHelpers.js';
 import { IncomingMessage, type ServerResponse } from 'node:http';
 import { Socket } from 'node:net';
@@ -188,6 +191,125 @@ describe('HttpHelpers', () => {
 			const req = createStringChunkMessage(['a'.repeat(200)]);
 			const body = await readRequestBody(req, 100);
 			expect(body).toBeNull();
+		});
+	});
+
+	describe('parseJsonRpcBody', () => {
+		const MARKER = 'received-value-marker';
+		/** Upper bound for a whole error answer, whatever the request contained. */
+		const MAX_ANSWER_LENGTH = 4096;
+
+		function rejection(request: unknown): JsonRpcBodyError {
+			const parsed = parseJsonRpcBody(JSON.stringify(request));
+			if (parsed.success) throw new TypeError('Expected the body to be rejected');
+			return parsed.error;
+		}
+
+		it('returns a valid request', () => {
+			const request = { jsonrpc: '2.0', id: 7, method: 'tools/list', params: {} };
+
+			expect(parseJsonRpcBody(JSON.stringify(request))).toEqual({ success: true, request });
+		});
+
+		it('reports malformed JSON without data', () => {
+			expect(parseJsonRpcBody(`{"${MARKER}`)).toEqual({
+				success: false,
+				error: { kind: 'parse_error', code: -32700, message: 'Parse error', id: null },
+			});
+		});
+
+		it('names every wrong field once, with what was expected and no received value', () => {
+			const error = rejection({
+				jsonrpc: MARKER,
+				method: '',
+				params: MARKER,
+				id: { [MARKER]: MARKER },
+				[MARKER]: MARKER,
+			});
+
+			expect(error).toEqual({
+				kind: 'validation',
+				code: -32600,
+				message: 'Invalid Request',
+				id: null,
+				data: [
+					{ path: 'jsonrpc', reason: 'Invalid literal: Expected "2.0" but received string' },
+					{ path: 'method', reason: 'Invalid min_length: Expected >=1 but received string' },
+					{
+						path: 'params',
+						reason: 'Invalid union: Expected (Array | Object) but received string',
+					},
+					{
+						path: 'id',
+						reason: 'Invalid union: Expected (string | number | null) but received object',
+					},
+				],
+			});
+		});
+
+		it.each([
+			['null', null, 'null'],
+			['a string', MARKER, 'string'],
+			['a number', 5, 'number'],
+			['a boolean', true, 'boolean'],
+		])('reports %s as a wrong request body', (_case, request, received) => {
+			expect(rejection(request)).toMatchObject({
+				id: null,
+				data: [{ path: '', reason: `Expected an object but received ${received}` }],
+			});
+		});
+
+		it.each([
+			['integer', 42],
+			['zero', 0],
+			['fraction', -1.5],
+			['string', 'request-42'],
+			['empty string', ''],
+			['longest string', 'i'.repeat(MAX_ECHOED_ID_LENGTH)],
+		])('returns a valid %s id unchanged', (_case, id) => {
+			expect(rejection({ jsonrpc: '1.0', id, method: 'tools/list' }).id).toBe(id);
+		});
+
+		it.each([
+			['object', { nested: MARKER }],
+			['array', [MARKER]],
+			['boolean', true],
+			['overlong string', 'i'.repeat(MAX_ECHOED_ID_LENGTH + 1)],
+			['null', null],
+			['missing', undefined],
+		])('returns null for a %s id', (_case, id) => {
+			expect(rejection({ jsonrpc: '1.0', id, method: 'tools/list' }).id).toBeNull();
+		});
+
+		it.each([
+			[
+				'a batch of invalid requests',
+				() => Array.from({ length: 50_000 }, () => ({ [MARKER]: 1 })),
+			],
+			[
+				'many unknown properties',
+				() =>
+					Object.fromEntries(
+						Array.from({ length: 50_000 }, (_value, index) => [
+							`${MARKER}-${index}`,
+							{ id: MARKER },
+						])
+					),
+			],
+			[
+				'every field wrong next to the most expensive valid id',
+				() => ({
+					jsonrpc: MARKER.repeat(50_000),
+					method: [MARKER],
+					params: MARKER.repeat(50_000),
+					id: '\u0001'.repeat(MAX_ECHOED_ID_LENGTH),
+				}),
+			],
+		])('keeps the answer to %s small', (_case, createRequest) => {
+			const answer = JSON.stringify(rejection(createRequest()));
+
+			expect(answer.length).toBeLessThan(MAX_ANSWER_LENGTH);
+			expect(answer.includes(MARKER)).toBe(false);
 		});
 	});
 });

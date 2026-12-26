@@ -12,7 +12,7 @@ export type RequestId = string | number | null;
 export type JsonRpcRequest = {
 	readonly jsonrpc: string;
 	readonly method?: string;
-	readonly id?: RequestId | boolean | Readonly<Record<string, unknown>>;
+	readonly id?: RequestId | boolean | readonly unknown[] | Readonly<Record<string, unknown>>;
 	readonly params?: unknown;
 	readonly extensionField?: unknown;
 };
@@ -22,6 +22,7 @@ export type NetworkTransport = HttpTransport | StreamableHttpTransport;
 export type WireResponse = {
 	readonly status: number;
 	readonly headers: Headers;
+	readonly text: string;
 	readonly body: JsonRpcResponse | undefined;
 };
 
@@ -206,6 +207,7 @@ export async function postJson(
 	return {
 		status: response.status,
 		headers: response.headers,
+		text,
 		body: text.length === 0 ? undefined : parseJsonRpcResponse(text),
 	};
 }
@@ -235,6 +237,7 @@ export async function postJsonChunks(
 					resolve({
 						status: response.statusCode ?? 0,
 						headers: new Headers(response.headers as Record<string, string>),
+						text,
 						body: text.length === 0 ? undefined : parseJsonRpcResponse(text),
 					});
 				});

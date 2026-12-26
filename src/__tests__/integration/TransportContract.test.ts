@@ -16,6 +16,7 @@ import {
 	postJson,
 	postJsonChunks,
 	postThought,
+	type JsonRpcRequest,
 	type JsonRpcResponse,
 	type NetworkTransport,
 	type RequestId,
@@ -204,6 +205,22 @@ async function runNetworkContract(adapterCase: AdapterCase): Promise<void> {
 	}
 }
 
+/** Upper bound for the answer to any invalid request, whatever the request contained. */
+const MAX_INVALID_REQUEST_ANSWER = 4096;
+
+async function withEchoServer(
+	adapterCase: AdapterCase,
+	run: (endpoint: string) => Promise<void>
+): Promise<void> {
+	const transport = adapterCase.create();
+	await transport.connect(createProtocolServer().server);
+	try {
+		await run(`http://127.0.0.1:${getListeningPort(transport)}${adapterCase.path}`);
+	} finally {
+		await transport.stop(1_000);
+	}
+}
+
 describe.each(ADAPTER_CASES)('$name initialized wire contract', (adapterCase) => {
 	it('lists and calls tools while rejecting invalid requests without handler effects', async () => {
 		await runNetworkContract(adapterCase);
@@ -235,6 +252,51 @@ describe.each(ADAPTER_CASES)('$name initialized wire contract', (adapterCase) =>
 		} finally {
 			await transport.stop(1_000);
 		}
+	});
+
+	it('answers megabytes of invalid JSON-RPC with a small error that quotes nothing', async () => {
+		await withEchoServer(adapterCase, async (endpoint) => {
+			const marker = 'received-value-marker';
+			const filler = marker.repeat(150_000);
+			const requests: readonly JsonRpcRequest[] = [
+				{ jsonrpc: filler, id: { [marker]: filler }, method: 'tools/list' },
+				{ jsonrpc: '2.0', id: 'scalar-params', method: 'tools/list', params: filler },
+				{
+					jsonrpc: '1.0',
+					id: 'many-names',
+					method: 'tools/list',
+					params: Object.fromEntries(
+						Array.from({ length: 100_000 }, (_value, index) => [`${marker}-${index}`, null])
+					),
+				},
+			];
+			for (const request of requests) {
+				const response = await postJson(endpoint, request);
+
+				expect(response.status).toBe(200);
+				expect(response.text.length).toBeLessThan(MAX_INVALID_REQUEST_ANSWER);
+				expect(response.text.includes(marker)).toBe(false);
+				expect(response.body?.error).toMatchObject({ code: -32600, message: 'Invalid Request' });
+				expect(response.body?.error?.data).toBeDefined();
+			}
+		});
+	});
+
+	it.each([
+		['number', 42, 42],
+		['string', 'ordinary-id', 'ordinary-id'],
+		['object', { nested: 1 }, null],
+		['array', [1, 2], null],
+		['boolean', true, null],
+		['overlong string', 'i'.repeat(10_000), null],
+	])('answers an invalid request that has a %s id', async (_case, id, expectedId) => {
+		await withEchoServer(adapterCase, async (endpoint) => {
+			const response = await postJson(endpoint, { jsonrpc: '1.0', id, method: 'tools/list' });
+
+			expect(response.status).toBe(200);
+			expect(response.body?.id).toBe(expectedId);
+			expect(response.body?.error?.code).toBe(-32600);
+		});
 	});
 });
 
