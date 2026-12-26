@@ -2,7 +2,6 @@ import { existsSync } from 'node:fs';
 import { readFile, readdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import type { IMetrics } from '../contracts/interfaces.js';
 import type {
 	PersistenceConfig,
 	PersistenceBackend,
@@ -13,7 +12,6 @@ import type { Summary } from '../core/compression/Summary.js';
 import type { Edge } from '../core/graph/Edge.js';
 import type { ThoughtData } from '../core/thought.js';
 import { PersistenceCompatibilityError } from '../errors.js';
-import type { Logger } from '../logger/StructuredLogger.js';
 import {
 	EMPTY_FILE_SNAPSHOT_V2,
 	parseFileSnapshotV2,
@@ -25,6 +23,11 @@ import type { FileSnapshotV2 } from './FileSnapshotTypes.js';
 import { stageBacktrackPersistence } from './BacktrackPersistence.js';
 import { FILE_WRITER_LOCK_NAME, FileWriter, type FileWriterOperations } from './FileWriter.js';
 import {
+	PersistenceTimer,
+	type PersistenceBackendServices,
+	type PersistenceOperation,
+} from './PersistenceTimer.js';
+import {
 	assertBranchScope,
 	assertEdgeScopes,
 	assertPersistableThoughtCollections,
@@ -35,11 +38,8 @@ import {
 	parsePersistenceBranchId,
 } from './PersistenceScope.js';
 
-type FilePersistenceOptions = NonNullable<PersistenceConfig['options']> & {
-	readonly logger?: Logger;
-	readonly metrics?: IMetrics;
-	readonly writerOperations?: FileWriterOperations;
-};
+type FilePersistenceOptions = NonNullable<PersistenceConfig['options']> &
+	PersistenceBackendServices & { readonly writerOperations?: FileWriterOperations };
 
 const SNAPSHOT_NAME = 'snapshot.json';
 
@@ -47,7 +47,7 @@ export class FilePersistence implements PersistenceBackend {
 	private readonly _dataDir: string;
 	private readonly _maxHistorySize: number;
 	private readonly _persistBranches: boolean;
-	private readonly _metrics: IMetrics | undefined;
+	private readonly _timer: PersistenceTimer;
 	private readonly _writer: FileWriter;
 
 	constructor(options?: FilePersistenceOptions) {
@@ -57,7 +57,7 @@ export class FilePersistence implements PersistenceBackend {
 		this._dataDir = options?.dataDir ?? defaultDataDir;
 		this._maxHistorySize = options?.maxHistorySize ?? 10000;
 		this._persistBranches = options?.persistBranches ?? true;
-		this._metrics = options?.metrics;
+		this._timer = new PersistenceTimer(options);
 		this._writer = new FileWriter(
 			this._dataDir,
 			options?.writerOperations,
@@ -175,8 +175,7 @@ export class FilePersistence implements PersistenceBackend {
 			`${sessionId}/branches/${branchId}`
 		);
 		if (!this._persistBranches) {
-			await this._writer.run(async (dataDir) => {
-				const snapshot = await this._loadSnapshot(dataDir);
+			await this._read('save_branch', (snapshot) =>
 				assertPersistableThoughtCollections(
 					[
 						{
@@ -190,8 +189,8 @@ export class FilePersistence implements PersistenceBackend {
 						{ sessionId, thoughts },
 					],
 					`${sessionId}/branches/${branchId}`
-				);
-			});
+				)
+			);
 			return;
 		}
 		await this._mutate('save_branch', (snapshot) => ({
@@ -311,8 +310,7 @@ export class FilePersistence implements PersistenceBackend {
 
 	public async healthy(): Promise<boolean> {
 		try {
-			await this._writer.run(async (dataDir) => await this._loadSnapshot(dataDir));
-			return true;
+			return await this._read('health_check', () => true);
 		} catch (error) {
 			if (error instanceof Error) return false;
 			throw error;
@@ -327,8 +325,11 @@ export class FilePersistence implements PersistenceBackend {
 		await this._writer.close();
 	}
 
-	private async _read<T>(operation: string, select: (snapshot: FileSnapshotV2) => T): Promise<T> {
-		return await this._measure(
+	private async _read<T>(
+		operation: PersistenceOperation,
+		select: (snapshot: FileSnapshotV2) => T
+	): Promise<T> {
+		return await this._timer.time(
 			operation,
 			async () =>
 				await this._writer.run(async (dataDir) => select(await this._loadSnapshot(dataDir)))
@@ -336,10 +337,10 @@ export class FilePersistence implements PersistenceBackend {
 	}
 
 	private async _mutate(
-		operation: string,
+		operation: PersistenceOperation,
 		mutate: (snapshot: FileSnapshotV2) => FileSnapshotV2
 	): Promise<void> {
-		await this._measure(operation, async () => {
+		await this._timer.time(operation, async () => {
 			await this._writer.run(async (dataDir) => {
 				const snapshotPath = join(dataDir, SNAPSHOT_NAME);
 				const updated = mutate(await this._loadSnapshot(dataDir));
@@ -358,16 +359,5 @@ export class FilePersistence implements PersistenceBackend {
 			throw new PersistenceCompatibilityError(dataDir, 'directory does not match File v2 layout');
 		}
 		return parseFileSnapshotV2(await readFile(snapshotPath, 'utf-8'), snapshotPath);
-	}
-
-	private async _measure<T>(operation: string, action: () => Promise<T>): Promise<T> {
-		const startTime = Date.now();
-		try {
-			return await action();
-		} finally {
-			this._metrics?.histogram('persistence_op_duration_seconds', (Date.now() - startTime) / 1000, {
-				operation,
-			});
-		}
 	}
 }

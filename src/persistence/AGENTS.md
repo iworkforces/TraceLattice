@@ -19,6 +19,7 @@ persistence/
 ├── BunSqliteDriver.ts        # Bun adapter for the shared SQLite driver contract
 ├── SqliteDriverLoader.ts     # runtime selection; no driver fallback
 ├── bun-sqlite.d.ts           # local ambient declaration, no Bun globals required
+├── PersistenceTimer.ts       # call time histogram shared by the three backends
 ├── BacktrackPersistence.ts   # stageBacktrackPersistence + repairRetainedBacktracks
 └── PersistenceScope.ts / PersistenceCodec.ts / PersistenceErrors.ts
 ```
@@ -44,7 +45,8 @@ All three implement the indivisible, session-scoped `PersistenceBackend`. Every 
 - `SqlitePersistence.create()` order is fixed: directory, busy timeout, schema, WAL, other pragmas. `initializeOrValidateSqliteV2` repeats the empty check inside `BEGIN IMMEDIATE`, because another process may win the race. Nothing may write before validation passes. `enableSqliteWal` takes `BEGIN EXCLUSIVE` before each retry, because the WAL switch itself can fail at once whatever the busy timeout is.
 - `FileWriter.ts` judges a marker with its own pid by the token, whose first segment names the run of the process, and then by the marker time against the start of the whole process. `performance.timeOrigin` is that start in every Node thread but only the thread's start in a Bun worker, where `processClock()` returns `undefined` and the lock is refused. Refusing is the safe error; taking over a live lock is not. File system and clock reads of the writer go through `FileWriterOperations`.
 - `FileWriter.publish` order is fixed: write, sync file, rename, sync directory. Up to the rename a failure rejects; a failed directory sync only warns, once per backend, because rejecting would make the retry collide with the published thought id.
-- Server services reach a backend only through the second argument of `createPersistenceBackend` (`PersistenceBackendServices`), spread after `config.options` so that a configuration file cannot set them.
+- Server services reach a backend only through the second argument of `createPersistenceBackend` (`PersistenceBackendServices`: `logger`, `metrics`), spread after `config.options` so that a configuration file cannot set them.
+- Every public call of a built-in backend except `close()` runs inside `PersistenceTimer.time(operation, action)`, after its arguments are checked. The names are the `PersistenceOperation` union, shared by all backends, and are the only label: never add a session id, branch id or path. Recording never throws. Custom backends are not timed.
 - Every SQLite write that touches thought or branch rows goes through `_saveThoughts`, or drops the kept `SqliteThoughtState` after its commit (`clearSession`, `clearAll`, `deleteBranchForSession`). `data_version` reports commits of other connections only, so a new write path that skips both leaves a stale state. Change the kept state only after the commit, and never let loads use it.
 - `BunSqliteDriver.ts` keeps one statement per SQL text and finalizes each in `close()`; pragma statements are finalized as soon as they are read. Bun keeps the connection and its files open while any statement lives, so never prepare on the raw `bun:sqlite` database elsewhere, and keep SQL texts fixed with bound parameters.
 - Edges/summaries are replace-sets per session. Scope mismatch → `PersistenceScopeMismatchError`.

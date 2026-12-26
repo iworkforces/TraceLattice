@@ -470,12 +470,10 @@ export class ToolAwareSequentialThinkingServer
 	private static _createContainerCore(
 		options: ServerOptions & { readonly logger: StructuredLogger },
 		fileConfig: ConfigFileOptions | null,
-		persistence: PersistenceBackend | null
+		persistence: PersistenceBackend | null,
+		metrics: Metrics
 	): Container {
 		const container = new Container();
-		const metrics = new Metrics({
-			prefix: 'sequentialthinking',
-		});
 
 		const config = ToolAwareSequentialThinkingServer._resolveEffectiveConfig(options, fileConfig);
 
@@ -715,15 +713,17 @@ export class ToolAwareSequentialThinkingServer
 				pretty: fileConfig?.prettyLog ?? true,
 			});
 
+		const metrics = new Metrics({ prefix: 'sequentialthinking' });
 		let persistence: PersistenceBackend | null = null;
 		try {
 			persistence =
 				options.persistenceBackend ??
-				(await createPersistenceBackend(config.persistence, { logger }));
+				(await createPersistenceBackend(config.persistence, { logger, metrics }));
 			return ToolAwareSequentialThinkingServer._createContainerCore(
 				{ ...options, config, logger },
 				fileConfig,
-				persistence
+				persistence,
+				metrics
 			);
 		} catch (error) {
 			const acquiredPersistence = persistence;

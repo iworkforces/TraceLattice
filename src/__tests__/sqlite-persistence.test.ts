@@ -14,6 +14,7 @@ import type { Summary } from '../core/compression/Summary.js';
 import type { Edge } from '../core/graph/Edge.js';
 import type { ThoughtData } from '../core/thought.js';
 import { PersistenceCompatibilityError, PersistenceCorruptionError } from '../errors.js';
+import { Metrics } from '../metrics/metrics.impl.js';
 import type {
 	SqliteDatabase,
 	SqliteDatabaseConstructor,
@@ -2184,5 +2185,30 @@ describe('SqlitePersistence kept state against a new backend per write', () => {
 		for (const kind of ['stored', 'duplicate', 'conflicting', 'Corruption', 'COMMIT']) {
 			expect(outcomes.join('\n')).toContain(kind);
 		}
+	});
+});
+
+describe('SqlitePersistence call times', () => {
+	it('times a failing call like a successful one and passes its error on', async () => {
+		// Given
+		const metrics = new Metrics();
+		const database = new StatefulSqliteDatabase();
+		const persistence = SqlitePersistence.createWithDatabase(database, { metrics });
+		const count = (operation: string): string =>
+			`persistence_op_duration_seconds_count{operation="${operation}"}`;
+		const thought = createTestThought({ id: 'timed' });
+		database.failNextStatement(COUNT_SESSION_THOUGHTS_SQL);
+
+		// When
+		const failed = persistence.saveThoughtForSession(TEST_SESSION_ID, thought);
+
+		// Then
+		await expect(failed).rejects.toMatchObject({ name: 'StructuralSqliteFailure' });
+		expect(metrics.export()).toContain(`${count('save_thought')} 1\n`);
+		await persistence.saveThoughtForSession(TEST_SESSION_ID, thought);
+		database.setHealthy(false);
+		expect(await persistence.healthy()).toBe(false);
+		expect(metrics.export()).toContain(`${count('save_thought')} 2\n`);
+		expect(metrics.export()).toContain(`${count('health_check')} 1`);
 	});
 });

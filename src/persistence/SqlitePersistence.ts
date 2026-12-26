@@ -23,6 +23,7 @@ import {
 	numberField,
 	stringField,
 } from './SqlitePayload.js';
+import { PersistenceTimer, type PersistenceBackendServices } from './PersistenceTimer.js';
 import {
 	assertBranchScope,
 	assertEdgeScopes,
@@ -37,7 +38,7 @@ import { initializeOrValidateSqliteV2 } from './SqliteSchemaV2.js';
 import { SqliteThoughtState } from './SqliteThoughtState.js';
 import { stageBacktrackPersistence } from './BacktrackPersistence.js';
 
-type SqliteOptions = PersistenceConfig['options'];
+type SqliteOptions = PersistenceConfig['options'] & PersistenceBackendServices;
 
 type ThoughtRows = {
 	readonly history: ThoughtData[];
@@ -69,7 +70,8 @@ export class SqlitePersistence implements PersistenceBackend {
 		private readonly _db: SqliteDatabase,
 		private readonly _sourcePath: string,
 		private readonly _maxHistorySize: number,
-		private readonly _persistBranches: boolean
+		private readonly _persistBranches: boolean,
+		private readonly _timer: PersistenceTimer
 	) {}
 
 	/**
@@ -86,7 +88,8 @@ export class SqlitePersistence implements PersistenceBackend {
 			database,
 			sourcePath,
 			options?.maxHistorySize ?? 10000,
-			options?.persistBranches ?? true
+			options?.persistBranches ?? true,
+			new PersistenceTimer(options)
 		);
 	}
 
@@ -125,7 +128,7 @@ export class SqlitePersistence implements PersistenceBackend {
 	public async saveThoughtForSession(sessionId: SessionId, thought: ThoughtData): Promise<void> {
 		const validatedSessionId = asSessionId(sessionId);
 		assertThoughtScope('saveThoughtForSession', validatedSessionId, thought);
-		this._saveThought(validatedSessionId, thought);
+		await this._timer.time('save_thought', () => this._saveThought(validatedSessionId, thought));
 	}
 
 	public async saveBacktrackForSession(
@@ -134,31 +137,33 @@ export class SqlitePersistence implements PersistenceBackend {
 		targetThoughtId: ThoughtId
 	): Promise<void> {
 		const validatedSessionId = asSessionId(sessionId);
-		this._saveThoughts(runSqliteTransaction, validatedSessionId, (state) => {
-			const staged = stageBacktrackPersistence(
-				validatedSessionId,
-				state.history,
-				[...state.branches].map(([branchId, thoughts]) => ({ branchId, thoughts })),
-				thought,
-				targetThoughtId,
-				this._maxHistorySize
-			);
-			this._db.prepare('DELETE FROM thoughts WHERE session_id = ?').run(validatedSessionId);
-			const insertThought = this._db.prepare(
-				'INSERT INTO thoughts (session_id, data) VALUES (?, ?)'
-			);
-			for (const retained of staged.history) {
-				insertThought.run(validatedSessionId, JSON.stringify(retained));
-			}
-			const replaceBranch = this._db.prepare(
-				'INSERT OR REPLACE INTO branches (session_id, branch_id, data) VALUES (?, ?, ?)'
-			);
-			for (const branch of staged.branches) {
-				replaceBranch.run(validatedSessionId, branch.branchId, JSON.stringify(branch.thoughts));
-			}
-			const next = state.rewritten(staged);
-			return () => next;
-		});
+		await this._timer.time('save_backtrack', () =>
+			this._saveThoughts(runSqliteTransaction, validatedSessionId, (state) => {
+				const staged = stageBacktrackPersistence(
+					validatedSessionId,
+					state.history,
+					[...state.branches].map(([branchId, thoughts]) => ({ branchId, thoughts })),
+					thought,
+					targetThoughtId,
+					this._maxHistorySize
+				);
+				this._db.prepare('DELETE FROM thoughts WHERE session_id = ?').run(validatedSessionId);
+				const insertThought = this._db.prepare(
+					'INSERT INTO thoughts (session_id, data) VALUES (?, ?)'
+				);
+				for (const retained of staged.history) {
+					insertThought.run(validatedSessionId, JSON.stringify(retained));
+				}
+				const replaceBranch = this._db.prepare(
+					'INSERT OR REPLACE INTO branches (session_id, branch_id, data) VALUES (?, ?, ?)'
+				);
+				for (const branch of staged.branches) {
+					replaceBranch.run(validatedSessionId, branch.branchId, JSON.stringify(branch.thoughts));
+				}
+				const next = state.rewritten(staged);
+				return () => next;
+			})
+		);
 	}
 
 	private _saveThought(sessionId: SessionId, thought: ThoughtData): void {
@@ -198,9 +203,8 @@ export class SqlitePersistence implements PersistenceBackend {
 
 	public async loadHistoryForSession(sessionId: SessionId): Promise<ThoughtData[]> {
 		const validatedSessionId = asSessionId(sessionId);
-		return runSqliteReadTransaction(
-			this._db,
-			() => this._loadThoughtRows(validatedSessionId).history
+		return await this._timer.time('load_history', () =>
+			runSqliteReadTransaction(this._db, () => this._loadThoughtRows(validatedSessionId).history)
 		);
 	}
 
@@ -212,7 +216,9 @@ export class SqlitePersistence implements PersistenceBackend {
 		const validatedSessionId = asSessionId(sessionId);
 		const validatedBranchId = parsePersistenceBranchId(branchId, `${this._sourcePath}:branches`);
 		assertBranchScope('saveBranchForSession', validatedSessionId, validatedBranchId, thoughts);
-		this._saveBranch(validatedSessionId, validatedBranchId, thoughts);
+		await this._timer.time('save_branch', () =>
+			this._saveBranch(validatedSessionId, validatedBranchId, thoughts)
+		);
 	}
 
 	private _saveBranch(
@@ -251,13 +257,15 @@ export class SqlitePersistence implements PersistenceBackend {
 		if (!this._persistBranches) return;
 		const validatedSessionId = asSessionId(sessionId);
 		const validatedBranchId = parsePersistenceBranchId(branchId, `${this._sourcePath}:branches`);
-		runSqliteTransaction(this._db, () => {
-			this._db
-				.prepare('DELETE FROM branches WHERE session_id = ? AND branch_id = ?')
-				.run(validatedSessionId, validatedBranchId);
+		await this._timer.time('delete_branch', () => {
+			runSqliteTransaction(this._db, () => {
+				this._db
+					.prepare('DELETE FROM branches WHERE session_id = ? AND branch_id = ?')
+					.run(validatedSessionId, validatedBranchId);
+			});
+			const kept = this._keptStates.get(validatedSessionId);
+			this._keepState(validatedSessionId, kept?.removeBranch(validatedBranchId));
 		});
-		const kept = this._keptStates.get(validatedSessionId);
-		this._keepState(validatedSessionId, kept?.removeBranch(validatedBranchId));
 	}
 
 	public async loadBranchForSession(
@@ -267,29 +275,39 @@ export class SqlitePersistence implements PersistenceBackend {
 		if (!this._persistBranches) return undefined;
 		const validatedSessionId = asSessionId(sessionId);
 		const validatedBranchId = parsePersistenceBranchId(branchId, `${this._sourcePath}:branches`);
-		return runSqliteReadTransaction(this._db, () =>
-			this._loadThoughtRows(validatedSessionId).branches.get(validatedBranchId)
+		return await this._timer.time('load_branch', () =>
+			runSqliteReadTransaction(this._db, () =>
+				this._loadThoughtRows(validatedSessionId).branches.get(validatedBranchId)
+			)
 		);
 	}
 
 	public async listBranchesForSession(sessionId: SessionId): Promise<BranchId[]> {
 		if (!this._persistBranches) return [];
-		return this._db
-			.prepare('SELECT branch_id FROM branches WHERE session_id = ? ORDER BY branch_id ASC')
-			.all(asSessionId(sessionId))
-			.map((row) =>
-				parsePersistenceBranchId(stringField(row, 'branch_id', this._sourcePath), this._sourcePath)
-			);
+		const validatedSessionId = asSessionId(sessionId);
+		return await this._timer.time('list_branches', () =>
+			this._db
+				.prepare('SELECT branch_id FROM branches WHERE session_id = ? ORDER BY branch_id ASC')
+				.all(validatedSessionId)
+				.map((row) =>
+					parsePersistenceBranchId(
+						stringField(row, 'branch_id', this._sourcePath),
+						this._sourcePath
+					)
+				)
+		);
 	}
 
 	public async listSessions(): Promise<SessionId[]> {
-		return this._selectSessionIds();
+		return await this._timer.time('list_sessions', () => this._selectSessionIds());
 	}
 
 	public async loadAllSessionsForRestore(): Promise<PersistenceRestoreRead> {
-		return runSqliteReadTransaction(this._db, () => ({
-			sessions: this._selectSessionIds().map((sessionId) => this._restoreRecord(sessionId)),
-		}));
+		return await this._timer.time('load_restore', () =>
+			runSqliteReadTransaction(this._db, () => ({
+				sessions: this._selectSessionIds().map((sessionId) => this._restoreRecord(sessionId)),
+			}))
+		);
 	}
 
 	private _selectSessionIds(): SessionId[] {
@@ -318,46 +336,53 @@ export class SqlitePersistence implements PersistenceBackend {
 	}
 
 	public async clearAll(): Promise<void> {
-		runSqliteTransaction(this._db, () => {
-			for (const table of ['thoughts', 'branches', 'edges', 'summaries'])
-				this._db.exec(`DELETE FROM ${table}`);
+		await this._timer.time('clear_all', () => {
+			runSqliteTransaction(this._db, () => {
+				for (const table of ['thoughts', 'branches', 'edges', 'summaries'])
+					this._db.exec(`DELETE FROM ${table}`);
+			});
+			this._keptStates.clear();
 		});
-		this._keptStates.clear();
 	}
 
 	public async clearSession(sessionId: SessionId): Promise<void> {
 		const validatedSessionId = asSessionId(sessionId);
-		runSqliteTransaction(this._db, () => {
-			for (const table of ['thoughts', 'branches', 'edges', 'summaries']) {
-				this._db.prepare(`DELETE FROM ${table} WHERE session_id = ?`).run(validatedSessionId);
-			}
+		await this._timer.time('clear_session', () => {
+			runSqliteTransaction(this._db, () => {
+				for (const table of ['thoughts', 'branches', 'edges', 'summaries']) {
+					this._db.prepare(`DELETE FROM ${table} WHERE session_id = ?`).run(validatedSessionId);
+				}
+			});
+			this._keptStates.delete(validatedSessionId);
 		});
-		this._keptStates.delete(validatedSessionId);
 	}
 
 	public async saveEdges(sessionId: SessionId, edges: readonly Edge[]): Promise<void> {
 		const validatedSessionId = asSessionId(sessionId);
 		assertEdgeScopes(validatedSessionId, edges);
-		runSqliteTransaction(this._db, () => {
-			this._db.prepare('DELETE FROM edges WHERE session_id = ?').run(validatedSessionId);
-			const insert = this._db.prepare(
-				'INSERT INTO edges (id, session_id, from_id, to_id, kind, created_at, metadata) VALUES (?, ?, ?, ?, ?, ?, ?)'
-			);
-			for (const edge of edges)
-				insert.run(
-					edge.id,
-					edge.sessionId,
-					edge.from,
-					edge.to,
-					edge.kind,
-					edge.createdAt,
-					edge.metadata === undefined ? null : JSON.stringify(edge.metadata)
+		await this._timer.time('save_edges', () =>
+			runSqliteTransaction(this._db, () => {
+				this._db.prepare('DELETE FROM edges WHERE session_id = ?').run(validatedSessionId);
+				const insert = this._db.prepare(
+					'INSERT INTO edges (id, session_id, from_id, to_id, kind, created_at, metadata) VALUES (?, ?, ?, ?, ?, ?, ?)'
 				);
-		});
+				for (const edge of edges)
+					insert.run(
+						edge.id,
+						edge.sessionId,
+						edge.from,
+						edge.to,
+						edge.kind,
+						edge.createdAt,
+						edge.metadata === undefined ? null : JSON.stringify(edge.metadata)
+					);
+			})
+		);
 	}
 
 	public async loadEdges(sessionId: SessionId): Promise<Edge[]> {
-		return this._selectEdges(asSessionId(sessionId));
+		const validatedSessionId = asSessionId(sessionId);
+		return await this._timer.time('load_edges', () => this._selectEdges(validatedSessionId));
 	}
 
 	private _selectEdges(sessionId: SessionId): Edge[] {
@@ -372,30 +397,35 @@ export class SqlitePersistence implements PersistenceBackend {
 	public async saveSummaries(sessionId: SessionId, summaries: readonly Summary[]): Promise<void> {
 		const validatedSessionId = asSessionId(sessionId);
 		assertSummaryScopes(validatedSessionId, summaries);
-		runSqliteTransaction(this._db, () => {
-			this._db.prepare('DELETE FROM summaries WHERE session_id = ?').run(validatedSessionId);
-			const insert = this._db.prepare(
-				'INSERT INTO summaries (id, session_id, branch_id, root_thought_id, covered_ids, covered_range_start, covered_range_end, topics, aggregate_confidence, created_at, meta) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
-			);
-			for (const summary of summaries)
-				insert.run(
-					summary.id,
-					summary.sessionId,
-					summary.branchId ?? null,
-					summary.rootThoughtId,
-					JSON.stringify(summary.coveredIds),
-					summary.coveredRange[0],
-					summary.coveredRange[1],
-					JSON.stringify(summary.topics),
-					summary.aggregateConfidence,
-					summary.createdAt,
-					summary.meta === undefined ? null : JSON.stringify(summary.meta)
+		await this._timer.time('save_summaries', () =>
+			runSqliteTransaction(this._db, () => {
+				this._db.prepare('DELETE FROM summaries WHERE session_id = ?').run(validatedSessionId);
+				const insert = this._db.prepare(
+					'INSERT INTO summaries (id, session_id, branch_id, root_thought_id, covered_ids, covered_range_start, covered_range_end, topics, aggregate_confidence, created_at, meta) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
 				);
-		});
+				for (const summary of summaries)
+					insert.run(
+						summary.id,
+						summary.sessionId,
+						summary.branchId ?? null,
+						summary.rootThoughtId,
+						JSON.stringify(summary.coveredIds),
+						summary.coveredRange[0],
+						summary.coveredRange[1],
+						JSON.stringify(summary.topics),
+						summary.aggregateConfidence,
+						summary.createdAt,
+						summary.meta === undefined ? null : JSON.stringify(summary.meta)
+					);
+			})
+		);
 	}
 
 	public async loadSummaries(sessionId: SessionId): Promise<Summary[]> {
-		return this._selectSummaries(asSessionId(sessionId));
+		const validatedSessionId = asSessionId(sessionId);
+		return await this._timer.time('load_summaries', () =>
+			this._selectSummaries(validatedSessionId)
+		);
 	}
 
 	private _selectSummaries(sessionId: SessionId): Summary[] {
@@ -409,7 +439,7 @@ export class SqlitePersistence implements PersistenceBackend {
 
 	public async healthy(): Promise<boolean> {
 		try {
-			this._db.prepare('SELECT 1').get();
+			await this._timer.time('health_check', () => this._db.prepare('SELECT 1').get());
 			return true;
 		} catch (error) {
 			if (error instanceof Error) return false;

@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { request } from 'node:http';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -6,14 +6,33 @@ import { join } from 'node:path';
 import { McpServer } from 'tmcp';
 import { ValibotJsonSchemaAdapter } from '@tmcp/adapter-valibot';
 import { ToolAwareSequentialThinkingServer } from '../lib.js';
+import { ServerConfig } from '../ServerConfig.js';
 import { DiscoveryCache } from '../cache/DiscoveryCache.js';
 import { Metrics } from '../metrics/metrics.impl.js';
+import type { PersistenceBackend } from '../contracts/PersistenceBackend.js';
+import { NullLogger } from '../logger/NullLogger.js';
+import { StructuredLogger } from '../logger/StructuredLogger.js';
 import { FilePersistence } from '../persistence/FilePersistence.js';
+import { MemoryPersistence } from '../persistence/MemoryPersistence.js';
+import { createPersistenceBackend } from '../persistence/PersistenceFactory.js';
+import type * as SqliteDriverLoaderModule from '../persistence/SqliteDriverLoader.js';
 import { HttpTransport } from '../transport/HttpTransport.js';
 import type { ThoughtData } from '../core/thought.js';
-import { asSessionId, asThoughtId } from '../contracts/ids.js';
+import { asBranchId, asSessionId, asThoughtId } from '../contracts/ids.js';
 import { getListeningPort } from './integration/ProtocolHarness.js';
-import { hideHostSettings } from './helpers/factories.js';
+import { createTestDirectory, createTestThought, hideHostSettings } from './helpers/factories.js';
+import { StatefulSqliteDatabase } from './helpers/StatefulSqliteDatabase.js';
+
+// The library gate has no native driver; NativeSqliteConformance.test.ts covers the real one.
+vi.mock('../persistence/SqliteDriverLoader.js', async (importOriginal) => ({
+	...(await importOriginal<typeof SqliteDriverLoaderModule>()),
+	loadSqliteDatabaseConstructor: async () =>
+		class extends StatefulSqliteDatabase {
+			public override pragma(pragma: string): unknown {
+				return pragma === 'data_version' ? super.pragma(pragma) : undefined;
+			}
+		},
+}));
 
 const METRICS_SESSION = asSessionId('metrics-session');
 
@@ -624,5 +643,213 @@ describe('Metrics Integration', () => {
 			expect(() => metrics.histogram('nan_bkt', 1, {}, [NaN])).toThrow();
 			expect(metrics.export()).toBe('');
 		});
+	});
+});
+
+describe('persistence call times', () => {
+	const DURATION = 'sequentialthinking_persistence_op_duration_seconds';
+	const SESSION = asSessionId('timed-session');
+	const BRANCH = asBranchId('timed-branch');
+	const THOUGHT = asThoughtId('timed-thought');
+	const BACKENDS = ['file', 'sqlite', 'memory'] as const;
+	/** Every operation name, for every built-in backend. */
+	const OPERATIONS = [
+		'clear_all',
+		'clear_session',
+		'delete_branch',
+		'health_check',
+		'list_branches',
+		'list_sessions',
+		'load_branch',
+		'load_edges',
+		'load_history',
+		'load_restore',
+		'load_summaries',
+		'save_backtrack',
+		'save_branch',
+		'save_edges',
+		'save_summaries',
+		'save_thought',
+	];
+	const servers: ToolAwareSequentialThinkingServer[] = [];
+
+	afterEach(async () => {
+		for (const server of servers.splice(0)) await server.stop();
+	});
+
+	async function startServer(
+		options: Partial<Parameters<typeof ToolAwareSequentialThinkingServer.create>[0]>
+	): Promise<ToolAwareSequentialThinkingServer> {
+		const server = await ToolAwareSequentialThinkingServer.create({
+			autoDiscover: false,
+			enableWatcher: false,
+			lazyDiscovery: true,
+			logger: new StructuredLogger({ context: 'Test', level: 'error', pretty: false }),
+			...options,
+		});
+		servers.push(server);
+		return server;
+	}
+
+	function storage(backend: (typeof BACKENDS)[number]) {
+		const directory = createTestDirectory('persistence-times-');
+		return {
+			enabled: true,
+			backend,
+			options: { dataDir: directory, dbPath: join(directory, 'history.db') },
+		};
+	}
+
+	async function saveOneThought(server: ToolAwareSequentialThinkingServer): Promise<void> {
+		const result = await server.processThought({
+			session_id: SESSION,
+			id: THOUGHT,
+			thought: 'Time me',
+			thought_number: 1,
+			total_thoughts: 1,
+			next_thought_needed: false,
+		});
+		expect(result.isError).toBeUndefined();
+		await server.history._flushBuffer();
+	}
+
+	/** Recorded calls by their label text, so that a second label would show. */
+	function callCounts(snapshot: string): Record<string, number> {
+		const samples = snapshot.matchAll(new RegExp(`^${DURATION}_count(.*) (\\d+)$`, 'gm'));
+		return Object.fromEntries(Array.from(samples, ([, labels, count]) => [labels, Number(count)]));
+	}
+
+	async function callEverything(backend: PersistenceBackend): Promise<void> {
+		const target = createTestThought({ id: 'target', session_id: SESSION });
+		const correction = createTestThought({
+			id: 'correction',
+			session_id: SESSION,
+			thought_number: 2,
+			thought_type: 'backtrack',
+			backtrack_target: 1,
+		});
+		await backend.saveThoughtForSession(SESSION, target);
+		await backend.saveBacktrackForSession(SESSION, correction, asThoughtId('target'));
+		await backend.saveBranchForSession(SESSION, BRANCH, []);
+		await backend.saveEdges(SESSION, []);
+		await backend.saveSummaries(SESSION, []);
+		await backend.loadHistoryForSession(SESSION);
+		await backend.loadBranchForSession(SESSION, BRANCH);
+		await backend.listBranchesForSession(SESSION);
+		await backend.listSessions();
+		await backend.loadEdges(SESSION);
+		await backend.loadSummaries(SESSION);
+		await backend.loadAllSessionsForRestore();
+		await backend.healthy();
+		await backend.deleteBranchForSession(SESSION, BRANCH);
+		await backend.clearSession(SESSION);
+		await backend.clearAll();
+	}
+
+	it.each(BACKENDS)(
+		'shows a saved thought of the %s backend in the server export',
+		async (name) => {
+			// Given
+			const server = await startServer({
+				config: new ServerConfig({ persistence: storage(name) }),
+				loadFromPersistence: true,
+			});
+
+			// When
+			await saveOneThought(server);
+
+			// Then
+			const snapshot = server.getMetricsSnapshot();
+			expect(callCounts(snapshot)).toMatchObject({
+				'{operation="save_thought"}': 1,
+				'{operation="load_restore"}': 1,
+			});
+			expect(server.getContainer().resolve('Metrics').export()).toBe(snapshot);
+			expect(snapshot).not.toContain(SESSION);
+			expect(snapshot).not.toContain(THOUGHT);
+		}
+	);
+
+	it.each(BACKENDS)('times every call to the %s backend under the shared names', async (name) => {
+		// Given
+		const metrics = createMetrics();
+		const backend = await createPersistenceBackend(storage(name), { metrics });
+		if (backend === null) throw new TypeError(`Expected the ${name} backend`);
+
+		// When
+		await callEverything(backend);
+		await backend.close();
+
+		// Then
+		expect(callCounts(metrics.export())).toEqual(
+			Object.fromEntries(OPERATIONS.map((operation) => [`{operation="${operation}"}`, 1]))
+		);
+	});
+
+	it.each(BACKENDS)('ignores a metrics key in the file options of %s', async (name) => {
+		// Given
+		const histogram = vi.fn();
+		const { options, ...persistence } = storage(name);
+		const fileOptions = { ...options, metrics: { histogram } };
+
+		// When
+		const server = await startServer({
+			fileConfig: { persistence: { ...persistence, options: fileOptions } },
+		});
+		await saveOneThought(server);
+		const plain = await createPersistenceBackend({
+			...persistence,
+			options: { ...fileOptions, ...storage(name).options },
+		});
+		await plain?.listSessions();
+		await plain?.close();
+
+		// Then
+		expect(histogram).not.toHaveBeenCalled();
+		expect(callCounts(server.getMetricsSnapshot())).toMatchObject({
+			'{operation="save_thought"}': 1,
+		});
+	});
+
+	it('uses a backend from the caller as it is', async () => {
+		// Given
+		const persistenceBackend = new MemoryPersistence();
+
+		// When
+		const server = await startServer({ persistenceBackend });
+		await saveOneThought(server);
+
+		// Then
+		expect(server.getContainer().resolve('Persistence')).toBe(persistenceBackend);
+		expect(await persistenceBackend.loadHistoryForSession(SESSION)).toHaveLength(1);
+		expect(server.getMetricsSnapshot()).not.toContain('persistence_op_duration');
+	});
+
+	it.each(BACKENDS)('keeps the results of %s when a time cannot be recorded', async (name) => {
+		// Given
+		const metrics = createMetrics();
+		vi.spyOn(metrics, 'histogram').mockImplementation(() => {
+			throw new RangeError('Value refused');
+		});
+		const logger = new NullLogger();
+		const warn = vi.spyOn(logger, 'warn');
+		const backend = await createPersistenceBackend(storage(name), { logger, metrics });
+
+		// When
+		await backend?.saveThoughtForSession(
+			SESSION,
+			createTestThought({ id: THOUGHT, session_id: SESSION })
+		);
+		const sessions = await backend?.listSessions();
+		const refused = backend?.saveThoughtForSession(
+			SESSION,
+			createTestThought({ id: THOUGHT, session_id: SESSION, thought: 'other text, same id' })
+		);
+
+		// Then
+		expect(sessions).toEqual([SESSION]);
+		await expect(refused).rejects.toMatchObject({ code: 'PERSISTENCE_COMPATIBILITY' });
+		expect(warn).toHaveBeenCalledOnce();
+		await backend?.close();
 	});
 });
