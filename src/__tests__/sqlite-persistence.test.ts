@@ -1879,12 +1879,14 @@ describe('SqlitePersistence kept thought state', () => {
 		// When
 		for (let index = 1; index < 100; index++) await saveOther(index);
 		const amongTheLast = await costOf(fixture, () => WRITES.thought(fixture.persistence, 'recent'));
-		for (let index = 1; index <= 100; index++) await saveOther(100 + index);
+		for (let index = 100; index < 150; index++) await saveOther(index);
+		const savedAgain = await costOf(fixture, () => WRITES.thought(fixture.persistence, 'again'));
+		for (let index = 150; index < 250; index++) await saveOther(index);
 		const pushedOut = await costOf(fixture, () => WRITES.thought(fixture.persistence, 'returned'));
 
 		// Then
-		expect(amongTheLast.read).toBe(0);
-		expect(pushedOut.read).toBe(22);
+		expect([amongTheLast.read, savedAgain.read]).toEqual([0, 0]);
+		expect(pushedOut.read).toBe(23);
 	});
 
 	it('validates a branch without reading the session again when branches are not stored', async () => {
