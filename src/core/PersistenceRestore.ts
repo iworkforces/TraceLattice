@@ -3,7 +3,7 @@ import type {
 	PersistedSessionRecord,
 	PersistenceBackend,
 } from '../contracts/PersistenceBackend.js';
-import { asSessionId, type BranchId, type SessionId, type ThoughtId } from '../contracts/ids.js';
+import { asSessionId, type BranchId, type SessionId } from '../contracts/ids.js';
 import type { Summary } from './compression/Summary.js';
 import { PersistenceCompatibilityError, PersistenceUnavailableError } from '../errors.js';
 import {
@@ -20,18 +20,12 @@ import {
 import type { Edge } from './graph/Edge.js';
 import { EdgeStore } from './graph/EdgeStore.js';
 import type { ThoughtData } from './thought.js';
-import {
-	repairRetainedBacktracks,
-	type StagedThoughtState,
-} from '../persistence/BacktrackPersistence.js';
+import { repairRetainedBacktracks } from '../persistence/BacktrackPersistence.js';
 
 export type RestoredBranch = {
 	readonly branchId: BranchId;
 	readonly thoughts: readonly ThoughtData[];
 };
-
-/** Where storage holds a thought without the retraction the restore reapplied; `null`: history. */
-type UnmarkedCopies = ReadonlyMap<ThoughtId, readonly (BranchId | null)[]>;
 
 export type RestoredSession = {
 	readonly sessionId: SessionId;
@@ -41,7 +35,6 @@ export type RestoredSession = {
 	readonly summaries: readonly Summary[];
 	/** Branches whose restored copies differ from storage, because a retraction was reapplied. */
 	readonly repairedBranchIds: readonly BranchId[];
-	readonly unmarkedCopies: UnmarkedCopies;
 };
 
 export type PersistenceRestoreSnapshot = {
@@ -84,50 +77,6 @@ function stageBranches(
 	return branches.sort((left, right) => compareCodePoint(left.branchId, right.branchId));
 }
 
-function collectUnmarkedCopies(
-	stored: StagedThoughtState,
-	repaired: StagedThoughtState
-): UnmarkedCopies {
-	const copies = new Map<ThoughtId, (BranchId | null)[]>();
-	const collect = (
-		place: BranchId | null,
-		storedThoughts: readonly ThoughtData[],
-		repairedThoughts: readonly ThoughtData[] | undefined
-	): void => {
-		for (const [index, { id, retracted }] of storedThoughts.entries()) {
-			if (id === undefined || retracted === true) continue;
-			if (repairedThoughts?.[index]?.retracted !== true) continue;
-			copies.set(id, [...(copies.get(id) ?? []), place]);
-		}
-	};
-	collect(null, stored.history, repaired.history);
-	for (const [index, branch] of stored.branches.entries()) {
-		collect(branch.branchId, branch.thoughts, repaired.branches[index]?.thoughts);
-	}
-	return copies;
-}
-
-/**
- * Whether a backend takes the restored content of a branch. It refuses a branch whose copy of a
- * thought differs from another stored copy, and it has no operation that marks an older row. The
- * branch then stays as stored, and the next restore repairs it in memory again.
- *
- * @param thoughts - The content to save, after trimming.
- * @param deletedBranchIds - Branches that are deleted before this one is saved.
- */
-export function isRestoredBranchStorable(
-	{ unmarkedCopies }: RestoredSession,
-	{ branchId, thoughts }: RestoredBranch,
-	deletedBranchIds: ReadonlySet<BranchId>
-): boolean {
-	return !thoughts.some(({ id }) => {
-		const places = id === undefined ? undefined : unmarkedCopies.get(id);
-		return places?.some(
-			(place) => place !== branchId && (place === null || !deletedBranchIds.has(place))
-		);
-	});
-}
-
 function stageSession(sessionId: SessionId, record: PersistedSessionRecord): RestoredSession {
 	const branches = stageBranches(sessionId, record.branches);
 	const repaired = repairRetainedBacktracks(sessionId, record.history, branches);
@@ -151,7 +100,6 @@ function stageSession(sessionId: SessionId, record: PersistedSessionRecord): Res
 		edges: Object.freeze([...record.edges]),
 		summaries: Object.freeze([...record.summaries]),
 		repairedBranchIds: Object.freeze([...repaired.repairedBranchIds]),
-		unmarkedCopies: collectUnmarkedCopies({ history: record.history, branches }, repaired),
 	});
 }
 

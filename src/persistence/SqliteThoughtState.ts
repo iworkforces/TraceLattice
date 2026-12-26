@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 import type { BranchId } from '../contracts/ids.js';
 import type { ThoughtData } from '../core/thought.js';
 import { PersistenceCorruptionError } from '../errors.js';
-import type { StagedThoughtState } from './BacktrackPersistence.js';
+import type { PersistedBranchSnapshot, StagedThoughtState } from './BacktrackPersistence.js';
 import { decodeThoughtRow } from './SqlitePayload.js';
 
 type StoredThought = { readonly thought: ThoughtData; collections: number };
@@ -32,8 +32,8 @@ export class SqliteThoughtState {
 		return this._history;
 	}
 
-	public get branches(): ReadonlyMap<BranchId, readonly ThoughtData[]> {
-		return this._branches;
+	public get branchSnapshots(): PersistedBranchSnapshot[] {
+		return [...this._branches].map(([branchId, thoughts]) => ({ branchId, thoughts }));
 	}
 
 	public get isEmpty(): boolean {

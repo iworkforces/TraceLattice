@@ -193,8 +193,15 @@ describe.each(fixtures)(
 			for (const manager of managers.splice(0)) await manager.shutdown();
 		});
 
-		function manage(persistence: PersistenceBackend): HistoryManager {
-			const manager = new HistoryManager({ persistence, persistenceFlushInterval: 60_000 });
+		function manage(
+			persistence: PersistenceBackend,
+			limits: { readonly maxHistorySize?: number } = {}
+		): HistoryManager {
+			const manager = new HistoryManager({
+				persistence,
+				persistenceFlushInterval: 60_000,
+				...limits,
+			});
 			managers.push(manager);
 			return manager;
 		}
@@ -249,6 +256,44 @@ describe.each(fixtures)(
 				expect(marks(restarted.getBranch(branchId, sessionId))).toEqual([
 					['first-two', true],
 					['second-two', false],
+				]);
+				await restarted.shutdown();
+				expect(await reopened.loadAllSessionsForRestore()).toEqual(stored);
+			} finally {
+				await fixture.cleanup();
+			}
+		});
+
+		it('restarts when storage kept an older thought with the number that live history had dropped', async () => {
+			// Given
+			const fixture = await create();
+			try {
+				const live = manage(fixture.backend, { maxHistorySize: 5 });
+				const add = (id: string, number: number, fields: Partial<ThoughtData> = {}) =>
+					live.addThought(
+						createTestThought({ id, session_id: sessionId, thought_number: number, ...fields })
+					);
+				add('dropped-two', 2);
+				for (let number = 3; number <= 8; number++) add(`later-${number}`, number);
+				add('second-two', 2);
+				add('back-out', 9, { thought_type: 'backtrack', backtrack_target: 2 });
+				await live.shutdown();
+
+				// When
+				const reopened = await fixture.reopen();
+				const stored = await reopened.loadAllSessionsForRestore();
+				const restarted = manage(reopened);
+				await restarted.loadFromPersistence();
+
+				// Then
+				expect(
+					restarted
+						.getHistory(sessionId)
+						.filter(({ thought_number }) => thought_number === 2)
+						.map(({ id, retracted }) => [id, retracted === true])
+				).toEqual([
+					['dropped-two', false],
+					['second-two', true],
 				]);
 				await restarted.shutdown();
 				expect(await reopened.loadAllSessionsForRestore()).toEqual(stored);
@@ -455,8 +500,8 @@ describe.each(fixtures)('$name branch saves around a backtrack', ({ create }) =>
 
 	it.each([
 		{ copy: 'nowhere else', inHistory: false, inOther: false, written: [branchId] },
-		{ copy: 'in the history too', inHistory: true, inOther: false, written: [] },
-		{ copy: 'in another branch too', inHistory: false, inOther: true, written: [] },
+		{ copy: 'in the history too', inHistory: true, inOther: false, written: [branchId] },
+		{ copy: 'in another branch too', inHistory: false, inOther: true, written: [branchId, other] },
 	])(
 		'settles a branch repaired and trimmed at restore whose unmarked target is stored $copy',
 		async ({ inHistory, inOther, written }) => {
@@ -491,15 +536,108 @@ describe.each(fixtures)('$name branch saves around a backtrack', ({ create }) =>
 			const stored = marks(await reopened.loadBranchForSession(sessionId, branchId));
 			const again = await restart(reopened, 'next-but-one');
 
-			// Then: every backend refuses a branch that contradicts another stored copy.
+			// Then: the save marks the other stored copies, so the next restore has nothing to repair.
 			const repaired = [['second', true]];
-			const unchanged = [
-				['old', false],
-				['second', false],
-			];
 			expect(first).toEqual({ restored: repaired, saved: written });
-			expect(stored).toEqual(written.length > 0 ? repaired : unchanged);
+			expect(stored).toEqual(repaired);
 			expect(again).toEqual({ restored: repaired, saved: [] });
+		}
+	);
+
+	describe('a branch save that holds a thought as retracted', () => {
+		const second = numbered('second', 2);
+		const retracted = { ...second, retracted: true };
+
+		async function storeUnmarkedCopies(backend: PersistenceBackend) {
+			await backend.saveThoughtForSession(sessionId, numbered('first', 1));
+			await backend.saveThoughtForSession(sessionId, second);
+			await backend.saveBranchForSession(sessionId, branchId, [second]);
+			await backend.saveBranchForSession(sessionId, other, [second, numbered('unrelated', 4)]);
+		}
+
+		it('marks the other stored copies of that thought in the same write', async () => {
+			// Given: another session holds a thought with the same id.
+			const { backend, reopen } = await open();
+			await storeUnmarkedCopies(backend);
+			const elsewhere = asSessionId('same-ids');
+			const namesake = { ...second, session_id: elsewhere };
+			await backend.saveThoughtForSession(elsewhere, namesake);
+
+			// When
+			await backend.saveBranchForSession(sessionId, branchId, [retracted, numbered('new', 5)]);
+
+			// Then
+			for (const open of [async () => backend, reopen]) {
+				const store = await open();
+				expect(marks(await store.loadHistoryForSession(sessionId))).toEqual([
+					['first', false],
+					['second', true],
+				]);
+				expect(marks(await store.loadBranchForSession(sessionId, branchId))).toEqual([
+					['second', true],
+					['new', false],
+				]);
+				expect(marks(await store.loadBranchForSession(sessionId, other))).toEqual([
+					['second', true],
+					['unrelated', false],
+				]);
+				expect(await store.loadHistoryForSession(elsewhere)).toEqual([namesake]);
+			}
+		});
+
+		it.each([
+			{ name: 'another text', saved: { ...retracted, thought: 'another text' } },
+			{ name: 'no mark while storage has one', saved: second, storedMark: true },
+		])('refuses a copy with $name and changes nothing', async ({ saved, storedMark }) => {
+			// Given
+			const { backend, reopen } = await open();
+			await storeUnmarkedCopies(backend);
+			if (storedMark) await backend.saveBranchForSession(sessionId, branchId, [retracted]);
+			const stored = structuredClone(await backend.loadAllSessionsForRestore());
+
+			// When
+			const save = backend.saveBranchForSession(sessionId, branchId, [saved]);
+
+			// Then
+			await expect(save).rejects.toThrow("conflicting thought id 'second'");
+			expect(await (await reopen()).loadAllSessionsForRestore()).toEqual(stored);
+		});
+	});
+
+	it.each([
+		{ copy: 'the history', inHistory: true, inOther: false },
+		{ copy: 'another branch', inHistory: false, inOther: true },
+		{ copy: 'the history and another branch', inHistory: true, inOther: true },
+	])(
+		'saves a thought that joins a branch whose target an older version left unmarked in $copy as well',
+		async ({ inHistory, inOther }) => {
+			// Given
+			const { backend, reopen } = await open();
+			const second = numbered('second', 2);
+			await backend.saveThoughtForSession(sessionId, numbered('first', 1));
+			if (inHistory) await backend.saveThoughtForSession(sessionId, second);
+			await backend.saveBranchForSession(sessionId, branchId, [second]);
+			if (inOther) await backend.saveBranchForSession(sessionId, other, [second]);
+			await backend.saveThoughtForSession(sessionId, backOut());
+			const manager = manage(backend);
+			await manager.loadFromPersistence();
+
+			// When
+			manager.addThought(numbered('joined', 4, { branch_id: branchId, branch_from_thought: 1 }));
+			await manager._flushBuffer();
+
+			// Then
+			const reopened = await reopen();
+			expect(marks(await reopened.loadBranchForSession(sessionId, branchId))).toEqual([
+				['second', true],
+				['joined', false],
+			]);
+			const history = marks(await reopened.loadHistoryForSession(sessionId));
+			expect(history?.filter(([id]) => id === 'second')).toEqual(
+				inHistory ? [['second', true]] : []
+			);
+			const otherBranch = marks(await reopened.loadBranchForSession(sessionId, other));
+			expect(otherBranch).toEqual(inOther ? [['second', true]] : undefined);
 		}
 	);
 });

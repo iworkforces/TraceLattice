@@ -36,7 +36,14 @@ import {
 } from './PersistenceScope.js';
 import { initializeOrValidateSqliteV2 } from './SqliteSchemaV2.js';
 import { SqliteThoughtState } from './SqliteThoughtState.js';
-import { stageBacktrackPersistence } from './BacktrackPersistence.js';
+import {
+	retractedIds,
+	stageBacktrackPersistence,
+	stageBranchPersistence,
+	withRetractions,
+	type PersistedBranchSnapshot,
+	type StagedThoughtState,
+} from './BacktrackPersistence.js';
 
 type SqliteOptions = PersistenceConfig['options'] & PersistenceBackendServices;
 
@@ -146,28 +153,35 @@ export class SqlitePersistence implements PersistenceBackend {
 				const staged = stageBacktrackPersistence(
 					validatedSessionId,
 					state.history,
-					[...state.branches].map(([branchId, thoughts]) => ({ branchId, thoughts })),
+					state.branchSnapshots,
 					thought,
 					targetThoughtId,
 					this._maxHistorySize
 				);
-				this._db.prepare('DELETE FROM thoughts WHERE session_id = ?').run(validatedSessionId);
-				const insertThought = this._db.prepare(
-					'INSERT INTO thoughts (session_id, data) VALUES (?, ?)'
-				);
-				for (const retained of staged.history) {
-					insertThought.run(validatedSessionId, JSON.stringify(retained));
-				}
-				const replaceBranch = this._db.prepare(
-					'INSERT OR REPLACE INTO branches (session_id, branch_id, data) VALUES (?, ?, ?)'
-				);
-				for (const branch of staged.branches) {
-					replaceBranch.run(validatedSessionId, branch.branchId, JSON.stringify(branch.thoughts));
-				}
+				this._rewriteThoughts(validatedSessionId, staged);
 				const next = state.rewritten(staged);
 				return () => next;
 			})
 		);
+	}
+
+	private _rewriteThoughts(sessionId: SessionId, { history, branches }: StagedThoughtState): void {
+		this._db.prepare('DELETE FROM thoughts WHERE session_id = ?').run(sessionId);
+		const insertThought = this._db.prepare('INSERT INTO thoughts (session_id, data) VALUES (?, ?)');
+		for (const thought of history) insertThought.run(sessionId, JSON.stringify(thought));
+		this._replaceBranches(sessionId, branches);
+	}
+
+	private _replaceBranches(
+		sessionId: SessionId,
+		branches: readonly PersistedBranchSnapshot[]
+	): void {
+		const replace = this._db.prepare(
+			'INSERT OR REPLACE INTO branches (session_id, branch_id, data) VALUES (?, ?, ?)'
+		);
+		for (const { branchId, thoughts } of branches) {
+			replace.run(sessionId, branchId, JSON.stringify(thoughts));
+		}
 	}
 
 	private _saveThought(sessionId: SessionId, thought: ThoughtData): void {
@@ -231,26 +245,36 @@ export class SqlitePersistence implements PersistenceBackend {
 		thoughts: readonly ThoughtData[]
 	): void {
 		assertPersistableThoughts(thoughts, `${this._sourcePath}:branch:${branchId}`);
-		const assertCompatible = (state: SqliteThoughtState) =>
+		const retracted = retractedIds(thoughts);
+		/** Whether other stored copies have to take over a retraction of the saved branch. */
+		const validate = (state: SqliteThoughtState): boolean => {
+			const stored = state.sharingIds(thoughts, branchId);
+			const corrected = withRetractions(stored, retracted);
 			assertPersistableThoughtCollections(
 				[
-					{ sessionId, thoughts: state.sharingIds(thoughts, branchId) },
+					{ sessionId, thoughts: corrected },
 					{ sessionId, thoughts },
 				],
 				this._sourcePath
 			);
+			return corrected !== stored;
+		};
 		if (!this._persistBranches) {
 			this._saveThoughts(runSqliteReadTransaction, sessionId, (state) => {
-				assertCompatible(state);
+				validate(state);
 				return () => state;
 			});
 			return;
 		}
 		const save = (state: SqliteThoughtState) => {
-			assertCompatible(state);
-			this._db
-				.prepare('INSERT OR REPLACE INTO branches (session_id, branch_id, data) VALUES (?, ?, ?)')
-				.run(sessionId, branchId, JSON.stringify(thoughts));
+			const saved = { branchId, thoughts };
+			if (validate(state)) {
+				const staged = stageBranchPersistence(state.history, state.branchSnapshots, saved);
+				this._rewriteThoughts(sessionId, staged);
+				const next = state.rewritten(staged);
+				return () => next;
+			}
+			this._replaceBranches(sessionId, [saved]);
 			const stored = state.readBack(thoughts);
 			return () => stored && state.replaceBranch(branchId, stored);
 		};

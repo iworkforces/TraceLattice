@@ -21,7 +21,11 @@ import {
 	sessionsInSnapshot,
 } from './FileSnapshotV2.js';
 import type { FileSnapshotV2 } from './FileSnapshotTypes.js';
-import { stageBacktrackPersistence } from './BacktrackPersistence.js';
+import {
+	stageBacktrackPersistence,
+	stageBranchPersistence,
+	type StagedThoughtState,
+} from './BacktrackPersistence.js';
 import {
 	FILE_WRITER_LOCK_NAME,
 	FileWriter,
@@ -50,6 +54,31 @@ type FilePersistenceOptions = NonNullable<PersistenceConfig['options']> &
 	PersistenceBackendServices & { readonly writerOperations?: FileWriterOperations };
 
 const SNAPSHOT_NAME = 'snapshot.json';
+
+function thoughtsOf(snapshot: FileSnapshotV2, sessionId: SessionId): StagedThoughtState {
+	return {
+		history: snapshot.thoughts.find((record) => record.sessionId === sessionId)?.thoughts ?? [],
+		branches: snapshot.branches.filter((record) => record.sessionId === sessionId),
+	};
+}
+
+function withThoughtsOf(
+	snapshot: FileSnapshotV2,
+	sessionId: SessionId,
+	{ history, branches }: StagedThoughtState
+): FileSnapshotV2 {
+	return {
+		...snapshot,
+		thoughts: [
+			...snapshot.thoughts.filter((record) => record.sessionId !== sessionId),
+			...(history.length === 0 ? [] : [{ sessionId, thoughts: history }]),
+		],
+		branches: [
+			...snapshot.branches.filter((record) => record.sessionId !== sessionId),
+			...branches.map(({ branchId, thoughts }) => ({ sessionId, branchId, thoughts })),
+		],
+	};
+}
 
 export class FilePersistence implements PersistenceBackend {
 	private readonly _dataDir: string;
@@ -98,31 +127,16 @@ export class FilePersistence implements PersistenceBackend {
 	): Promise<void> {
 		const validatedSessionId = asSessionId(sessionId);
 		await this._mutate('save_backtrack', (snapshot) => {
+			const { history, branches } = thoughtsOf(snapshot, validatedSessionId);
 			const staged = stageBacktrackPersistence(
 				validatedSessionId,
-				snapshot.thoughts.find((record) => record.sessionId === validatedSessionId)?.thoughts ?? [],
-				snapshot.branches
-					.filter((record) => record.sessionId === validatedSessionId)
-					.map((record) => ({ branchId: record.branchId, thoughts: record.thoughts })),
+				history,
+				branches,
 				thought,
 				targetThoughtId,
 				this._maxHistorySize
 			);
-			return {
-				...snapshot,
-				thoughts: [
-					...snapshot.thoughts.filter((record) => record.sessionId !== validatedSessionId),
-					{ sessionId: validatedSessionId, thoughts: staged.history },
-				],
-				branches: [
-					...snapshot.branches.filter((record) => record.sessionId !== validatedSessionId),
-					...staged.branches.map((branch) => ({
-						sessionId: validatedSessionId,
-						branchId: branch.branchId,
-						thoughts: branch.thoughts,
-					})),
-				],
-			};
+			return withThoughtsOf(snapshot, validatedSessionId, staged);
 		});
 	}
 
@@ -181,34 +195,26 @@ export class FilePersistence implements PersistenceBackend {
 			[{ sessionId, thoughts }],
 			`${sessionId}/branches/${branchId}`
 		);
+		const stage = (snapshot: FileSnapshotV2): StagedThoughtState => {
+			const { history, branches } = thoughtsOf(snapshot, sessionId);
+			return stageBranchPersistence(history, branches, { branchId, thoughts: [...thoughts] });
+		};
 		if (!this._persistBranches) {
-			await this._read('save_branch', (snapshot) =>
+			await this._read('save_branch', (snapshot) => {
+				const { history, branches } = stage(snapshot);
 				assertPersistableThoughtCollections(
-					[
-						{
-							sessionId,
-							thoughts:
-								snapshot.thoughts.find((record) => record.sessionId === sessionId)?.thoughts ?? [],
-						},
-						...snapshot.branches
-							.filter((record) => record.sessionId === sessionId)
-							.map((record) => ({ sessionId, thoughts: record.thoughts })),
-						{ sessionId, thoughts },
-					],
+					[history, ...branches.map((branch) => branch.thoughts)].map((stored) => ({
+						sessionId,
+						thoughts: stored,
+					})),
 					`${sessionId}/branches/${branchId}`
-				)
-			);
+				);
+			});
 			return;
 		}
-		await this._mutate('save_branch', (snapshot) => ({
-			...snapshot,
-			branches: [
-				...snapshot.branches.filter(
-					(record) => record.sessionId !== sessionId || record.branchId !== branchId
-				),
-				{ sessionId, branchId, thoughts: [...thoughts] },
-			],
-		}));
+		await this._mutate('save_branch', (snapshot) =>
+			withThoughtsOf(snapshot, sessionId, stage(snapshot))
+		);
 	}
 
 	public async deleteBranchForSession(sessionId: SessionId, branchId: BranchId): Promise<void> {

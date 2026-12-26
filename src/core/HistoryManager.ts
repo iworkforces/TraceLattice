@@ -45,11 +45,7 @@ import { PersistenceBuffer, type PersistenceEventEmitter } from './PersistenceBu
 import { LoggedPersistenceCause } from './PersistenceBufferErrors.js';
 import { SessionManager } from './SessionManager.js';
 import { SessionResetCoordinator, type ReplacementSlot } from './SessionResetCoordinator.js';
-import {
-	isRestoredBranchStorable,
-	stagePersistenceRestore,
-	type RestoredSession,
-} from './PersistenceRestore.js';
+import { stagePersistenceRestore, type RestoredSession } from './PersistenceRestore.js';
 import type { ThoughtData } from './thought.js';
 import { getOwner } from '../context/RequestContext.js';
 import { ThoughtReferenceIndex, type ThoughtReferenceResolution } from './ThoughtReferenceIndex.js';
@@ -1135,15 +1131,15 @@ export class HistoryManager implements IHistoryManager {
 		const retainedStart = Math.max(0, restored.branches.length - this._maxBranches);
 		// Storage still holds the older content of the branches recorded as changed here; the first
 		// save or flush deletes the excluded ones, then saves the trimmed and repaired ones.
-		const excludedIds = new Set(restored.branches.slice(0, retainedStart).map((b) => b.branchId));
-		for (const branchId of excludedIds) session.changedBranchIds.add(branchId);
+		for (const { branchId } of restored.branches.slice(0, retainedStart)) {
+			session.changedBranchIds.add(branchId);
+		}
 		const repairedIds = new Set(restored.repairedBranchIds);
 		for (const { branchId, thoughts: stored } of restored.branches.slice(retainedStart)) {
 			const thoughts = stored.slice(-this._maxBranchSize);
 			session.branchIdentities.add(branchId);
 			session.branches[branchId] = thoughts;
-			const differs = thoughts.length < stored.length || repairedIds.has(branchId);
-			if (differs && isRestoredBranchStorable(restored, { branchId, thoughts }, excludedIds)) {
+			if (thoughts.length < stored.length || repairedIds.has(branchId)) {
 				session.changedBranchIds.add(branchId);
 			}
 		}

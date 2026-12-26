@@ -7,7 +7,11 @@ import type {
 	PersistenceRestoreRead,
 } from '../contracts/PersistenceBackend.js';
 import { asSessionId, type BranchId, type SessionId, type ThoughtId } from '../contracts/ids.js';
-import { stageBacktrackPersistence } from './BacktrackPersistence.js';
+import {
+	stageBacktrackPersistence,
+	stageBranchPersistence,
+	type StagedThoughtState,
+} from './BacktrackPersistence.js';
 import { PersistenceTimer, type PersistenceBackendServices } from './PersistenceTimer.js';
 import {
 	assertBranchScope,
@@ -80,13 +84,8 @@ export class MemoryPersistence implements PersistenceBackend {
 				targetThoughtId,
 				this._maxSize ?? 0
 			);
-			this._histories.set(validatedSessionId, [...staged.history]);
-			if (this._persistBranches) {
-				this._branches.set(
-					validatedSessionId,
-					new Map(staged.branches.map((branch) => [branch.branchId, [...branch.thoughts]]))
-				);
-			}
+			if (this._persistBranches) this._replaceThoughts(validatedSessionId, staged);
+			else this._histories.set(validatedSessionId, [...staged.history]);
 		});
 	}
 
@@ -106,23 +105,23 @@ export class MemoryPersistence implements PersistenceBackend {
 		const validatedBranchId = parsePersistenceBranchId(branchId, `${validatedSessionId}/branches`);
 		assertBranchScope('saveBranchForSession', validatedSessionId, validatedBranchId, thoughts);
 		await this._timer.time('save_branch', () => {
-			const branches = new Map(this._branches.get(validatedSessionId) ?? []);
-			branches.set(validatedBranchId, [...thoughts]);
-			const collections: PersistedThoughtCollection[] = [
-				{
-					sessionId: validatedSessionId,
-					thoughts: this._histories.get(validatedSessionId) ?? [],
-				},
-			];
-			for (const branch of branches.values()) {
-				collections.push({ sessionId: validatedSessionId, thoughts: branch });
-			}
+			const staged = stageBranchPersistence(
+				this._histories.get(validatedSessionId) ?? [],
+				[...(this._branches.get(validatedSessionId) ?? [])].map(([id, stored]) => ({
+					branchId: id,
+					thoughts: stored,
+				})),
+				{ branchId: validatedBranchId, thoughts }
+			);
 			assertPersistableThoughtCollections(
-				collections,
+				[staged.history, ...staged.branches.map((branch) => branch.thoughts)].map((stored) => ({
+					sessionId: validatedSessionId,
+					thoughts: stored,
+				})),
 				`${validatedSessionId}/branches/${validatedBranchId}`
 			);
 			if (!this._persistBranches) return;
-			this._branches.set(validatedSessionId, branches);
+			this._replaceThoughts(validatedSessionId, staged);
 		});
 	}
 
@@ -173,6 +172,14 @@ export class MemoryPersistence implements PersistenceBackend {
 				summaries: [...(this._summaries.get(sessionId) ?? [])].sort(compareCreatedThenId),
 			})),
 		}));
+	}
+
+	private _replaceThoughts(sessionId: SessionId, { history, branches }: StagedThoughtState): void {
+		if (history.length > 0) this._histories.set(sessionId, [...history]);
+		this._branches.set(
+			sessionId,
+			new Map(branches.map(({ branchId, thoughts }) => [branchId, [...thoughts]]))
+		);
 	}
 
 	private _sessionIds(): SessionId[] {

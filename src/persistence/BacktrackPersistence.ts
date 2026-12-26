@@ -33,13 +33,51 @@ function collections(
 	];
 }
 
-function retractCopies(
+/** Marks the copies of `targets`. Returns the same array when none of them needs the mark. */
+export function withRetractions(
 	thoughts: readonly ThoughtData[],
-	targetThoughtId: ThoughtId
-): ThoughtData[] {
+	targets: ReadonlySet<ThoughtId>
+): readonly ThoughtData[] {
+	const lacksMark = ({ id, retracted }: ThoughtData): boolean =>
+		retracted !== true && id !== undefined && targets.has(id);
+	if (targets.size === 0 || !thoughts.some(lacksMark)) return thoughts;
 	return thoughts.map((thought) =>
-		thought.id === targetThoughtId ? { ...thought, retracted: true } : thought
+		lacksMark(thought) ? { ...thought, retracted: true } : thought
 	);
+}
+
+export function retractedIds(thoughts: readonly ThoughtData[]): ReadonlySet<ThoughtId> {
+	const retracted = new Set<ThoughtId>();
+	for (const thought of thoughts) {
+		if (thought.retracted === true && thought.id !== undefined) retracted.add(thought.id);
+	}
+	return retracted;
+}
+
+/**
+ * The thoughts of a session after a branch save, which the caller still has to validate.
+ *
+ * Versions before 2.2.0 saved a backtrack without marking its target, and a restore repairs such
+ * copies in memory only. A saved branch can therefore hold a thought as retracted whose other
+ * stored copies lack the mark; they take it over, because all copies of a thought are equal.
+ */
+export function stageBranchPersistence(
+	history: readonly ThoughtData[],
+	branches: readonly PersistedBranchSnapshot[],
+	saved: PersistedBranchSnapshot
+): StagedThoughtState {
+	const retracted = retractedIds(saved.thoughts);
+	const otherBranches = branches.filter(({ branchId }) => branchId !== saved.branchId);
+	return {
+		history: withRetractions(history, retracted),
+		branches: [
+			...otherBranches.map(({ branchId, thoughts }) => ({
+				branchId,
+				thoughts: withRetractions(thoughts, retracted),
+			})),
+			saved,
+		],
+	};
 }
 
 export function stageBacktrackPersistence(
@@ -74,15 +112,13 @@ export function stageBacktrackPersistence(
 		`${sessionId}/backtrack`
 	);
 
-	const correctedHistory = [
-		...retractCopies(stagedHistory, targetThoughtId),
-		structuredClone(thought),
-	];
+	const target = new Set([targetThoughtId]);
+	const correctedHistory = [...withRetractions(stagedHistory, target), structuredClone(thought)];
 	const retainedHistory =
 		maxHistorySize > 0 ? correctedHistory.slice(-maxHistorySize) : correctedHistory;
 	const correctedBranches = stagedBranches.map((branch) => ({
 		branchId: branch.branchId,
-		thoughts: retractCopies(branch.thoughts, targetThoughtId),
+		thoughts: withRetractions(branch.thoughts, target),
 	}));
 	for (const branch of correctedBranches) {
 		assertBranchScope('saveBranchForSession', sessionId, branch.branchId, branch.thoughts);
@@ -115,24 +151,38 @@ function toRows(thoughts: readonly ThoughtData[]): ThoughtRow[] {
 	});
 }
 
-/** Ids of the thoughts admitted before the current one, by thought number. */
+/** Thoughts with one number that were admitted before the current one. */
+type Namesakes = { readonly ids: Set<ThoughtId>; hasMarked: boolean };
+
 class EarlierRows {
-	private readonly _ids = new Map<number, Set<ThoughtId>>();
+	private readonly _byNumber = new Map<number, Namesakes>();
+
+	constructor(private readonly _marked: ReadonlySet<ThoughtId>) {}
 
 	add({ id, number }: ThoughtRow): void {
-		const ids = this._ids.get(number);
-		if (ids === undefined) this._ids.set(number, new Set([id]));
-		else ids.add(id);
+		const namesakes = this._byNumber.get(number) ?? { ids: new Set(), hasMarked: false };
+		namesakes.ids.add(id);
+		namesakes.hasMarked ||= this._marked.has(id);
+		this._byNumber.set(number, namesakes);
 	}
 
-	/** Ids a backtrack could name, without its own: two at most, which is already ambiguous. */
-	candidatesFor(backtrack: ThoughtRow): readonly ThoughtId[] {
-		const candidates: ThoughtId[] = [];
-		for (const id of this._ids.get(backtrack.target ?? Number.NaN) ?? []) {
-			if (id !== backtrack.id) candidates.push(id);
-			if (candidates.length > 1) break;
-		}
-		return candidates;
+	/**
+	 * The thought a backtrack names, or nothing if none is left or its mark is already stored.
+	 *
+	 * Live state can have dropped a thought that storage still holds, so several thoughts can carry
+	 * the number. The backtrack was then saved together with the mark of its target, and a marked
+	 * one among them shows that. Without any mark the target cannot be told apart.
+	 */
+	targetOf(backtrack: ThoughtRow, sessionId: SessionId): ThoughtId | undefined {
+		if (backtrack.target === undefined) return undefined;
+		const namesakes = this._byNumber.get(backtrack.target);
+		if (namesakes === undefined || namesakes.hasMarked) return undefined;
+		const [target, ...others] = namesakes.ids;
+		if (others.length === 0) return target;
+		throw new PersistenceCompatibilityError(
+			`restore:${sessionId}`,
+			`ambiguous retained backtrack target ${backtrack.target}`
+		);
 	}
 }
 
@@ -149,54 +199,35 @@ function resolveRetractedTargets(
 	history: readonly ThoughtData[],
 	branches: readonly PersistedBranchSnapshot[]
 ): ReadonlySet<ThoughtId> {
-	const targets = new Set<ThoughtId>();
+	// A mark on one stored copy counts for all copies of that thought.
+	const marked = retractedIds([...history, ...branches.flatMap(({ thoughts }) => thoughts)]);
+	const targets = new Set(marked);
 	const admitInOrder = (rows: readonly ThoughtRow[], earlier: EarlierRows): void => {
 		for (const row of rows) {
-			const candidates = earlier.candidatesFor(row);
-			if (candidates.length > 1) {
-				throw new PersistenceCompatibilityError(
-					`restore:${sessionId}`,
-					`ambiguous retained backtrack target ${row.target}`
-				);
-			}
-			for (const target of candidates) targets.add(target);
+			const target = earlier.targetOf(row, sessionId);
+			if (target !== undefined) targets.add(target);
 			earlier.add(row);
 		}
 	};
 
 	const historyRows = toRows(history);
 	const historyIds = new Set(historyRows.map(({ id }) => id));
-	const beforeHistory = new EarlierRows();
+	const beforeHistory = new EarlierRows(marked);
 	for (const { thoughts } of branches) {
 		const branchOnly = toRows(thoughts).filter(({ id }) => !historyIds.has(id));
-		admitInOrder(branchOnly, new EarlierRows());
+		admitInOrder(branchOnly, new EarlierRows(marked));
 		for (const row of branchOnly) beforeHistory.add(row);
 	}
 	admitInOrder(historyRows, beforeHistory);
 	return targets;
 }
 
-/** Clones the rows and marks the unmarked copies of the targets. */
-function cloneWithRetractions(
-	thoughts: readonly ThoughtData[],
-	targets: ReadonlySet<ThoughtId>
-): { readonly thoughts: readonly ThoughtData[]; readonly changed: boolean } {
-	const cloned = cloneThoughts(thoughts);
-	let changed = false;
-	for (const thought of cloned) {
-		if (thought.retracted === true) continue;
-		if (thought.id === undefined || !targets.has(thought.id)) continue;
-		thought.retracted = true;
-		changed = true;
-	}
-	return { thoughts: cloned, changed };
-}
-
 /**
  * Reapplies retained backtracks to restored copies in memory, resolving each target the way
  * admission did: only thoughts admitted before the backtrack are candidates.
  *
- * @throws {PersistenceCompatibilityError} If two earlier thoughts share the target number.
+ * @throws {PersistenceCompatibilityError} If two earlier thoughts share the target number and none
+ *   of them is marked as retracted.
  */
 export function repairRetainedBacktracks(
 	sessionId: SessionId,
@@ -206,12 +237,12 @@ export function repairRetainedBacktracks(
 	const targets = resolveRetractedTargets(sessionId, history, branches);
 	const repairedBranchIds: BranchId[] = [];
 	const repairedBranches = branches.map(({ branchId, thoughts }) => {
-		const repaired = cloneWithRetractions(thoughts, targets);
-		if (repaired.changed) repairedBranchIds.push(branchId);
-		return { branchId, thoughts: repaired.thoughts };
+		const repaired = withRetractions(thoughts, targets);
+		if (repaired !== thoughts) repairedBranchIds.push(branchId);
+		return { branchId, thoughts: cloneThoughts(repaired) };
 	});
 	return {
-		history: cloneWithRetractions(history, targets).thoughts,
+		history: cloneThoughts(withRetractions(history, targets)),
 		branches: repairedBranches,
 		repairedBranchIds,
 	};

@@ -535,6 +535,45 @@ describe('retained backtrack repair', () => {
 
 	it.each([
 		{
+			name: 'the first of two history rows',
+			history: [row('first', 2, { retracted: true }), row('second', 2), backtrackTo('back', 3, 2)],
+			branches: [],
+			marked: { history: ['first'] },
+		},
+		{
+			name: 'the second of two history rows',
+			history: [row('first', 2), row('second', 2, { retracted: true }), backtrackTo('back', 3, 2)],
+			branches: [],
+			marked: { history: ['second'] },
+		},
+		{
+			name: 'a history row next to a row that an unsaved branch still holds',
+			history: [row('first', 2, { retracted: true }), backtrackTo('back', 3, 2)],
+			branches: [branch('a', row('dropped', 2))],
+			marked: { history: ['first'] },
+		},
+		{
+			name: 'a branch-only row next to unmarked rows of history and its own branch',
+			history: [row('third', 2), backtrackTo('back', 3, 2)],
+			branches: [branch('a', row('first', 2, { retracted: true }), row('second', 2))],
+			marked: { a: ['first'] },
+		},
+		{
+			name: 'every earlier row',
+			history: [
+				row('first', 2, { retracted: true }),
+				row('second', 2, { retracted: true }),
+				backtrackTo('back', 3, 2),
+			],
+			branches: [],
+			marked: { history: ['first', 'second'] },
+		},
+	])('trusts the stored mark when it is on $name', ({ history, branches, marked }) => {
+		expect(repair(history, ...branches)).toEqual({ marked, repairedBranchIds: [] });
+	});
+
+	it.each([
+		{
 			name: 'two history rows',
 			history: [row('first', 2), row('second', 2), backtrackTo('back', 3, 2)],
 			branches: [],
@@ -550,20 +589,18 @@ describe('retained backtrack repair', () => {
 			branches: [branch('a', row('first', 2)), branch('b', row('second', 2))],
 		},
 		{
-			name: 'an earlier thought that is already retracted',
-			history: [row('first', 2, { retracted: true }), row('second', 2), backtrackTo('back', 3, 2)],
-			branches: [],
-		},
-		{
 			name: 'two rows before it in its own branch',
 			history: [],
 			branches: [branch('a', row('first', 2), row('second', 2), backtrackTo('back', 3, 2))],
 		},
-	])('fails closed when $name share the number before the backtrack', ({ history, branches }) => {
-		expect(() => repairRetainedBacktracks(SESSION_ID, history, branches)).toThrow(
-			PersistenceCompatibilityError
-		);
-	});
+	])(
+		'fails closed when $name share the number before the backtrack and none is marked',
+		({ history, branches }) => {
+			expect(() => repairRetainedBacktracks(SESSION_ID, history, branches)).toThrow(
+				PersistenceCompatibilityError
+			);
+		}
+	);
 
 	it('reports no branch when every copy of the target is already retracted', () => {
 		const first = row('first', 2, { retracted: true });
