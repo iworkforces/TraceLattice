@@ -12,6 +12,7 @@ import type {
 	PersistenceWork,
 	PersistenceWorkFailure,
 	PersistenceWorkToken,
+	ThoughtWork,
 } from '../contracts/persistence-work.js';
 import type { PersistenceBacklogView } from '../contracts/persistence-backlog.js';
 import {
@@ -33,6 +34,7 @@ import {
 	PersistenceWriteGate,
 	timedOutClearCall,
 	type StalledCall,
+	type StalledWrite,
 } from './PersistenceWriteGate.js';
 import { NullLogger } from '../logger/NullLogger.js';
 import type { Logger } from '../logger/StructuredLogger.js';
@@ -254,6 +256,8 @@ export class PersistenceBuffer {
 			maxRetries: config.maxRetries,
 			delay: config.delay,
 			writeTimeout: config.writeTimeout,
+			followersOf: (work) => this._queue.followersOf(work),
+			onBatchRefused: (work, followers, reason) => this._logRefusedBatch(work, followers, reason),
 			waitForRetry: (work, delay) => this._beginRetryWait(work, delay),
 			admitRetry: (work) => this._retryAdmitted(work),
 		});
@@ -988,20 +992,44 @@ export class PersistenceBuffer {
 	private _acknowledge(
 		generation: ActiveDrain,
 		work: PersistenceWork,
-		result: PersistenceWriteResult
+		{ failure, followers }: PersistenceWriteResult
 	): void {
-		if (result === true) {
-			this._queue.acknowledgeSuccess(work);
+		if (failure === undefined) {
+			this._acknowledgeSaved(work, followers);
 			return;
 		}
-		const newlyRetained = this._queue.acknowledgeFailure(work, result);
+		const newlyRetained = this._queue.acknowledgeFailure(work, failure);
 		if (newlyRetained) generation.retainedNewFailure = true;
-		if (result.cause instanceof PersistenceWriteTimeoutError) {
+		if (failure.cause instanceof PersistenceWriteTimeoutError) {
 			generation.stalledWriteRetained = this._queue.isRetainedFailure(work);
-			this._closeWriteGate(generation, { kind: 'work', work, error: result.cause });
+			this._closeWriteGate(generation, { kind: 'work', work, followers, error: failure.cause });
 		} else if (newlyRetained) {
-			this._logRetainedFailure(result);
+			this._logRetainedFailure(failure);
 		}
+	}
+
+	/** Acknowledges a write and the thoughts that the same call saved, in accepted order. */
+	private _acknowledgeSaved(work: PersistenceWork, followers: readonly ThoughtWork[]): void {
+		this._queue.acknowledgeSuccess(work);
+		for (const follower of followers) this._queue.acknowledgeSuccess(follower);
+	}
+
+	/** No failure yet: the first thought is sent again alone, and only that attempt counts. */
+	private _logRefusedBatch(
+		{ sessionId }: PersistenceWork,
+		followers: readonly ThoughtWork[],
+		reason: unknown
+	): void {
+		const error = LoggedPersistenceCause.from(reason);
+		this._logger.debug(
+			'Persistence backend refused several thoughts at once; the first goes alone',
+			{
+				sessionId,
+				thoughts: followers.length + 1,
+				code: error.rootCode,
+				error,
+			}
+		);
 	}
 
 	/** Written once per failure: later attempts of the same write, or of its replacement, are silent. */
@@ -1093,10 +1121,7 @@ export class PersistenceBuffer {
 		);
 	}
 
-	private _closeWriteGate(
-		generation: ActiveDrain,
-		stalled: Extract<StalledCall, { kind: 'work' }>
-	): void {
+	private _closeWriteGate(generation: ActiveDrain, stalled: StalledWrite): void {
 		generation.stalledWrite = stalled.error;
 		this._logger.warn('Persistence write timed out; later writes wait until it settles', {
 			sessionId: stalled.work.sessionId,
@@ -1163,7 +1188,7 @@ export class PersistenceBuffer {
 	private _reopenWriteGate(stalled: StalledCall, outcome: PersistenceCallOutcome): void {
 		switch (stalled.kind) {
 			case 'work':
-				this._applyLateWriteOutcome(stalled.work, outcome);
+				this._applyLateWriteOutcome(stalled, outcome);
 				break;
 			case 'clear':
 				this._logger.info('Timed-out persistence reset clear settled', {
@@ -1178,10 +1203,13 @@ export class PersistenceBuffer {
 		this._notifySessionProgress();
 	}
 
-	private _applyLateWriteOutcome(work: PersistenceWork, outcome: PersistenceCallOutcome): void {
+	private _applyLateWriteOutcome(
+		{ work, followers }: StalledWrite,
+		outcome: PersistenceCallOutcome
+	): void {
 		switch (outcome.kind) {
 			case 'fulfilled':
-				this._queue.acknowledgeSuccess(work);
+				this._acknowledgeSaved(work, followers);
 				break;
 			case 'rejected':
 				this._queue.replaceFailureCause(work, outcome.reason);

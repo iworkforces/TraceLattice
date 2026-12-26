@@ -12,7 +12,7 @@ export interface PersistenceBackend {
 	 * saves them one at a time when it does not. Implement it when a save costs much more than the
 	 * thoughts in it, like the File backend, which writes its whole file every time. The result must
 	 * be what single saves in this order leave behind. The call may only reject when it stored none
-	 * of the thoughts, because they are then sent again one by one.
+	 * of the thoughts, because they are then sent again, the first one alone.
 	 */
 	saveThoughtsForSession?(sessionId: SessionId, thoughts: readonly ThoughtData[]): Promise<void>;
 	/**

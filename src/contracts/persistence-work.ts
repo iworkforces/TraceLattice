@@ -66,6 +66,9 @@ export type PersistenceWork =
 			readonly snapshot: readonly Summary[];
 	  };
 
+/** One ordinary thought, which a backend may save together with others of its session. */
+export type ThoughtWork = Extract<PersistenceWork, { readonly kind: 'thought' }>;
+
 /**
  * Terminal failure for one accepted persistence unit.
  *

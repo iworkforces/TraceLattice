@@ -488,10 +488,10 @@ describe('PersistenceBuffer bounded attributable retries', () => {
 		const work = queue.enqueueThought(TEST_SESSION_ID, createTestThought({ thought_number: 1 }));
 
 		// When
-		const outcome = await writer.write(work);
+		const { failure } = await writer.write(work);
 
 		// Then
-		expect(outcome).toBe(true);
+		expect(failure).toBeUndefined();
 		expect(retryDelays).toEqual([0]);
 		expect(persistence.thoughtWrites.map((write) => write.thought.thought_number)).toEqual([1, 1]);
 	});

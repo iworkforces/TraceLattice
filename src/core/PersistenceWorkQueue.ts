@@ -11,6 +11,7 @@ import type {
 	PersistenceWork,
 	PersistenceWorkFailure,
 	PersistenceWorkToken,
+	ThoughtWork,
 } from '../contracts/persistence-work.js';
 import type { BranchId, SessionId, ThoughtId } from '../contracts/ids.js';
 import { assertNever } from '../utils.js';
@@ -45,6 +46,9 @@ const BACKGROUND_RETRY_DISABLED: PersistenceRetrySchedule = Object.freeze({
 
 type WorkKind = PersistenceWork['kind'];
 type WorkOf<K extends WorkKind> = Extract<PersistenceWork, { readonly kind: K }>;
+
+/** One call saves at most 500 thoughts, because the backend stores or refuses them as a whole. */
+const MAX_FOLLOWERS = 499;
 
 type RetainedFailure = {
 	readonly failure: PersistenceWorkFailure;
@@ -400,6 +404,29 @@ export class PersistenceWorkQueue {
 		entry.rearmed = false;
 		if (sessionId === undefined) this._passOverReady();
 		return entry.work;
+	}
+
+	/**
+	 * Lists the thoughts that may be saved in one call with `work`: those its session accepted
+	 * directly after it, at most {@link MAX_FOLLOWERS}. There are none unless `work` is a thought, or
+	 * while the session holds a retained failure.
+	 *
+	 * This selects nothing. The followers stay queued as they are until one call saves them and each
+	 * is acknowledged, so a call that fails leaves nothing to undo.
+	 *
+	 * @param work - Work that {@link nextEligibleWork} selected.
+	 * @returns The followers in accepted order.
+	 */
+	public followersOf(work: PersistenceWork): readonly ThoughtWork[] {
+		const followers: ThoughtWork[] = [];
+		const session = this._sessions.get(work.sessionId);
+		const entry = this._currentEntry(work);
+		if (work.kind !== 'thought' || !session || !entry || session.failed.size > 0) return followers;
+		for (const { work: next } of session.fresh.after(entry)) {
+			if (next.kind !== 'thought' || followers.length === MAX_FOLLOWERS) break;
+			followers.push(next);
+		}
+		return followers;
 	}
 
 	/**

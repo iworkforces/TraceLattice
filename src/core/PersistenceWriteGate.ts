@@ -6,7 +6,7 @@
  */
 
 import type { SessionId } from '../contracts/ids.js';
-import type { PersistenceWork } from '../contracts/persistence-work.js';
+import type { PersistenceWork, ThoughtWork } from '../contracts/persistence-work.js';
 import type {
 	PersistenceTimedOutCall,
 	PersistenceWriteTimeoutError,
@@ -21,6 +21,8 @@ export type StalledCall =
 	| {
 			readonly kind: 'work';
 			readonly work: PersistenceWork;
+			/** Thoughts that the call saves together with `work`. */
+			readonly followers: readonly ThoughtWork[];
 			readonly error: PersistenceWriteTimeoutError;
 	  }
 	| {
@@ -28,6 +30,9 @@ export type StalledCall =
 			readonly call: ClearCall;
 			readonly error: PersistenceWriteTimeoutError;
 	  };
+
+/** A stalled write. */
+export type StalledWrite = Extract<StalledCall, { readonly kind: 'work' }>;
 
 /** @returns The clear identity when `error` reports a timed-out reset clear. */
 export function timedOutClearCall(error: PersistenceWriteTimeoutError): ClearCall | undefined {

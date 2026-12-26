@@ -58,4 +58,11 @@ export class LinkedSet<T> implements Iterable<T> {
 	public *[Symbol.iterator](): Iterator<T> {
 		for (let link = this._first; link !== undefined; link = link.next) yield link.value;
 	}
+
+	/** Reads the values that were added after `value`; none when the set does not contain it. */
+	public *after(value: T): Generator<T> {
+		for (let link = this._links.get(value)?.next; link !== undefined; link = link.next) {
+			yield link.value;
+		}
+	}
 }

@@ -25,6 +25,15 @@ describe('LinkedSet', () => {
 		expect([...set]).toEqual([...left, 'd']);
 	});
 
+	it('reads on after a value it contains', () => {
+		const set = new LinkedSet<string>();
+		for (const value of ['a', 'b', 'c']) set.add(value);
+
+		expect([...set.after('a')]).toEqual(['b', 'c']);
+		expect([...set.after('c')]).toEqual([]);
+		expect([...set.after('other')]).toEqual([]);
+	});
+
 	it('starts over after its only value is removed', () => {
 		const set = new LinkedSet<string>();
 		set.add('a');

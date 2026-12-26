@@ -5,7 +5,11 @@
  */
 
 import type { PersistenceBackend } from '../contracts/PersistenceBackend.js';
-import type { PersistenceWork, PersistenceWorkFailure } from '../contracts/persistence-work.js';
+import type {
+	PersistenceWork,
+	PersistenceWorkFailure,
+	ThoughtWork,
+} from '../contracts/persistence-work.js';
 import { assertNever, MAX_TIMER_DELAY_MS } from '../utils.js';
 import { callWithinDeadline, type PersistenceCallOutcome } from './PersistenceCallDeadline.js';
 import { PersistenceWriteTimeoutError } from './PersistenceBufferErrors.js';
@@ -37,17 +41,36 @@ export type PersistenceWriterConfig = {
 	 */
 	readonly waitForRetry?: (work: PersistenceWork, delay: Promise<void>) => Promise<void>;
 	/**
-	 * Consulted after each retry wait, never before the first attempt. On `true` the retry is
-	 * dispatched in the same synchronous step as the answer, so nothing runs between the decision
-	 * and the backend call. `false` ends the write without another dispatch: the failure keeps the
-	 * attempts made and the cause of the last real attempt. A promise makes the writer wait and ask
-	 * again. `undefined` admits every retry without an extra await.
+	 * Lists the queued thoughts that the first call for `work` may save as well. Asked in the step
+	 * that makes the call, and only if the backend has `saveThoughtsForSession`.
+	 */
+	readonly followersOf?: (work: PersistenceWork) => readonly ThoughtWork[];
+	/** Told of a refused call that carried followers; the write goes on alone afterwards. */
+	readonly onBatchRefused?: (
+		work: PersistenceWork,
+		followers: readonly ThoughtWork[],
+		reason: unknown
+	) => void;
+	/**
+	 * Consulted after each retry wait and after a refused call with followers, never before the first
+	 * call. On `true` the retry is dispatched in the same synchronous step as the answer, so nothing
+	 * runs between the decision and the backend call. `false` ends the write without another dispatch:
+	 * the failure keeps the attempts made and the cause of the last call. A promise makes the writer
+	 * wait and ask again. `undefined` admits every retry without an extra await.
 	 */
 	readonly admitRetry?: (work: PersistenceWork) => PersistenceRetryAdmission;
 };
 
-/** Allocation-free success sentinel or an attributable terminal failure. */
-export type PersistenceWriteResult = true | PersistenceWorkFailure;
+/** What became of one write. */
+export type PersistenceWriteResult = {
+	/** Terminal failure of the write; missing when it was written. */
+	readonly failure?: PersistenceWorkFailure;
+	/**
+	 * Thoughts that the last call carried as well. They were written together with the write. After a
+	 * timeout they share the late outcome of that call.
+	 */
+	readonly followers: readonly ThoughtWork[];
+};
 
 type AttemptOutcome =
 	| PersistenceCallOutcome
@@ -74,11 +97,14 @@ function defaultDelay(milliseconds: number): Promise<void> {
  * synchronous step as the admission; a refused retry ends the write as a failure of the attempts
  * already made.
  *
+ * With `followersOf`, the first call for a thought saves the thoughts queued behind it as well, if
+ * the backend can.
+ *
  * @example
  * ```ts
  * const writer = new PersistenceWriter({ persistence, maxRetries: 0 });
- * const result = await writer.write(work);
- * if (result !== true) failures.push(result);
+ * const { failure } = await writer.write(work);
+ * if (failure !== undefined) failures.push(failure);
  * ```
  */
 export class PersistenceWriter {
@@ -89,6 +115,8 @@ export class PersistenceWriter {
 	private readonly _writeTimeout: number | undefined;
 	private readonly _waitForRetry: PersistenceWriterConfig['waitForRetry'];
 	private readonly _admitRetry: PersistenceWriterConfig['admitRetry'];
+	private readonly _followersOf: PersistenceWriterConfig['followersOf'];
+	private readonly _onBatchRefused: PersistenceWriterConfig['onBatchRefused'];
 
 	/**
 	 * Creates a bounded writer.
@@ -113,59 +141,82 @@ export class PersistenceWriter {
 		this._writeTimeout = timeout;
 		this._waitForRetry = config.waitForRetry;
 		this._admitRetry = config.admitRetry;
+		this._followersOf = config.followersOf;
+		this._onBatchRefused = config.onBatchRefused;
 	}
 
 	/**
 	 * Writes one item once initially and at most `maxRetries` additional times.
 	 *
+	 * The first call also carries the followers of the item, if there are any and the backend can
+	 * save several thoughts at once. A backend that refuses such a call has stored nothing. The item
+	 * then goes on alone, without a delay and with all of its attempts, and its followers stay with
+	 * the caller.
+	 *
 	 * @param work - Sealed persistence item selected by the coordinator.
-	 * @returns `true` on success, or the exact attributable failure after exhaustion.
+	 * @returns The followers of the last call, and the failure of the item if it was not written.
 	 */
 	public async write(work: PersistenceWork): Promise<PersistenceWriteResult> {
 		const admitRetry = this._admitRetry;
+		let followers = this._followersOfFirstCall(work);
+		let called = false;
+		/** Calls that carried the item alone. */
+		let attempts = 0;
 		let finalCause: unknown;
 
-		for (let attemptIndex = 0; attemptIndex <= this._maxRetries; attemptIndex++) {
-			if (attemptIndex > 0) {
-				const delay = this._delay(this._retryDelay(attemptIndex - 1));
+		while (attempts <= this._maxRetries) {
+			if (attempts > 0) {
+				const delay = this._delay(this._retryDelay(attempts - 1));
 				await (this._waitForRetry?.(work, delay) ?? delay);
-				if (admitRetry !== undefined) {
-					// No await may sit between a `true` answer and the dispatch below.
-					let admission = admitRetry(work);
-					while (typeof admission !== 'boolean') {
-						await admission;
-						admission = admitRetry(work);
-					}
-					if (!admission) return createWorkFailure(work, attemptIndex, finalCause);
+			}
+			if (called && admitRetry !== undefined) {
+				// No await may sit between a `true` answer and the dispatch below.
+				let admission = admitRetry(work);
+				while (typeof admission !== 'boolean') {
+					await admission;
+					admission = admitRetry(work);
 				}
+				if (!admission) return this._failed(work, Math.max(attempts, 1), finalCause);
 			}
 
+			const carried = followers;
+			followers = [];
+			called = true;
 			const timeoutMs = this._writeTimeout;
 			if (timeoutMs === undefined) {
 				try {
-					await this._dispatch(work);
-					return true;
+					await this._dispatch(work, carried);
+					return { followers: carried };
 				} catch (cause) {
 					finalCause = cause;
 				}
-				continue;
+			} else {
+				const outcome = await this._attemptWithinDeadline(work, carried, timeoutMs);
+				if (outcome.kind === 'fulfilled') return { followers: carried };
+				if (outcome.kind === 'timedOut') {
+					return this._failed(work, attempts + 1, outcome.error, carried);
+				}
+				finalCause = outcome.reason;
 			}
-
-			const outcome = await this._attemptWithinDeadline(work, timeoutMs);
-			switch (outcome.kind) {
-				case 'fulfilled':
-					return true;
-				case 'rejected':
-					finalCause = outcome.reason;
-					break;
-				case 'timedOut':
-					return createWorkFailure(work, attemptIndex + 1, outcome.error);
-				default:
-					return assertNever(outcome);
-			}
+			if (carried.length === 0) attempts += 1;
+			else this._onBatchRefused?.(work, carried, finalCause);
 		}
 
-		return createWorkFailure(work, this._maxRetries + 1, finalCause);
+		return this._failed(work, attempts, finalCause);
+	}
+
+	private _followersOfFirstCall(work: PersistenceWork): readonly ThoughtWork[] {
+		if (this._persistence.saveThoughtsForSession === undefined) return [];
+		return this._followersOf?.(work) ?? [];
+	}
+
+	private _failed(
+		work: PersistenceWork,
+		attempts: number,
+		cause: unknown,
+		followers: readonly ThoughtWork[] = []
+	): PersistenceWriteResult {
+		return { followers, failure: createWorkFailure(work, attempts, cause) };
 	}
 
 	private _retryDelay(retryIndex: number): number {
@@ -174,9 +225,10 @@ export class PersistenceWriter {
 
 	private async _attemptWithinDeadline(
 		work: PersistenceWork,
+		followers: readonly ThoughtWork[],
 		timeoutMs: number
 	): Promise<AttemptOutcome> {
-		const outcome = await callWithinDeadline(() => this._dispatch(work), timeoutMs);
+		const outcome = await callWithinDeadline(() => this._dispatch(work, followers), timeoutMs);
 		if (outcome.kind !== 'timedOut') return outcome;
 		const call = {
 			kind: 'work',
@@ -190,9 +242,13 @@ export class PersistenceWriter {
 		};
 	}
 
-	private async _dispatch(work: PersistenceWork): Promise<void> {
+	private async _dispatch(work: PersistenceWork, followers: readonly ThoughtWork[]): Promise<void> {
 		switch (work.kind) {
 			case 'thought':
+				if (followers.length > 0 && this._persistence.saveThoughtsForSession !== undefined) {
+					const thoughts = [work, ...followers].map(({ thought }) => thought);
+					return this._persistence.saveThoughtsForSession(work.sessionId, thoughts);
+				}
 				return this._persistence.saveThoughtForSession(work.sessionId, work.thought);
 			case 'backtrack':
 				return this._persistence.saveBacktrackForSession(
