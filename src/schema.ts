@@ -150,6 +150,20 @@ You should:
 23. Use reset_state: true when starting a completely new analysis to avoid statistical contamination from previous chains`;
 
 /**
+ * Any finite number. JSON text such as `1e999` parses to `Infinity`, which JSON cannot write
+ * back, so a stored thought would no longer restore. The bounds stand in for `v.finite()`: that
+ * action has no JSON Schema conversion, and one use of it makes `tools/list` fail.
+ */
+const FiniteNumberSchema = v.pipe(
+	v.number(),
+	v.minValue(-Number.MAX_VALUE),
+	v.maxValue(Number.MAX_VALUE)
+);
+
+/** A finite thought number or thought count; fractions are accepted. */
+const ThoughtNumberSchema = v.pipe(v.number(), v.minValue(1), v.maxValue(Number.MAX_VALUE));
+
+/**
  * Valibot schema for validating tool recommendation objects.
  *
  * Validates that a tool recommendation has:
@@ -183,11 +197,11 @@ export const ToolRecommendationSchema = v.object({
 	),
 	rationale: v.pipe(v.string(), v.maxLength(2000), v.description('Why this tool is recommended')),
 	priority: v.optional(
-		v.pipe(v.number(), v.description('Order in the recommendation sequence (default: 999)'))
+		v.pipe(FiniteNumberSchema, v.description('Order in the recommendation sequence (default: 999)'))
 	),
 	suggested_inputs: v.optional(
 		v.pipe(
-			v.record(v.string(), v.union([v.string(), v.number(), v.boolean(), v.null()])),
+			v.record(v.string(), v.union([v.string(), FiniteNumberSchema, v.boolean(), v.null()])),
 			v.description('Optional suggested parameters (flat key-value pairs only)')
 		)
 	),
@@ -240,7 +254,7 @@ export const SkillRecommendationSchema = v.object({
 		)
 	),
 	priority: v.optional(
-		v.pipe(v.number(), v.description('Order in the recommendation sequence (default: 999)'))
+		v.pipe(FiniteNumberSchema, v.description('Order in the recommendation sequence (default: 999)'))
 	),
 	alternatives: v.optional(
 		v.pipe(v.array(v.string()), v.description('Alternative skills that could be used'))
@@ -345,11 +359,11 @@ export const PartialToolRecommendationSchema = v.object({
 		)
 	),
 	priority: v.optional(
-		v.pipe(v.number(), v.description('Order in the recommendation sequence (default: 999)'))
+		v.pipe(FiniteNumberSchema, v.description('Order in the recommendation sequence (default: 999)'))
 	),
 	suggested_inputs: v.optional(
 		v.pipe(
-			v.record(v.string(), v.union([v.string(), v.number(), v.boolean(), v.null()])),
+			v.record(v.string(), v.union([v.string(), FiniteNumberSchema, v.boolean(), v.null()])),
 			v.description('Optional suggested parameters (flat key-value pairs only)')
 		)
 	),
@@ -427,6 +441,7 @@ export const PartialStepRecommendationSchema = v.object({
  * **Validation Rules:**
  * - `thought_number` must be >= 1
  * - `total_thoughts` must be >= 1
+ * - every number must be finite
  * - `branch_id` must be 1-50 characters, alphanumeric/hyphens/underscores only
  * - `confidence` values must be between 0 and 1
  * - `thought_type` must be one of: regular, hypothesis, verification, critique, synthesis, meta
@@ -486,20 +501,16 @@ export const SequentialThinkingSchema = v.object({
 			)
 		)
 	),
-	thought_number: v.pipe(v.number(), v.minValue(1), v.description('Current thought number')),
-	total_thoughts: v.pipe(
-		v.number(),
-		v.minValue(1),
-		v.description('Estimated total thoughts needed')
-	),
+	thought_number: v.pipe(ThoughtNumberSchema, v.description('Current thought number')),
+	total_thoughts: v.pipe(ThoughtNumberSchema, v.description('Estimated total thoughts needed')),
 	is_revision: v.optional(
 		v.pipe(v.boolean(), v.description('Whether this revises previous thinking'))
 	),
 	revises_thought: v.optional(
-		v.pipe(v.number(), v.minValue(1), v.description('Which thought is being reconsidered'))
+		v.pipe(ThoughtNumberSchema, v.description('Which thought is being reconsidered'))
 	),
 	branch_from_thought: v.optional(
-		v.pipe(v.number(), v.minValue(1), v.description('Branching point thought number'))
+		v.pipe(ThoughtNumberSchema, v.description('Branching point thought number'))
 	),
 	branch_id: v.optional(
 		v.pipe(
@@ -580,8 +591,7 @@ export const SequentialThinkingSchema = v.object({
 	),
 	verification_target: v.optional(
 		v.pipe(
-			v.number(),
-			v.minValue(1),
+			ThoughtNumberSchema,
 			v.description(
 				'Uniquely retained thought number being verified or critiqued; ambiguous numeric targets fail even though branch/revision number reuse is legal'
 			)
@@ -594,14 +604,11 @@ export const SequentialThinkingSchema = v.object({
 		)
 	),
 	synthesis_sources: v.optional(
-		v.pipe(
-			v.array(v.pipe(v.number(), v.minValue(1))),
-			v.description('Thought numbers being synthesized')
-		)
+		v.pipe(v.array(ThoughtNumberSchema), v.description('Thought numbers being synthesized'))
 	),
 	merge_from_thoughts: v.optional(
 		v.pipe(
-			v.array(v.pipe(v.number(), v.minValue(1))),
+			v.array(ThoughtNumberSchema),
 			v.description('Thought numbers from other branches being merged (DAG)')
 		)
 	),

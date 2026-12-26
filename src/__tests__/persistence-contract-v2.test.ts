@@ -3,11 +3,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { asBranchId, asSessionId } from '../contracts/ids.js';
+import { createServer } from '../lib.js';
 import { FilePersistence } from '../persistence/FilePersistence.js';
 import { nodeFileWriterOperations } from '../persistence/FileWriter.js';
 import { MemoryPersistence } from '../persistence/MemoryPersistence.js';
 import { parseFileSnapshotV2 } from '../persistence/FileSnapshotV2.js';
 import { parseThoughtData } from '../persistence/PersistenceCodec.js';
+import { ServerConfig } from '../ServerConfig.js';
 import { createTestThought } from './helpers/factories.js';
 
 const SNAPSHOT_SOURCE_PATH = '/data/snapshot.json';
@@ -788,4 +790,57 @@ describe('File v2 compatibility boundary', () => {
 		expect(await backend.listSessions()).toEqual([TEST_SESSION_ID]);
 		expect(asSessionId('named')).not.toBe(TEST_SESSION_ID);
 	});
+});
+
+describe('non-finite numbers and storage', () => {
+	it.each(['file', 'sqlite'] as const)(
+		'refuses an infinite number before the %s backend sees it',
+		async (backend) => {
+			// Given
+			const dataDir = await mkdtemp(join(tmpdir(), 'tracelattice-non-finite-'));
+			const options = backend === 'file' ? { dataDir } : { dbPath: join(dataDir, 'history.db') };
+			const open = () =>
+				createServer({
+					autoDiscover: false,
+					config: new ServerConfig({ persistence: { enabled: true, backend, options } }),
+				});
+			const input = createTestThought({ id: 'first', thought_number: 1.5 });
+			let server = await open();
+
+			try {
+				// When
+				const rejected = await server.processThought({
+					...input,
+					id: 'infinite',
+					branch_id: 'infinite',
+					...JSON.parse('{"branch_from_thought":1e999}'),
+				});
+
+				// Then
+				expect(rejected.isError).toBe(true);
+				expect(rejected.content[0]?.text).toContain('branch_from_thought');
+				expect(server.history.getHistory(TEST_SESSION_ID)).toEqual([]);
+				expect(server.history.getBranchIds(TEST_SESSION_ID)).toEqual([]);
+
+				const priority = JSON.parse('-3.5');
+				const step = {
+					step_description: 'step',
+					expected_outcome: 'done',
+					recommended_tools: [{ tool_name: 'Read', confidence: 1, rationale: 'reads', priority }],
+				};
+				const accepted = await server.processThought({ ...input, current_step: step });
+				expect(accepted.isError).toBeUndefined();
+				await server.history.drainSession(TEST_SESSION_ID);
+				await server.stop();
+
+				server = await open();
+				expect(server.history.getHistory(TEST_SESSION_ID)).toMatchObject([
+					{ id: 'first', thought_number: 1.5, current_step: step },
+				]);
+			} finally {
+				await server.stop();
+				await rm(dataDir, { recursive: true, force: true });
+			}
+		}
+	);
 });
