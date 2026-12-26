@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type {
 	PersistedBranchRecord,
 	PersistedSessionRecord,
@@ -16,6 +16,7 @@ import {
 } from '../../contracts/ids.js';
 import { runWithContext } from '../../context/RequestContext.js';
 import { HistoryManager } from '../../core/HistoryManager.js';
+import { SessionLifecycleCoordinator } from '../../core/SessionLifecycleCoordinator.js';
 import { SessionLock } from '../../core/SessionLock.js';
 import { ThoughtEvaluator } from '../../core/ThoughtEvaluator.js';
 import { ThoughtFormatter } from '../../core/ThoughtFormatter.js';
@@ -87,6 +88,7 @@ function manager(
 		readonly maxHistorySize?: number;
 		readonly maxBranchSize?: number;
 		readonly maxBranches?: number;
+		readonly lifecycleCoordinator?: SessionLifecycleCoordinator;
 	} = {}
 ): HistoryManager {
 	const value = new HistoryManager({
@@ -572,6 +574,57 @@ describe('Task 10 partitioned startup restore', () => {
 		).toEqual([`save-branch:${sessionId}:${retained}`, `delete-branch:${sessionId}:${excluded}`]);
 		expect(await persistence.loadBranchForSession(sessionId, retained)).toEqual([]);
 		expect(await persistence.loadBranchForSession(sessionId, excluded)).toBeUndefined();
+	});
+
+	it('flushes healthy sessions next to a quarantined one that is over its branch limit', async () => {
+		// Given
+		const quarantined = asSessionId('a-quarantined');
+		const restored = asSessionId('b-restored');
+		const fresh = asSessionId('c-fresh');
+		const branchA = asBranchId('a');
+		const branchB = asBranchId('b');
+		const persistence = new RecordingPersistence();
+		for (const sessionId of [quarantined, restored]) {
+			for (const [index, branchId] of [branchA, branchB].entries()) {
+				await persistence.saveBranchForSession(sessionId, branchId, [
+					thought(sessionId, index + 1, { branch_id: branchId }),
+				]);
+			}
+		}
+		const lifecycleCoordinator = new SessionLifecycleCoordinator();
+		const history = manager(persistence, { maxBranches: 1, lifecycleCoordinator });
+		await history.loadFromPersistence();
+		const clear = vi
+			.spyOn(persistence, 'clearSession')
+			.mockRejectedValueOnce(new Error('clear failed once'));
+		await expect(history.resetSession(quarantined)).rejects.toThrow('clear failed once');
+		history.addThought(thought(fresh, 1));
+		persistence.calls.length = 0;
+
+		// When
+		const flushed = history._flushBuffer();
+
+		// Then
+		await expect(flushed).rejects.toMatchObject({
+			code: 'PERSISTENCE_SESSION_ADMISSION_CLOSED',
+			sessionId: quarantined,
+		});
+		expect(persistence.calls.toSorted()).toEqual([
+			`delete-branch:${restored}:${branchA}`,
+			`save-branch:${restored}:${branchB}`,
+			`save-thought:${fresh}`,
+		]);
+		expect(lifecycleCoordinator.phaseFor(quarantined)).toBe('reset_failed');
+
+		// A later flush sends nothing twice and still reports the quarantined session.
+		persistence.calls.length = 0;
+		await expect(history._flushBuffer()).rejects.toMatchObject({ sessionId: quarantined });
+		expect(persistence.calls).toEqual([]);
+
+		// Only a successful reset lifts the quarantine, and it leaves nothing to reconcile.
+		await history.resetSession(quarantined);
+		expect(clear).toHaveBeenCalledTimes(2);
+		await expect(history._flushBuffer()).resolves.toBeUndefined();
 	});
 
 	it('drops a restored edge with a missing source without mutating persistence', async () => {

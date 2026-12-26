@@ -17,6 +17,7 @@ import { asSessionId, type BranchId, type SessionId, type ThoughtId } from '../c
 import type { ISummaryStore } from '../contracts/summary.js';
 import {
 	ERROR_CODES,
+	getErrorMessage,
 	InvalidBacktrackError,
 	MaxSessionsReachedError,
 	SequentialThinkingError,
@@ -253,8 +254,10 @@ export class HistoryManager implements IHistoryManager {
 
 	/** @internal Public for test coupling. */
 	public _flushBuffer(): Promise<void> {
-		this._stageAllRestoreBranchReconciliation();
-		return this._persistenceBuffer?.flush() ?? Promise.resolve();
+		const stagingFailures = this._stageAllRestoreBranchReconciliation();
+		const flushed = this._persistenceBuffer?.flush() ?? Promise.resolve();
+		if (stagingFailures.length === 0) return flushed;
+		return this._rejectAfterSaving(stagingFailures, flushed);
 	}
 
 	/**
@@ -700,10 +703,37 @@ export class HistoryManager implements IHistoryManager {
 		}
 	}
 
-	private _stageAllRestoreBranchReconciliation(): void {
+	/**
+	 * Stages restore-branch reconciliation session by session. A session that refuses staging,
+	 * such as a quarantined one, does not keep the others from being saved.
+	 *
+	 * @returns The staging failures; the caller rejects with them once the others are saved.
+	 */
+	private _stageAllRestoreBranchReconciliation(): readonly unknown[] {
+		const failures: unknown[] = [];
 		for (const [sessionId, session] of this._sessions) {
-			this._stageRestoreBranchReconciliation(sessionId, session);
+			try {
+				this._stageRestoreBranchReconciliation(sessionId, session);
+			} catch (error) {
+				failures.push(error);
+			}
 		}
+		return failures;
+	}
+
+	/** Awaits `saved`, then rejects with the only failure or an `AggregateError` of all of them. */
+	private async _rejectAfterSaving(
+		stagingFailures: readonly unknown[],
+		saved: Promise<void>
+	): Promise<void> {
+		const failures = [...stagingFailures];
+		try {
+			await saved;
+		} catch (error) {
+			failures.push(error);
+		}
+		if (failures.length === 1) throw failures[0];
+		throw new AggregateError(failures, failures.map(getErrorMessage).join('; '));
 	}
 
 	private _stageRestoreBranchReconciliation(sessionId: SessionId, session: SessionState): void {
@@ -1083,15 +1113,18 @@ export class HistoryManager implements IHistoryManager {
 
 	/**
 	 * Stops timers, stages restore-branch reconciliation, then seals the persistence buffer and
-	 * drains it while the caller owns global shutdown.
+	 * drains it while the caller owns global shutdown. Rejects at the end with every failure, so a
+	 * session that refuses staging does not cost the others their accepted thoughts.
 	 *
 	 * @param flushTimeoutMs - Optional bound for the drain; omitted, the drain is unbounded.
 	 */
 	public async shutdownWithinLifecycle(flushTimeoutMs?: number): Promise<void> {
 		this._stopFlushTimer();
 		this._sessionManager.stopCleanupTimer();
-		this._stageAllRestoreBranchReconciliation();
-		await this._persistenceBuffer?.closeForShutdown(flushTimeoutMs);
+		const stagingFailures = this._stageAllRestoreBranchReconciliation();
+		const drained = this._persistenceBuffer?.closeForShutdown(flushTimeoutMs) ?? Promise.resolve();
+		if (stagingFailures.length === 0) await drained;
+		else await this._rejectAfterSaving(stagingFailures, drained);
 	}
 
 	/** Clears non-durable state after every shutdown resource has closed successfully. */

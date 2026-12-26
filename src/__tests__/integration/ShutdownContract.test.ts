@@ -2,8 +2,19 @@ import { existsSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { PersistenceBackend } from '../../contracts/PersistenceBackend.js';
+import { asBranchId, asSessionId, type BranchId, type SessionId } from '../../contracts/ids.js';
+import type { ThoughtData } from '../../core/thought.js';
+import {
+	createServer as createTraceServer,
+	type ToolAwareSequentialThinkingServer,
+} from '../../lib.js';
+import { StructuredLogger } from '../../logger/StructuredLogger.js';
 import { FILE_WRITER_LOCK_NAME } from '../../persistence/FileWriter.js';
+import { MemoryPersistence } from '../../persistence/MemoryPersistence.js';
+import { ServerConfig } from '../../ServerConfig.js';
+import { createTestThought } from '../helpers/factories.js';
 import { INITIALIZE_PARAMS } from './ProtocolHarness.js';
 import {
 	cleanupShutdownFixtures,
@@ -17,6 +28,13 @@ import {
 	stopChild,
 	withDeadline,
 } from './ShutdownContractHarness.js';
+
+/** Backend the in-process servers of this file own; the CLI fixtures run in their own process. */
+const ownedBackend = vi.hoisted(() => ({ current: null as PersistenceBackend | null }));
+
+vi.mock('../../persistence/PersistenceFactory.js', () => ({
+	createPersistenceBackend: async () => ownedBackend.current,
+}));
 
 afterEach(async () => {
 	await cleanupShutdownFixtures();
@@ -72,7 +90,8 @@ async function reloadRaceHistory(
 			if (typeof thought !== 'object' || thought === null || !('thought' in thought)) {
 				throw new TypeError('reloaded thought is invalid');
 			}
-			if (typeof thought.thought !== 'string') throw new TypeError('reloaded thought text is invalid');
+			if (typeof thought.thought !== 'string')
+				throw new TypeError('reloaded thought text is invalid');
 			return { thought: thought.thought };
 		});
 	} finally {
@@ -391,9 +410,14 @@ describe('admitted thought versus global reset and shutdown', () => {
 			expect(await running.nextEvent()).toEqual({ event: 'clear-started' });
 			await running.send('release-clear');
 			expect(await running.nextEvent()).toEqual({
-				event: 'reset-first-final', phase: 'open', liveThoughts: 0,
-				outcomes: 0, sameStopPromise: true, responseFinishes: 1,
-				unhandledRejections: [], uncaughtExceptions: [],
+				event: 'reset-first-final',
+				phase: 'open',
+				liveThoughts: 0,
+				outcomes: 0,
+				sameStopPromise: true,
+				responseFinishes: 1,
+				unhandledRejections: [],
+				uncaughtExceptions: [],
 			});
 			expect(await running.exited).toEqual({ code: 0, signal: null });
 			expect(running.stdout()).toBe('');
@@ -407,21 +431,31 @@ describe('admitted thought versus global reset and shutdown', () => {
 		const { running, dataDir } = await startAdmittedRace('shutdown-first');
 		try {
 			await running.send('begin-claim');
-			expect(await running.nextEvent()).toEqual({ event: 'shutdown-claimed', phase: 'shutting_down' });
+			expect(await running.nextEvent()).toEqual({
+				event: 'shutdown-claimed',
+				phase: 'shutting_down',
+			});
 			await running.send('attempt-reset');
 			expect(await running.nextEvent()).toEqual({
-				event: 'reset-rejected', phase: 'shutting_down', error: 'SessionLifecycleClosedError',
+				event: 'reset-rejected',
+				phase: 'shutting_down',
+				error: 'SessionLifecycleClosedError',
 			});
 			await running.send('release-work');
 			expect(await running.nextEvent()).toEqual({ event: 'work-acknowledged' });
 			expect(await running.nextEvent()).toEqual({
-				event: 'shutdown-first-final', phase: 'stopped',
-				responseFinishes: 1, unhandledRejections: [], uncaughtExceptions: [],
+				event: 'shutdown-first-final',
+				phase: 'stopped',
+				responseFinishes: 1,
+				unhandledRejections: [],
+				uncaughtExceptions: [],
 			});
 			expect(await running.exited).toEqual({ code: 0, signal: null });
 			expect(running.stdout()).toBe('');
-			expect((await reloadRaceHistory(dataDir)).map((thought) => thought.thought))
-				.toEqual(['durable race seed', 'admitted race thought']);
+			expect((await reloadRaceHistory(dataDir)).map((thought) => thought.thought)).toEqual([
+				'durable race seed',
+				'admitted race thought',
+			]);
 		} finally {
 			await stopChild(running);
 		}
@@ -437,20 +471,30 @@ describe('admitted thought versus global reset and shutdown', () => {
 			expect(await running.nextEvent()).toEqual({ event: 'clear-started' });
 			await running.send('release-clear');
 			expect(await running.nextEvent()).toEqual({
-				event: 'clear-failed', phase: 'reset_failed', error: 'controlled clear before mutation',
-				liveThoughts: 2, outcomes: 1, admissionRejected: true,
+				event: 'clear-failed',
+				phase: 'reset_failed',
+				error: 'controlled clear before mutation',
+				liveThoughts: 2,
+				outcomes: 1,
+				admissionRejected: true,
 			});
 			await running.send('begin-shutdown');
 			expect(await running.nextEvent()).toEqual({ event: 'transport-stopped' });
 			expect(await running.nextEvent()).toEqual({ event: 'server-stop-started' });
 			expect(await running.nextEvent()).toEqual({
-				event: 'clear-failure-final', phase: 'stopped', exits: [0], responseFinishes: 1,
-				unhandledRejections: [], uncaughtExceptions: [],
+				event: 'clear-failure-final',
+				phase: 'stopped',
+				exits: [0],
+				responseFinishes: 1,
+				unhandledRejections: [],
+				uncaughtExceptions: [],
 			});
 			expect(await running.exited).toEqual({ code: 0, signal: null });
 			expect(running.stdout()).toBe('');
-			expect((await reloadRaceHistory(dataDir)).map((thought) => thought.thought))
-				.toEqual(['durable race seed', 'admitted race thought']);
+			expect((await reloadRaceHistory(dataDir)).map((thought) => thought.thought)).toEqual([
+				'durable race seed',
+				'admitted race thought',
+			]);
 		} finally {
 			await stopChild(running);
 		}
@@ -491,4 +535,187 @@ describe('operation hung inside thought processing at shutdown', () => {
 		]);
 		expect(await reloadRaceHistory(dataDir, 'operation-hang-held')).toEqual([]);
 	}, 30_000);
+});
+
+describe('server stop with one quarantined session', () => {
+	const QUARANTINED = asSessionId('a-quarantined');
+	const HEALTHY_RESTORED = asSessionId('b-healthy-restored');
+	const HEALTHY_NEW = asSessionId('c-healthy-new');
+	const DROPPED = asBranchId('a-dropped');
+	const KEPT = asBranchId('b-kept');
+
+	/** In-memory storage that survives `close()` and records every mutation in call order. */
+	class RecordingBackend extends MemoryPersistence {
+		readonly calls: string[] = [];
+		readonly failingSaves = new Set<SessionId>();
+
+		override async saveThoughtForSession(sessionId: SessionId, value: ThoughtData): Promise<void> {
+			this.calls.push(`thought:${sessionId}`);
+			if (this.failingSaves.has(sessionId)) throw new Error(`save failed for ${sessionId}`);
+			await super.saveThoughtForSession(sessionId, value);
+		}
+
+		override async saveBranchForSession(
+			sessionId: SessionId,
+			branchId: BranchId,
+			values: readonly ThoughtData[]
+		): Promise<void> {
+			this.calls.push(`branch:${sessionId}:${branchId}`);
+			await super.saveBranchForSession(sessionId, branchId, values);
+		}
+
+		override async deleteBranchForSession(sessionId: SessionId, branchId: BranchId): Promise<void> {
+			this.calls.push(`delete:${sessionId}:${branchId}`);
+			await super.deleteBranchForSession(sessionId, branchId);
+		}
+
+		override async clearSession(sessionId: SessionId): Promise<void> {
+			throw new Error(`clear failed for ${sessionId}`);
+		}
+
+		override async close(): Promise<void> {
+			this.calls.push('close');
+		}
+	}
+
+	afterEach(() => {
+		ownedBackend.current = null;
+	});
+
+	async function startServer(
+		backend: RecordingBackend
+	): Promise<ToolAwareSequentialThinkingServer> {
+		ownedBackend.current = backend;
+		return await createTraceServer({
+			config: new ServerConfig({
+				maxBranches: 1,
+				persistenceBufferSize: 100,
+				persistenceFlushInterval: 60_000,
+				persistenceMaxRetries: 0,
+			}),
+			logger: new StructuredLogger({ level: 'error' }),
+			autoDiscover: false,
+			enableWatcher: false,
+		});
+	}
+
+	async function think(
+		server: ToolAwareSequentialThinkingServer,
+		sessionId: SessionId,
+		thoughtNumber: number
+	): Promise<void> {
+		const result = await server.processThought({
+			id: `${sessionId}-${thoughtNumber}`,
+			thought: `accepted ${thoughtNumber}`,
+			thought_number: thoughtNumber,
+			total_thoughts: 9,
+			next_thought_needed: true,
+			session_id: sessionId,
+		});
+		expect(result.isError).not.toBe(true);
+	}
+
+	/**
+	 * Restores two sessions that each hold one branch above `maxBranches`, quarantines the first
+	 * through a failed reset, then accepts thoughts of two healthy sessions without a flush.
+	 */
+	async function startWithQuarantine() {
+		const backend = new RecordingBackend();
+		for (const sessionId of [QUARANTINED, HEALTHY_RESTORED]) {
+			await backend.saveThoughtForSession(
+				sessionId,
+				createTestThought({ id: `${sessionId}-1`, session_id: sessionId })
+			);
+			for (const [index, branchId] of [DROPPED, KEPT].entries()) {
+				const branchThought = createTestThought({
+					id: `${sessionId}-${branchId}`,
+					session_id: sessionId,
+					thought_number: index + 2,
+					branch_id: branchId,
+				});
+				await backend.saveBranchForSession(sessionId, branchId, [branchThought]);
+			}
+		}
+		const server = await startServer(backend);
+		await expect(server.resetSession(QUARANTINED)).rejects.toThrow('clear failed');
+		await think(server, HEALTHY_RESTORED, 4);
+		await think(server, HEALTHY_NEW, 1);
+		await think(server, HEALTHY_NEW, 2);
+		backend.calls.length = 0;
+		return { backend, server };
+	}
+
+	async function stopFailures(
+		server: ToolAwareSequentialThinkingServer,
+		timeoutMs: number | undefined
+	): Promise<readonly unknown[]> {
+		const error = await withDeadline(
+			server.stop(timeoutMs).then(
+				() => undefined,
+				(reason: unknown) => reason
+			),
+			5_000,
+			'server stop'
+		);
+		expect(error).toBeInstanceOf(AggregateError);
+		return error instanceof AggregateError ? error.errors : [];
+	}
+
+	function ids(server: ToolAwareSequentialThinkingServer, sessionId: SessionId) {
+		return server.history.getHistory(sessionId).map((thought) => thought.id);
+	}
+
+	it.each([
+		{ name: 'without a budget', timeoutMs: undefined },
+		{ name: 'within a budget', timeoutMs: 3_000 },
+	])('saves every healthy session before the backend closes $name', async ({ timeoutMs }) => {
+		const { backend, server } = await startWithQuarantine();
+		const lifecycle = server.getContainer().resolve('sessionLifecycle');
+
+		const failures = await stopFailures(server, timeoutMs);
+
+		expect(failures).toEqual([
+			expect.objectContaining({
+				code: 'PERSISTENCE_SESSION_ADMISSION_CLOSED',
+				sessionId: QUARANTINED,
+			}),
+		]);
+		expect(lifecycle.phaseFor(QUARANTINED)).toBe('reset_failed');
+		expect(backend.calls.filter((call) => call.includes(QUARANTINED))).toEqual([]);
+		expect(backend.calls.at(-1)).toBe('close');
+		expect(backend.calls.slice(0, -1).sort()).toEqual([
+			`branch:${HEALTHY_RESTORED}:${KEPT}`,
+			`delete:${HEALTHY_RESTORED}:${DROPPED}`,
+			`thought:${HEALTHY_RESTORED}`,
+			`thought:${HEALTHY_NEW}`,
+			`thought:${HEALTHY_NEW}`,
+		]);
+
+		const restarted = await startServer(backend);
+		expect(ids(restarted, HEALTHY_RESTORED)).toEqual([
+			'b-healthy-restored-1',
+			'b-healthy-restored-4',
+		]);
+		expect(ids(restarted, HEALTHY_NEW)).toEqual(['c-healthy-new-1', 'c-healthy-new-2']);
+		expect(ids(restarted, QUARANTINED)).toEqual(['a-quarantined-1']);
+		await restarted.stop();
+	});
+
+	it('reports the staging failure together with a failed drain', async () => {
+		const { backend, server } = await startWithQuarantine();
+		backend.failingSaves.add(HEALTHY_NEW);
+
+		const failures = await stopFailures(server, undefined);
+
+		expect(failures).toEqual([
+			expect.objectContaining({
+				code: 'PERSISTENCE_SESSION_ADMISSION_CLOSED',
+				sessionId: QUARANTINED,
+			}),
+			expect.objectContaining({ code: 'PERSISTENCE_DRAIN' }),
+		]);
+		expect(backend.calls).toContain(`thought:${HEALTHY_RESTORED}`);
+		expect(backend.calls).toContain(`delete:${HEALTHY_RESTORED}:${DROPPED}`);
+		expect(backend.calls.at(-1)).toBe('close');
+	});
 });
