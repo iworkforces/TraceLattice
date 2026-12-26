@@ -198,7 +198,7 @@ describe('built CLI shutdown contract', () => {
 });
 
 /** Settings of a CLI that keeps accepted thoughts in memory until it drains at shutdown. */
-async function fileCliSettings() {
+async function fileCliSettings(bufferSize = 1000) {
 	const directory = await createTemporaryDirectory('tracelattice-cli-drain-');
 	const dataDir = join(directory, 'data');
 	const configPath = join(directory, 'config.json');
@@ -206,7 +206,7 @@ async function fileCliSettings() {
 		configPath,
 		JSON.stringify({
 			persistence: { enabled: true, backend: 'file', options: { dataDir } },
-			persistenceBufferSize: 1000,
+			persistenceBufferSize: bufferSize,
 			persistenceFlushInterval: 60_000,
 		})
 	);
@@ -221,8 +221,8 @@ const drainThought = (thought_number: number) => ({
 	total_thoughts: 2,
 });
 
-async function startStdioFileCli() {
-	const { dataDir, settings } = await fileCliSettings();
+async function startStdioFileCli({ bufferSize }: { readonly bufferSize?: number } = {}) {
+	const { dataDir, settings } = await fileCliSettings(bufferSize);
 	const running = spawnCli(settings);
 	await sendThought(running, 'first', drainThought(1));
 	return { running, dataDir };
@@ -262,7 +262,8 @@ async function startHttpFileCli(preload?: string) {
 async function expectDrained(
 	running: RunningProcess,
 	dataDir: string,
-	thoughts: readonly number[]
+	thoughts: readonly number[],
+	text = (thought: number): string => drainThought(thought).thought
 ): Promise<void> {
 	expect(await withDeadline(running.exited, 20_000, 'drained CLI exit')).toEqual({
 		code: 0,
@@ -270,7 +271,7 @@ async function expectDrained(
 	});
 	expect(existsSync(join(dataDir, FILE_WRITER_LOCK_NAME))).toBe(false);
 	expect(await reloadRaceHistory(dataDir, DRAIN_SESSION)).toEqual(
-		thoughts.map((thought) => ({ thought: `accepted thought ${thought}` }))
+		thoughts.map((thought) => ({ thought: text(thought) }))
 	);
 }
 
@@ -294,6 +295,23 @@ describe('built CLI whose terminal or client goes away', () => {
 
 		await expectDrained(running, dataDir, [1]);
 	});
+
+	it('stores a burst that is still queued when the client leaves', async () => {
+		const { running, dataDir } = await startStdioFileCli({ bufferSize: 10_000 });
+		const burst = Array.from({ length: 1_500 }, (_, index) => index + 1);
+		const text = (thought: number): string => `burst thought ${thought} ${'x'.repeat(1_500)}`;
+		for (const number of burst.slice(1)) {
+			writeThought(running, `burst-${number}`, { ...drainThought(number), thought: text(number) });
+		}
+		await withDeadline(running.waitForStdout('"id":"burst-1500"'), 60_000, 'answer to the burst');
+		expect(existsSync(join(dataDir, 'snapshot.json'))).toBe(false);
+
+		running.child.stdin.end();
+
+		await expectDrained(running, dataDir, burst, (thought) =>
+			thought === 1 ? drainThought(1).thought : text(thought)
+		);
+	}, 120_000);
 
 	it('drains stdio once an answer finds stdout closed', async () => {
 		const { running, dataDir } = await startStdioFileCli();
