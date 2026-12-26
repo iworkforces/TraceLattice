@@ -3,7 +3,7 @@ import { chmod, mkdir, mkdtemp, readdir, rm, symlink, writeFile } from 'node:fs/
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it } from 'vitest';
 
 type FixtureManifest = Record<string, unknown>;
 type FixtureCase = {
@@ -17,6 +17,8 @@ type ProcessResult = {
 	readonly stdout: string;
 	readonly stderr: string;
 };
+/** npm 11 prints an array of results, npm 12 an object keyed by package name. */
+type PackShape = 'array' | 'keyed';
 type VerifierOptions = {
 	readonly loader?: string;
 	readonly env?: NodeJS.ProcessEnv;
@@ -26,6 +28,34 @@ const verifier = fileURLToPath(new URL('../../../scripts/verify-packed-cli.mjs',
 const verifierModuleUrl = new URL('../../../scripts/verify-packed-cli.mjs', import.meta.url).href;
 const cleanupModuleUrl = new URL('../../../scripts/packed-cli-cleanup.mjs', import.meta.url).href;
 const temporaryRoots: string[] = [];
+const packShapes: readonly PackShape[] = ['array', 'keyed'];
+/** Fake npm: delegates to the real npm and prints its pack result in the requested JSON shape. */
+const npmShimBody = `#!/usr/bin/env node
+const { spawnSync } = require('node:child_process');
+const args = process.argv.slice(2);
+const { FAKE_NPM_REAL_PATH, FAKE_NPM_PACK_SHAPE, FAKE_NPM_PACK_PATCHES, FAKE_NPM_PACK_TEXT } = process.env;
+const child = spawnSync('npm', args, {
+  env: { ...process.env, PATH: FAKE_NPM_REAL_PATH },
+  encoding: 'utf8',
+  stdio: ['ignore', 'pipe', 'inherit'],
+});
+if (child.error) throw child.error;
+process.exitCode = child.status ?? 1;
+if (args[0] !== 'pack' || child.status !== 0) {
+  process.stdout.write(child.stdout);
+} else if (FAKE_NPM_PACK_TEXT !== undefined) {
+  process.stdout.write(FAKE_NPM_PACK_TEXT);
+} else {
+  const [packed] = Object.values(JSON.parse(child.stdout));
+  const results = JSON.parse(FAKE_NPM_PACK_PATCHES ?? '[{}]').map((patch) => {
+    const result = { ...packed, ...patch };
+    for (const [key, value] of Object.entries(patch)) if (value === null) delete result[key];
+    return [result.name ?? packed.name, result];
+  });
+  const output = FAKE_NPM_PACK_SHAPE === 'keyed' ? Object.fromEntries(results) : results.map(([, result]) => result);
+  process.stdout.write(JSON.stringify(output));
+}
+`;
 const cliBody = `#!/usr/bin/env bun
 import { createInterface } from 'node:readline';
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
@@ -572,6 +602,45 @@ const cases: readonly FixtureCase[] = [
 	},
 ];
 
+type MalformedPack = {
+	readonly label: string;
+	readonly code: 'PACK_RESULT_INVALID' | 'PACK_TARBALL_INVALID';
+	readonly env: NodeJS.ProcessEnv;
+};
+const malformedPacks: readonly MalformedPack[] = [
+	{ label: 'no result', code: 'PACK_RESULT_INVALID', env: { FAKE_NPM_PACK_PATCHES: '[]' } },
+	{
+		label: 'two results',
+		code: 'PACK_RESULT_INVALID',
+		env: { FAKE_NPM_PACK_PATCHES: '[{},{"name":"second-package"}]' },
+	},
+	{
+		label: 'a result without a filename',
+		code: 'PACK_RESULT_INVALID',
+		env: { FAKE_NPM_PACK_PATCHES: '[{"filename":null}]' },
+	},
+	{
+		label: 'a result without a name',
+		code: 'PACK_RESULT_INVALID',
+		env: { FAKE_NPM_PACK_PATCHES: '[{"name":null}]' },
+	},
+	{
+		label: 'text that is not JSON',
+		code: 'PACK_RESULT_INVALID',
+		env: { FAKE_NPM_PACK_TEXT: 'npm notice packed' },
+	},
+	{
+		label: 'a tarball outside the pack root',
+		code: 'PACK_TARBALL_INVALID',
+		env: { FAKE_NPM_PACK_PATCHES: '[{"filename":"../escaped.tgz"}]' },
+	},
+];
+const validFixture: FixtureCase = {
+	label: 'current explicit session contract',
+	code: '',
+	mutate: async () => undefined,
+};
+
 async function createFixture(fixtureCase: FixtureCase): Promise<string> {
 	const root = await mkdtemp(join(tmpdir(), 'tracelattice-packed-fixture-'));
 	temporaryRoots.push(root);
@@ -600,11 +669,23 @@ async function createFixture(fixtureCase: FixtureCase): Promise<string> {
 	return root;
 }
 
-async function createBunShimEnvironment(): Promise<NodeJS.ProcessEnv> {
+async function createShimEnvironment(packShape: PackShape): Promise<NodeJS.ProcessEnv> {
 	const runtimeRoot = await mkdtemp(join(tmpdir(), 'tracelattice-bun-runtime-'));
 	temporaryRoots.push(runtimeRoot);
 	await symlink(process.execPath, join(runtimeRoot, 'bun'));
-	return { ...process.env, PATH: `${runtimeRoot}${delimiter}${process.env.PATH ?? ''}` };
+	await writeFile(join(runtimeRoot, 'npm'), npmShimBody);
+	await chmod(join(runtimeRoot, 'npm'), 0o755);
+	const realPath = process.env.PATH ?? '';
+	return {
+		...process.env,
+		PATH: `${runtimeRoot}${delimiter}${realPath}`,
+		FAKE_NPM_REAL_PATH: realPath,
+		FAKE_NPM_PACK_SHAPE: packShape,
+	};
+}
+
+function perPackShape<T extends object>(entries: readonly T[]) {
+	return packShapes.flatMap((packShape) => entries.map((entry) => ({ ...entry, packShape })));
 }
 
 async function runVerifier(
@@ -616,7 +697,7 @@ async function runVerifier(
 		: [verifier, '--package-dir', packageDirectory];
 	const child = spawn(process.execPath, nodeArguments, {
 		stdio: ['ignore', 'pipe', 'pipe'],
-		env: env ?? (await createBunShimEnvironment()),
+		env: env ?? (await createShimEnvironment('array')),
 	});
 	let stdout = '';
 	let stderr = '';
@@ -726,44 +807,46 @@ export async function rm(path, options) {
 	return loader;
 }
 
-afterEach(async () => {
+afterAll(async () => {
 	await Promise.all(
 		temporaryRoots.splice(0).map((root) => rm(root, { recursive: true, force: true }))
 	);
 });
 
 describe('packed CLI artifact contract', () => {
-	it('verifies named thought sessions through the installed library and CLI', async () => {
-		// Given
-		const packageDirectory = await createFixture({
-			label: 'current explicit session contract',
-			code: '',
-			mutate: async () => undefined,
-		});
-		// When
-		const result = await runVerifier(packageDirectory);
-		// Then
-		expect(result.code).toBe(0);
-		const receipt: unknown = JSON.parse(result.stdout);
-		expect(receipt).toHaveProperty('protocolCheck', {
-			initialize: true,
-			toolsList: true,
-			validCall: true,
-			invalidCall: true,
-		});
-		expect(receipt).toHaveProperty('sqliteCheck', {
-			write: true,
-			restoredVerification: true,
-			missingTargetRejected: true,
-		});
-		expect(receipt).toHaveProperty('fileLockCheck', {
-			durableWrite: true,
-			lockHeld: true,
-			liveOwnerRejected: true,
-			killedOwnerReclaimed: true,
-			restoredThought: true,
-		});
-	}, 120_000);
+	it.each(packShapes)(
+		'verifies named thought sessions through the installed library and CLI from %s npm pack output',
+		async (packShape) => {
+			// Given
+			const packageDirectory = await createFixture(validFixture);
+			// When
+			const result = await runVerifier(packageDirectory, {
+				env: await createShimEnvironment(packShape),
+			});
+			// Then
+			expect(result.code).toBe(0);
+			const receipt: unknown = JSON.parse(result.stdout);
+			expect(receipt).toHaveProperty('protocolCheck', {
+				initialize: true,
+				toolsList: true,
+				validCall: true,
+				invalidCall: true,
+			});
+			expect(receipt).toHaveProperty('sqliteCheck', {
+				write: true,
+				restoredVerification: true,
+				missingTargetRejected: true,
+			});
+			expect(receipt).toHaveProperty('fileLockCheck', {
+				durableWrite: true,
+				lockHeld: true,
+				liveOwnerRejected: true,
+				killedOwnerReclaimed: true,
+				restoredThought: true,
+			});
+		},
+		120_000
+	);
 
 	it('validates a preserved artifact with null source SHA without changing stdout', async () => {
 		// Given
@@ -774,7 +857,7 @@ describe('packed CLI artifact contract', () => {
 		});
 		const outputDirectory = await mkdtemp(join(tmpdir(), 'tracelattice-release-output-'));
 		temporaryRoots.push(outputDirectory);
-		const environment = await createBunShimEnvironment();
+		const environment = await createShimEnvironment('array');
 		delete environment.TRACELATTICE_SOURCE_SHA;
 		environment.TRACELATTICE_PACK_OUTPUT_DIR = outputDirectory;
 		// When
@@ -808,7 +891,7 @@ describe('packed CLI artifact contract', () => {
 		const outputLink = `${outputTarget}-link`;
 		temporaryRoots.push(outputTarget, outputLink);
 		await symlink(outputTarget, outputLink);
-		const environment = await createBunShimEnvironment();
+		const environment = await createShimEnvironment('array');
 		environment.TRACELATTICE_PACK_OUTPUT_DIR = outputLink;
 		// When
 		const result = await runVerifier(packageDirectory, { env: environment });
@@ -830,7 +913,7 @@ describe('packed CLI artifact contract', () => {
 		});
 		const outputDirectory = await mkdtemp(join(tmpdir(), 'tracelattice-release-output-'));
 		temporaryRoots.push(outputDirectory);
-		const environment = await createBunShimEnvironment();
+		const environment = await createShimEnvironment('array');
 		environment.TRACELATTICE_PACK_OUTPUT_DIR = outputDirectory;
 		const loader = await createValidatorFailureLoader();
 		// When
@@ -854,7 +937,7 @@ describe('packed CLI artifact contract', () => {
 		});
 		const outputDirectory = await mkdtemp(join(tmpdir(), 'tracelattice-release-output-'));
 		temporaryRoots.push(outputDirectory);
-		const environment = await createBunShimEnvironment();
+		const environment = await createShimEnvironment('array');
 		environment.TRACELATTICE_PACK_OUTPUT_DIR = outputDirectory;
 		const loader = await createValidatorFailureLoader(true);
 		// When
@@ -870,13 +953,31 @@ describe('packed CLI artifact contract', () => {
 		expect(result.stderr).toContain('INSTALL_SUCCEEDED=true');
 	}, 120_000);
 
-	it.each(cases)(
-		'rejects $label with $code after packing and installing',
-		async (fixtureCase) => {
+	it.concurrent.each(perPackShape(malformedPacks))(
+		'rejects $label with $code from $packShape npm pack output',
+		async ({ code, env, packShape }) => {
+			// Given
+			const packageDirectory = await createFixture(validFixture);
+			const environment = { ...(await createShimEnvironment(packShape)), ...env };
+			// When
+			const result = await runVerifier(packageDirectory, { env: environment });
+			// Then
+			expect(result.code).not.toBe(0);
+			expect(result.stderr).toContain(`${code}: `);
+			expect(result.stderr).toContain('PACK_SUCCEEDED=true');
+			expect(result.stderr).toContain('INSTALL_SUCCEEDED=false');
+		},
+		120_000
+	);
+	it.concurrent.each(perPackShape(cases))(
+		'rejects $label with $code after packing and installing from $packShape npm pack output',
+		async ({ packShape, ...fixtureCase }) => {
 			// Given
 			const packageDirectory = await createFixture(fixtureCase);
 			// When
-			const result = await runVerifier(packageDirectory);
+			const result = await runVerifier(packageDirectory, {
+				env: await createShimEnvironment(packShape),
+			});
 			// Then
 			expect(result.code).not.toBe(0);
 			expect(result.stderr).toContain(fixtureCase.code);
