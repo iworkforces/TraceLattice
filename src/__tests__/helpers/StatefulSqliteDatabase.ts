@@ -125,6 +125,11 @@ type StatementObservation = {
 	readonly inTransaction: boolean;
 };
 
+type InjectedFailure = {
+	readonly sql: string;
+	readonly rollsBack: boolean;
+};
+
 type AfterStatementHook = {
 	readonly sql: string;
 	readonly callback: () => void;
@@ -245,10 +250,15 @@ export class StatefulSqliteDatabase implements SqliteDatabase {
 	private _readView: DatabaseState | undefined;
 	private _beforeNextBeginImmediate: (() => void) | undefined;
 	private _afterNextStatement: AfterStatementHook | undefined;
-	private _failingStatement: string | undefined;
+	private _failingStatement: InjectedFailure | undefined;
 	private _commitWillFail = false;
+	private _rollbackWillFail = false;
 	private _healthy = true;
 	private _closed = false;
+
+	public get inTransaction(): boolean {
+		return this._transactionSnapshot !== undefined;
+	}
 
 	public exec(sql: string): void {
 		this._assertOpen();
@@ -283,11 +293,11 @@ export class StatefulSqliteDatabase implements SqliteDatabase {
 				this._readView = undefined;
 				return;
 			case 'ROLLBACK':
-				if (this._transactionSnapshot === undefined)
-					throw new StructuralSqliteFailure('rollback without transaction');
-				if (this._readView === undefined) this._state = this._transactionSnapshot;
-				this._transactionSnapshot = undefined;
-				this._readView = undefined;
+				if (this._rollbackWillFail) {
+					this._rollbackWillFail = false;
+					throw new StructuralSqliteFailure('ROLLBACK');
+				}
+				this._rollBack();
 				return;
 			case SQLITE_V2_SCHEMA_DDL:
 				this._state.schemaRows = schemaRowsFromDdl();
@@ -332,11 +342,21 @@ export class StatefulSqliteDatabase implements SqliteDatabase {
 
 	public failNextStatement(sql: string): void {
 		if (!PREPARED_SQL.has(sql)) throw new UnsupportedStructuralSqlError('failure target', sql);
-		this._failingStatement = sql;
+		this._failingStatement = { sql, rollsBack: false };
+	}
+
+	/** On a full disk SQLite rolls the whole transaction back itself before it reports the error. */
+	public fillDiskAtNextStatement(sql: string): void {
+		this.failNextStatement(sql);
+		this._failingStatement = { sql, rollsBack: true };
 	}
 
 	public failNextCommit(): void {
 		this._commitWillFail = true;
+	}
+
+	public failNextRollback(): void {
+		this._rollbackWillFail = true;
 	}
 
 	public beforeNextBeginImmediate(callback: () => void): void {
@@ -655,9 +675,19 @@ export class StatefulSqliteDatabase implements SqliteDatabase {
 	}
 
 	private _maybeFail(sql: string): void {
-		if (this._failingStatement !== sql) return;
+		const failure = this._failingStatement;
+		if (failure?.sql !== sql) return;
 		this._failingStatement = undefined;
-		throw new StructuralSqliteFailure(sql);
+		if (failure.rollsBack) this._rollBack();
+		throw new StructuralSqliteFailure(failure.rollsBack ? 'database or disk is full' : sql);
+	}
+
+	private _rollBack(): void {
+		if (this._transactionSnapshot === undefined)
+			throw new StructuralSqliteFailure('rollback without transaction');
+		if (this._readView === undefined) this._state = this._transactionSnapshot;
+		this._transactionSnapshot = undefined;
+		this._readView = undefined;
 	}
 
 	private _wrongMethod(method: StatementMethod, sql: string): UnsupportedStructuralSqlError {

@@ -3,6 +3,7 @@ import { PersistenceCompatibilityError } from '../../errors.js';
 import { loadSqliteDatabaseConstructor } from '../../persistence/SqliteDriverLoader.js';
 
 class FakeDatabase {
+	inTransaction = false;
 	exec() {}
 	prepare() {
 		return { run: () => ({ changes: 0, lastInsertRowid: 0 }), get: () => null, all: () => [] };

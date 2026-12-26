@@ -17,6 +17,7 @@ import type { Edge } from '../../core/graph/Edge.js';
 import type { ThoughtData } from '../../core/thought.js';
 import { createPersistenceBackend } from '../../persistence/PersistenceFactory.js';
 import type { SqliteDatabase, SqliteStatement } from '../../persistence/SqliteDriver.js';
+import { numberField } from '../../persistence/SqlitePayload.js';
 import { SqlitePersistence } from '../../persistence/SqlitePersistence.js';
 import { createTestThought } from '../helpers/factories.js';
 
@@ -77,6 +78,10 @@ class ObservedDatabase implements SqliteDatabase {
 				return rows;
 			},
 		};
+	}
+
+	public get inTransaction(): boolean {
+		return this._inner.inTransaction;
 	}
 
 	public close(): void {
@@ -313,6 +318,33 @@ describe('native SQLite conformance', () => {
 		} finally {
 			inspection.close();
 		}
+	});
+
+	it('reports the full disk itself after SQLite rolled the save back', async () => {
+		// Given
+		const dbPath = join(root, 'history.db');
+		const database = new Database(dbPath);
+		backend = SqlitePersistence.createWithDatabase(database, {}, dbPath);
+		const thought = createTestThought({ id: 'after-full-disk', session_id: sessionA });
+		const pages = numberField(database.prepare('PRAGMA page_count').get(), 'page_count', dbPath);
+		database.pragma(`max_page_count = ${pages + 2}`);
+
+		// When
+		const save = backend.saveThoughtForSession(
+			sessionA,
+			createTestThought({ id: 'oversized', session_id: sessionA, thought: 'x'.repeat(100_000) })
+		);
+
+		// Then
+		await expect(save).rejects.toMatchObject({
+			name: 'SqliteError',
+			code: 'SQLITE_FULL',
+			message: 'database or disk is full',
+		});
+		await expect(save).rejects.not.toHaveProperty('cause');
+		expect(database.inTransaction).toBe(false);
+		await backend.saveThoughtForSession(sessionA, thought);
+		expect(await backend.loadHistoryForSession(sessionA)).toEqual([thought]);
 	});
 
 	it('reads one consistent snapshot while a second connection commits between statements', async () => {

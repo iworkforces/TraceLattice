@@ -21,6 +21,7 @@ class FakeDatabase {
 	constructor(path: string, flags: number) {
 		calls.open(path, flags);
 	}
+	inTransaction = true;
 	prepare = calls.prepare;
 	exec = calls.exec;
 	close = calls.close;
@@ -89,6 +90,10 @@ describe('Bun SQLite adapter', () => {
 	it('passes multi-statement exec through', () => {
 		open().exec('BEGIN IMMEDIATE; COMMIT;');
 		expect(calls.exec).toHaveBeenCalledWith('BEGIN IMMEDIATE; COMMIT;');
+	});
+
+	it('passes the transaction state of the connection through', () => {
+		expect(open().inTransaction).toBe(true);
 	});
 
 	it('closes the underlying database', () => {

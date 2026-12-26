@@ -10,6 +10,7 @@ export interface SqliteStatement {
 }
 
 export interface SqliteDatabase {
+	readonly inTransaction: boolean;
 	exec(sql: string): void;
 	prepare(sql: string): SqliteStatement;
 	close(): void;
@@ -23,6 +24,16 @@ export type SqliteDatabaseConstructor = new (
 
 type SqliteBeginStatement = 'BEGIN' | 'BEGIN IMMEDIATE';
 
+/** Skips the rollback when SQLite already did it, as it does for example on a full disk. */
+function rollBackOpenTransaction(database: SqliteDatabase): unknown[] {
+	try {
+		if (database.inTransaction) database.exec('ROLLBACK');
+		return [];
+	} catch (error) {
+		return [error];
+	}
+}
+
 function runTransaction<T>(
 	database: SqliteDatabase,
 	beginStatement: SqliteBeginStatement,
@@ -34,18 +45,13 @@ function runTransaction<T>(
 		database.exec('COMMIT');
 		return result;
 	} catch (error) {
-		try {
-			database.exec('ROLLBACK');
-		} catch (rollbackError) {
-			throw new AggregateError(
-				[error, rollbackError],
-				'SQLite operation and rollback both failed',
-				{
-					cause: rollbackError,
-				}
-			);
-		}
-		throw error;
+		const rollbackErrors = rollBackOpenTransaction(database);
+		if (rollbackErrors.length === 0) throw error;
+		throw new AggregateError(
+			[error, ...rollbackErrors],
+			'SQLite operation and rollback both failed',
+			{ cause: error }
+		);
 	}
 }
 

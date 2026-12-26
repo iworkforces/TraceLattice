@@ -26,6 +26,10 @@ export function createBunSqliteDatabaseConstructor(
 			this._database = new module.Database(path, flags);
 		}
 
+		get inTransaction(): boolean {
+			return this._database.inTransaction;
+		}
+
 		exec(sql: string): void {
 			this._database.exec(sql);
 		}

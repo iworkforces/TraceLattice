@@ -22,6 +22,7 @@ Cross-module + child-process harnesses. New multi-module work goes HERE, not sui
 
 - `*Harness.ts` owns spawn / probe / teardown. Specs stay thin.
 - Child fixtures: `*.fixture.mjs`, `stdio-server.fixture.ts`. Spawn with `process.execPath`. `afterEach` kill + drain.
+- `SqliteProcessHarness.ts` runs `sqlite-process.fixture.mjs` from TypeScript source under real Bun; those cases skip when `bun` is not on `PATH`. Only the fixture may load `bun:sqlite`, never a test.
 - IPC / JSON-RPC over stdio. Do not write logs to stdout (MCP).
 
 ## CONVENTIONS

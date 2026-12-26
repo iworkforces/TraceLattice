@@ -4,8 +4,10 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { asBranchId, asEdgeId, asSummaryId, asThoughtId } from '../../contracts/ids.js';
 import type { SqliteDatabase } from '../../persistence/SqliteDriver.js';
+import { numberField } from '../../persistence/SqlitePayload.js';
 import { SqlitePersistence } from '../../persistence/SqlitePersistence.js';
 import { createTestSessionId, createTestThought } from '../helpers/factories.js';
+import { BUN_AVAILABLE, runBunSqliteProcess } from './SqliteProcessHarness.js';
 
 // Optional native dependency: import('better-sqlite3') probe controls local skipIf.
 const nativeModule = await import('better-sqlite3').catch((error: unknown) => {
@@ -45,6 +47,9 @@ class BunShapedDatabase {
 				return statement.all(...params);
 			},
 		};
+	}
+	get inTransaction(): boolean {
+		return this._database.inTransaction;
 	}
 	close(): void {
 		this._database.close();
@@ -207,5 +212,44 @@ it.skipIf(!SQLITE_AVAILABLE)('fails closed on malformed persisted thoughts', asy
 	raw.prepare('INSERT INTO thoughts (session_id, data) VALUES (?, ?)').run(sessionA, '{');
 	await expect(backend.loadHistoryForSession(sessionA)).rejects.toMatchObject({
 		code: 'PERSISTENCE_CORRUPTION',
+	});
+});
+
+it.skipIf(!SQLITE_AVAILABLE)('reports a full disk through the Bun adapter', async () => {
+	const dbPath = join(root, 'history.db');
+	backend = await SqlitePersistence.create({ dbPath }, runtime);
+	const thought = createTestThought({ id: 'after-full-disk', session_id: sessionA });
+	const pages = numberField(raw.prepare('PRAGMA page_count').get(), 'page_count', dbPath);
+	raw.pragma(`max_page_count = ${pages + 2}`);
+	sqlLog = [];
+	await expect(
+		backend.saveThoughtForSession(
+			sessionA,
+			createTestThought({ id: 'oversized', session_id: sessionA, thought: 'x'.repeat(100_000) })
+		)
+	).rejects.toMatchObject({ code: 'SQLITE_FULL', message: 'database or disk is full' });
+	expect(sqlLog).not.toContain('ROLLBACK');
+	await backend.saveThoughtForSession(sessionA, thought);
+	expect(await backend.loadHistoryForSession(sessionA)).toEqual([thought]);
+});
+
+// The cases below run the real driver in a Bun process, so they skip where Bun is not installed.
+it.skipIf(!BUN_AVAILABLE)('reports a full disk under real Bun', async () => {
+	const thought = createTestThought({ id: 'after-full-disk', session_id: sessionA });
+	const report = await runBunSqliteProcess('full-database', {
+		dbPath: join(root, 'history.db'),
+		sessionId: sessionA,
+		thought,
+		oversized: createTestThought({
+			id: 'oversized',
+			session_id: sessionA,
+			thought: 'x'.repeat(100_000),
+		}),
+	});
+	expect(report).toEqual({
+		failure: { name: 'SQLiteError', code: 'SQLITE_FULL', message: 'database or disk is full' },
+		inTransaction: false,
+		readFailure: { name: 'Error', message: 'read failed' },
+		history: [thought],
 	});
 });

@@ -16,7 +16,7 @@ import type {
 	SqliteRunResult,
 	SqliteStatement,
 } from '../persistence/SqliteDriver.js';
-import { runSqliteTransaction } from '../persistence/SqliteDriver.js';
+import { runSqliteReadTransaction, runSqliteTransaction } from '../persistence/SqliteDriver.js';
 import { decodeEdgeRow, decodeSummaryRow, decodeThoughtRow } from '../persistence/SqlitePayload.js';
 import type * as SqlitePayloadModule from '../persistence/SqlitePayload.js';
 import { SqlitePersistence } from '../persistence/SqlitePersistence.js';
@@ -67,6 +67,7 @@ class StructuralDatabase implements SqliteDatabase {
 	public schemaRows: SchemaRow[];
 	public versionRows: unknown[];
 	public failCommand: string | undefined;
+	public inTransaction = false;
 
 	constructor(schemaRows: SchemaRow[] = [], versionRows: unknown[] = []) {
 		this.schemaRows = schemaRows;
@@ -78,6 +79,8 @@ class StructuralDatabase implements SqliteDatabase {
 		if (this.failCommand !== undefined && sql.includes(this.failCommand)) {
 			throw new Error(`injected ${this.failCommand} failure`);
 		}
+		if (sql.startsWith('BEGIN')) this.inTransaction = true;
+		if (sql === 'COMMIT' || sql === 'ROLLBACK') this.inTransaction = false;
 		if (sql === SQLITE_V2_SCHEMA_DDL) this.schemaRows = schemaRowsFromDdl();
 		if (sql === SQLITE_V2_VERSION_INSERT) this.versionRows = [{ singleton: 1, version: 2 }];
 	}
@@ -158,6 +161,15 @@ function summaryFixture({ id, sessionId, createdAt, branchId }: TimedFixture): S
 		createdAt,
 		meta: { source: id },
 	};
+}
+
+function thrownBy(operation: () => unknown): unknown {
+	try {
+		operation();
+	} catch (error) {
+		return error;
+	}
+	throw new TypeError('the operation was expected to throw');
 }
 
 function canonicalThought(id: string, thought: string) {
@@ -248,6 +260,75 @@ describe('SQLite v2 frozen schema', () => {
 			).toThrow();
 			expect(database.commands.at(-1)).toBe('ROLLBACK');
 		}
+	});
+});
+
+describe.each([
+	{ kind: 'write', begin: 'BEGIN IMMEDIATE', run: runSqliteTransaction },
+	{ kind: 'read', begin: 'BEGIN', run: runSqliteReadTransaction },
+])('failed SQLite $kind transactions', ({ begin, run }) => {
+	const failure = new Error('operation failed');
+
+	it('throws the driver error unchanged when SQLite already rolled back', () => {
+		// Given
+		const database = new StatefulSqliteDatabase();
+		let driverError: unknown;
+		database.fillDiskAtNextStatement(STATEFUL_SQLITE_SQL.countThoughts);
+
+		// When
+		const thrown = thrownBy(() =>
+			run(database, () => {
+				driverError = thrownBy(() => database.prepare(STATEFUL_SQLITE_SQL.countThoughts).get());
+				throw driverError;
+			})
+		);
+
+		// Then
+		expect(thrown).toBe(driverError);
+		expect(thrown).toMatchObject({ message: expect.stringContaining('disk is full') });
+		expect(thrown).not.toHaveProperty('cause');
+		expect(database.execLog).toEqual([begin]);
+		run(database, () => undefined);
+		expect(database.execLog).toEqual([begin, begin, 'COMMIT']);
+	});
+
+	it('rolls an open transaction back once and accepts the next one', () => {
+		// Given
+		const database = new StatefulSqliteDatabase();
+
+		// When
+		const thrown = thrownBy(() =>
+			run(database, () => {
+				throw failure;
+			})
+		);
+
+		// Then
+		expect(thrown).toBe(failure);
+		expect(database.execLog).toEqual([begin, 'ROLLBACK']);
+		run(database, () => undefined);
+		expect(database.execLog).toEqual([begin, 'ROLLBACK', begin, 'COMMIT']);
+	});
+
+	it('keeps both errors with the original as cause when a needed rollback fails', () => {
+		// Given
+		const database = new StatefulSqliteDatabase();
+		database.failNextRollback();
+
+		// When
+		const thrown = thrownBy(() =>
+			run(database, () => {
+				throw failure;
+			})
+		);
+
+		// Then
+		expect(thrown).toBeInstanceOf(AggregateError);
+		expect(thrown).toMatchObject({
+			cause: failure,
+			errors: [failure, { message: expect.stringContaining('ROLLBACK') }],
+		});
+		expect(database.execLog).toEqual([begin, 'ROLLBACK']);
 	});
 });
 
@@ -1078,6 +1159,26 @@ describe('SqlitePersistence stateful structural behavior', () => {
 			)
 		).rejects.toThrow(COUNT_SESSION_THOUGHTS_SQL);
 		expect(database.snapshot()).toEqual(before);
+	});
+
+	it('reports a full disk that already rolled the save back and stores the next save', async () => {
+		// Given
+		const { database, persistence } = createStructuralPersistence();
+		const thought = createTestThought({ id: 'after-full-disk' });
+		const before = database.snapshot();
+		database.fillDiskAtNextStatement(STATEFUL_SQLITE_SQL.insertThought);
+
+		// When
+		const save = persistence.saveThoughtForSession(TEST_SESSION_ID, thought);
+
+		// Then
+		await expect(save).rejects.toMatchObject({
+			name: 'StructuralSqliteFailure',
+			message: expect.stringContaining('disk is full'),
+		});
+		expect(database.snapshot()).toEqual(before);
+		await persistence.saveThoughtForSession(TEST_SESSION_ID, thought);
+		expect(await persistence.loadHistoryForSession(TEST_SESSION_ID)).toEqual([thought]);
 	});
 
 	it('rolls edge replacement data back when insertion fails after deletion', async () => {
