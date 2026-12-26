@@ -1,6 +1,7 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { asSessionId, asThoughtId } from '../../contracts/ids.js';
+import type { ThoughtData } from '../../core/thought.js';
 import { ThoughtReferenceIndex } from '../../core/ThoughtReferenceIndex.js';
 import { createTestThought } from '../helpers/factories.js';
 
@@ -126,5 +127,90 @@ describe('ThoughtReferenceIndex', () => {
 
 		expect(index.copies(SESSION, asThoughtId('kept'))).toEqual([kept]);
 		expect(index.resolve(SESSION, 2).kind).toBe('unique');
+	});
+
+	describe('candidates of an ambiguous number', () => {
+		const candidate = (id: string, thoughtNumber = 1): ThoughtData =>
+			createTestThought({ id, thought_number: thoughtNumber });
+
+		/** Counts how often the action sorts an array that holds the candidate `b`. */
+		function sortsDuring(action: () => void): number {
+			let sorts = 0;
+			const sort = Array.prototype.sort;
+			const spy = vi.spyOn(Array.prototype, 'sort').mockImplementation(function (
+				this: unknown[],
+				compare
+			) {
+				if (this.includes('b')) sorts++;
+				return sort.call(this, compare);
+			});
+			try {
+				action();
+			} finally {
+				spy.mockRestore();
+			}
+			return sorts;
+		}
+
+		it('are sorted once until they change', () => {
+			// Given
+			const index = new ThoughtReferenceIndex();
+			const [a, b, c, d] = ['a', 'b', 'c', 'd'].map((id) => candidate(id)) as [
+				ThoughtData,
+				ThoughtData,
+				ThoughtData,
+				ThoughtData,
+			];
+			for (const thought of [c, b, a]) index.add(SESSION, thought);
+			const resolveOften = (ids: string[]): number =>
+				sortsDuring(() => {
+					for (let lookup = 0; lookup < 1_000; lookup++) {
+						expect(index.resolve(SESSION, 1)).toEqual({ kind: 'ambiguous', thoughtIds: ids });
+					}
+				});
+
+			// Then
+			expect(resolveOften(['a', 'b', 'c'])).toBe(1);
+			expect(resolveOften(['a', 'b', 'c'])).toBe(0);
+
+			// When: another copy of a candidate and other numbers change no candidate.
+			index.add(SESSION, b, true);
+			index.add(SESSION, candidate('other', 2));
+			index.remove(SESSION, b);
+			expect(resolveOften(['a', 'b', 'c'])).toBe(0);
+
+			// When: a candidate joins, one leaves, and the session is replaced.
+			index.add(SESSION, d);
+			expect(resolveOften(['a', 'b', 'c', 'd'])).toBe(1);
+			index.remove(SESSION, a);
+			expect(resolveOften(['b', 'c', 'd'])).toBe(1);
+			index.replaceSession(SESSION, [d, b]);
+			expect(resolveOften(['b', 'd'])).toBe(1);
+
+			// When: one candidate is left.
+			index.remove(SESSION, d);
+			expect(index.resolve(SESSION, 1)).toEqual({ kind: 'unique', thoughtId: 'b' });
+		});
+
+		it('are handed out in lists that stay as they were', () => {
+			const index = new ThoughtReferenceIndex();
+			const [first, second] = [candidate('b'), candidate('a')];
+			index.add(SESSION, first);
+			index.add(SESSION, second);
+
+			const before = index.resolve(SESSION, 1);
+			index.add(SESSION, candidate('0'));
+			const grown = index.resolve(SESSION, 1);
+			index.remove(SESSION, first);
+
+			expect(before).toEqual({ kind: 'ambiguous', thoughtIds: ['a', 'b'] });
+			expect(grown).toEqual({ kind: 'ambiguous', thoughtIds: ['0', 'a', 'b'] });
+			for (const resolution of [before, grown]) {
+				expect(Object.isFrozen(resolution)).toBe(true);
+				expect(resolution.kind === 'ambiguous' && Object.isFrozen(resolution.thoughtIds)).toBe(
+					true
+				);
+			}
+		});
 	});
 });

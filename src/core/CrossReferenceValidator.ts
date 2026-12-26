@@ -8,6 +8,9 @@ import type { ThoughtReferenceResolution } from './ThoughtReferenceIndex.js';
 type ScalarReferenceField = 'verification_target' | 'revises_thought' | 'branch_from_thought';
 type ThoughtReferenceField = 'synthesis_sources' | 'merge_from_thoughts';
 
+/** Entries that a warning, an error or a log entry names before it gives only the total. */
+const MAX_LISTED_REFERENCES = 10;
+
 export interface CrossReferenceValidationResult {
 	readonly result: ThoughtData;
 	readonly warnings: string[];
@@ -173,6 +176,19 @@ function resolveBacktrackTarget(
 	);
 }
 
+/** All entries, or the first few and the total, so that no long list fills a message. */
+function listReferences(references: readonly (number | string)[]): string {
+	if (references.length <= MAX_LISTED_REFERENCES) return references.join(', ');
+	const listed = references.slice(0, MAX_LISTED_REFERENCES).join(', ');
+	return `${listed}, ... (${references.length} in total)`;
+}
+
+/** The same bound for a list in a log entry. */
+function loggedReferences(references: readonly (number | string)[]): unknown {
+	if (references.length <= MAX_LISTED_REFERENCES) return references;
+	return { first: references.slice(0, MAX_LISTED_REFERENCES), total: references.length };
+}
+
 function appendFilteredWarning(
 	input: ThoughtData,
 	field: ThoughtReferenceField,
@@ -184,11 +200,11 @@ function appendFilteredWarning(
 ): void {
 	if (dropped.length === 0) return;
 	warnings.push(
-		`Filtered ${descriptor} ${field}: [${dropped.join(', ')}] (history has ${context.snapshot.history.length} thoughts)`
+		`Filtered ${descriptor} ${field}: [${listReferences(dropped)}] (history has ${context.snapshot.history.length} thoughts)`
 	);
 	context.logger.warn(`Filtered ${descriptor} ${field}`, {
-		original: input[field],
-		filtered: valid,
+		original: loggedReferences(input[field] ?? []),
+		filtered: loggedReferences(valid),
 		historyLength: context.snapshot.history.length,
 	});
 }
@@ -207,14 +223,14 @@ function filterBranchReferences(
 		if (context.strictBranchReferences) {
 			throw new ValidationError(
 				'merge_branch_ids',
-				`references missing branches [${dropped.join(', ')}]`
+				`references missing branches [${listReferences(dropped)}]`
 			);
 		}
-		warnings.push(`Filtered dangling merge_branch_ids: [${dropped.join(', ')}]`);
+		warnings.push(`Filtered dangling merge_branch_ids: [${listReferences(dropped)}]`);
 		context.logger.warn('Filtered dangling merge_branch_ids', {
-			original: references,
-			filtered: valid,
-			existingBranches: context.snapshot.branchIds,
+			original: loggedReferences(references),
+			filtered: loggedReferences(valid),
+			existingBranches: loggedReferences(context.snapshot.branchIds),
 		});
 	}
 	input.merge_branch_ids = valid.length > 0 ? (valid as BranchId[]) : undefined;

@@ -15,8 +15,15 @@ interface RetainedIdentity {
 	branchCopies: number;
 }
 
+interface NumberCandidates {
+	/** How many copies retain each thought with this number. */
+	readonly copiesById: Map<ThoughtId, number>;
+	/** The answer for several candidates, sorted once and kept until one joins or leaves. */
+	ambiguous: ThoughtReferenceResolution | undefined;
+}
+
 interface SessionReferences {
-	readonly idsByNumber: Map<number, Map<ThoughtId, number>>;
+	readonly candidatesByNumber: Map<number, NumberCandidates>;
 	readonly identities: Map<ThoughtId, RetainedIdentity>;
 }
 
@@ -33,7 +40,7 @@ export class ThoughtReferenceIndex {
 		if (thought.id === undefined) return;
 		let session = this._sessions.get(sessionId);
 		if (session === undefined) {
-			session = { idsByNumber: new Map(), identities: new Map() };
+			session = { candidatesByNumber: new Map(), identities: new Map() };
 			this._sessions.set(sessionId, session);
 		}
 		this._addToSession(session, thought, inBranch);
@@ -68,14 +75,18 @@ export class ThoughtReferenceIndex {
 	}
 
 	public resolve(sessionId: SessionId, thoughtNumber: number): ThoughtReferenceResolution {
-		const bucket = this._sessions.get(sessionId)?.idsByNumber.get(thoughtNumber);
-		if (bucket === undefined || bucket.size === 0) return MISSING;
-		if (bucket.size === 1) {
-			const thoughtId = bucket.keys().next().value;
+		const candidates = this._sessions.get(sessionId)?.candidatesByNumber.get(thoughtNumber);
+		if (candidates === undefined) return MISSING;
+		const { copiesById } = candidates;
+		if (copiesById.size === 1) {
+			const thoughtId = copiesById.keys().next().value;
 			return thoughtId === undefined ? MISSING : { kind: 'unique', thoughtId };
 		}
-		const thoughtIds = Object.freeze(Array.from(bucket.keys()).sort());
-		return Object.freeze({ kind: 'ambiguous', thoughtIds });
+		candidates.ambiguous ??= Object.freeze({
+			kind: 'ambiguous',
+			thoughtIds: Object.freeze(Array.from(copiesById.keys()).sort()),
+		});
+		return candidates.ambiguous;
 	}
 
 	/** Builds the index of one session in one pass, for a session whose retained state is replaced. */
@@ -84,7 +95,7 @@ export class ThoughtReferenceIndex {
 		history: Iterable<ThoughtData>,
 		branchThoughts: Iterable<ThoughtData> = []
 	): void {
-		const replacement: SessionReferences = { idsByNumber: new Map(), identities: new Map() };
+		const replacement: SessionReferences = { candidatesByNumber: new Map(), identities: new Map() };
 		for (const thought of history) this._addToSession(replacement, thought, false);
 		for (const thought of branchThoughts) this._addToSession(replacement, thought, true);
 		if (replacement.identities.size === 0) this._sessions.delete(sessionId);
@@ -108,12 +119,14 @@ export class ThoughtReferenceIndex {
 		}
 		identity.copies.push(thought);
 		if (inBranch) identity.branchCopies += 1;
-		let bucket = session.idsByNumber.get(thought.thought_number);
-		if (bucket === undefined) {
-			bucket = new Map();
-			session.idsByNumber.set(thought.thought_number, bucket);
+		let candidates = session.candidatesByNumber.get(thought.thought_number);
+		if (candidates === undefined) {
+			candidates = { copiesById: new Map(), ambiguous: undefined };
+			session.candidatesByNumber.set(thought.thought_number, candidates);
 		}
-		bucket.set(thought.id, (bucket.get(thought.id) ?? 0) + 1);
+		const copies = candidates.copiesById.get(thought.id) ?? 0;
+		if (copies === 0) candidates.ambiguous = undefined;
+		candidates.copiesById.set(thought.id, copies + 1);
 	}
 
 	private _removeNumber(
@@ -121,11 +134,15 @@ export class ThoughtReferenceIndex {
 		thoughtNumber: number,
 		thoughtId: ThoughtId
 	): void {
-		const bucket = session.idsByNumber.get(thoughtNumber);
-		const count = bucket?.get(thoughtId);
-		if (bucket === undefined || count === undefined) return;
-		if (count > 1) bucket.set(thoughtId, count - 1);
-		else bucket.delete(thoughtId);
-		if (bucket.size === 0) session.idsByNumber.delete(thoughtNumber);
+		const candidates = session.candidatesByNumber.get(thoughtNumber);
+		const copies = candidates?.copiesById.get(thoughtId);
+		if (candidates === undefined || copies === undefined) return;
+		if (copies > 1) {
+			candidates.copiesById.set(thoughtId, copies - 1);
+			return;
+		}
+		candidates.copiesById.delete(thoughtId);
+		candidates.ambiguous = undefined;
+		if (candidates.copiesById.size === 0) session.candidatesByNumber.delete(thoughtNumber);
 	}
 }

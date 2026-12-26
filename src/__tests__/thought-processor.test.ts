@@ -15,7 +15,7 @@ import { StructuredLogger } from '../logger/StructuredLogger.js';
 import type { Logger, LogLevel } from '../logger/StructuredLogger.js';
 import { MockHistoryManager } from './helpers/factories.js';
 import type { ThoughtData } from '../core/thought.js';
-import { asSessionId } from '../contracts/ids.js';
+import { asSessionId, asThoughtId } from '../contracts/ids.js';
 import type { HistorySessionSnapshot, IHistoryManager } from '../core/IHistoryManager.js';
 import type { ThoughtEvaluator } from '../core/ThoughtEvaluator.js';
 import {
@@ -1442,6 +1442,160 @@ describe('ThoughtProcessor', () => {
 			expect(parsed.warnings[0]).toContain('100');
 			expect(parsed.warnings[0]).toContain('200');
 			expect(result.isError).toBeUndefined();
+		});
+
+		describe('long lists of unresolved references', () => {
+			const SESSION = asSessionId('long-lists');
+			const FIRST_TEN = '101, 102, 103, 104, 105, 106, 107, 108, 109, 110';
+			const unknown = (count: number): number[] =>
+				Array.from({ length: count }, (_, index) => 101 + index);
+			const branchNames = (prefix: string, count: number): BranchId[] =>
+				Array.from({ length: count }, (_, index) =>
+					asBranchId(`${prefix}-${index}-`.padEnd(50, 'x'))
+				);
+			let history: HistoryManager;
+			let subject: ThoughtProcessor;
+			let logged: { message: string; meta: unknown }[];
+
+			beforeEach(async () => {
+				logged = [];
+				vi.spyOn(logger, 'warn').mockImplementation((message, meta) => {
+					logged.push({ message, meta });
+				});
+				history = new HistoryManager();
+				subject = new ThoughtProcessor(history, formatter, createEvaluator(), logger);
+				await send({ id: asThoughtId('first') });
+			});
+
+			async function send(fields: Record<string, unknown>) {
+				const result = await subject.process({
+					thought: 'Combine the steps',
+					thought_number: 1,
+					total_thoughts: 5,
+					next_thought_needed: false,
+					session_id: SESSION,
+					...fields,
+				});
+				const { text } = result.content[0]!;
+				return { text, body: JSON.parse(text) as { warnings?: string[]; error?: string } };
+			}
+
+			it.each(['synthesis_sources', 'merge_from_thoughts'])(
+				'names ten dropped %s and gives the total of more',
+				async (field) => {
+					const note = `Filtered dangling ${field}`;
+
+					// When
+					const ten = await send({ thought_number: 2, [field]: unknown(10) });
+					const eleven = await send({ thought_number: 3, [field]: unknown(11) });
+					const many = await send({ thought_number: 4, [field]: unknown(100_000) });
+
+					// Then
+					expect(ten.body.warnings).toEqual([`${note}: [${FIRST_TEN}] (history has 1 thoughts)`]);
+					expect(eleven.body.warnings).toEqual([
+						`${note}: [${FIRST_TEN}, ... (11 in total)] (history has 2 thoughts)`,
+					]);
+					expect(many.body.warnings).toEqual([
+						`${note}: [${FIRST_TEN}, ... (100000 in total)] (history has 3 thoughts)`,
+					]);
+					expect(many.text.length).toBeLessThan(eleven.text.length + 100);
+					const [first, second, third] = [10, 11, 100_000].map((total, index) => ({
+						message: note,
+						meta: {
+							original: total === 10 ? unknown(10) : { first: unknown(10), total },
+							filtered: [],
+							historyLength: index + 1,
+						},
+					}));
+					expect(logged).toEqual([first, second, third]);
+				}
+			);
+
+			it('keeps exactly the references that resolve, in the order they were sent', async () => {
+				// Given: 1 and 2 are unique, 3 is ambiguous, everything from 101 on is unknown.
+				await send({ thought_number: 2 });
+				await send({ id: asThoughtId('third-a'), thought_number: 3 });
+				await send({ id: asThoughtId('third-b'), thought_number: 3 });
+				const sources = unknown(3_000).flatMap((number) => [number, 2, 3, 1]);
+
+				// When
+				const { body } = await send({
+					id: asThoughtId('combined'),
+					thought_number: 5,
+					thought_type: 'synthesis',
+					synthesis_sources: sources,
+				});
+
+				// Then
+				const kept = sources.filter((number) => number < 3);
+				expect(history.getHistory(SESSION).at(-1)?.synthesis_sources).toEqual(kept);
+				expect(body.warnings).toEqual([
+					`Filtered dangling synthesis_sources: [${FIRST_TEN}, ... (3000 in total)] (history has 4 thoughts)`,
+					'Filtered ambiguous synthesis_sources: [3, 3, 3, 3, 3, 3, 3, 3, 3, 3, ... (3000 in total)] (history has 4 thoughts)',
+				]);
+				const bounded = { first: kept.slice(0, 10), total: 6_000 };
+				expect(logged.map(({ meta }) => meta)).toEqual(
+					Array(2).fill({
+						original: { first: sources.slice(0, 10), total: 12_000 },
+						filtered: bounded,
+						historyLength: 4,
+					})
+				);
+			});
+
+			it('names ten unknown branches and gives the total of more', async () => {
+				// Given
+				const live = branchNames('live', 12);
+				for (const branchId of live) history.registerBranch(SESSION, branchId);
+				const missing = branchNames('missing', 5_000);
+				const firstTen = missing.slice(0, 10);
+
+				// When
+				const ten = await send({ thought_number: 2, merge_branch_ids: firstTen });
+				const many = await send({
+					id: asThoughtId('merged'),
+					thought_number: 3,
+					merge_branch_ids: [...missing, ...live],
+				});
+
+				// Then
+				expect(ten.body.warnings).toEqual([
+					`Filtered dangling merge_branch_ids: [${firstTen.join(', ')}]`,
+				]);
+				expect(many.body.warnings).toEqual([
+					`Filtered dangling merge_branch_ids: [${firstTen.join(', ')}, ... (5000 in total)]`,
+				]);
+				expect(history.getHistory(SESSION).at(-1)?.merge_branch_ids).toEqual(live);
+				const existingBranches = { first: live.slice(0, 10), total: 12 };
+				expect(logged.map(({ meta }) => meta)).toEqual([
+					{ original: firstTen, filtered: [], existingBranches },
+					{
+						original: { first: firstTen, total: 5_012 },
+						filtered: { first: live.slice(0, 10), total: 12 },
+						existingBranches,
+					},
+				]);
+			});
+
+			it.each([{ register_branch_id: 'future' }, { reset_state: true }])(
+				'refuses unknown branches with a short message for %o',
+				async (strict) => {
+					const missing = branchNames('missing', 5_000);
+					const firstTen = missing.slice(0, 10).join(', ');
+
+					const ten = await send({ ...strict, merge_branch_ids: missing.slice(0, 10) });
+					const many = await send({ ...strict, merge_branch_ids: missing });
+
+					expect(ten.body).toMatchObject({ code: 'VALIDATION_ERROR', status: 'failed' });
+					expect(ten.body.error).toMatch(new RegExp(`missing branches \\[${firstTen}\\]$`));
+					expect(many.body).toMatchObject({ code: 'VALIDATION_ERROR', status: 'failed' });
+					expect(many.body.error).toBe(
+						ten.body.error?.replace(firstTen, `${firstTen}, ... (5000 in total)`)
+					);
+					expect(history.getHistory(SESSION).map(({ id }) => id)).toEqual(['first']);
+					expect(history.getBranchIds(SESSION)).toEqual([]);
+				}
+			);
 		});
 	});
 
