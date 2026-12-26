@@ -7,45 +7,68 @@ export type ThoughtReferenceResolution =
 	| { readonly kind: 'ambiguous'; readonly thoughtIds: readonly ThoughtId[] };
 
 const MISSING: ThoughtReferenceResolution = Object.freeze({ kind: 'missing' });
+const NO_COPIES: readonly ThoughtData[] = Object.freeze([]);
 
-/** Ref-counted stable-ID lookup for retained thoughts in each session. */
+interface RetainedIdentity {
+	/** One entry per place that retains the thought, history and each branch. */
+	readonly copies: ThoughtData[];
+	branchCopies: number;
+}
+
+interface SessionReferences {
+	readonly idsByNumber: Map<number, Map<ThoughtId, number>>;
+	readonly identities: Map<ThoughtId, RetainedIdentity>;
+}
+
+/**
+ * Ref-counted stable-ID lookup for retained thoughts in each session. Every place that retains a
+ * thought adds it once and removes the same record when it drops it, so an id is gone only with
+ * its last copy.
+ */
 export class ThoughtReferenceIndex {
-	private readonly _sessions = new Map<SessionId, Map<number, Map<ThoughtId, number>>>();
-	private readonly _identities = new Map<SessionId, Map<ThoughtId, number>>();
+	private readonly _sessions = new Map<SessionId, SessionReferences>();
 
-	public add(sessionId: SessionId, thought: ThoughtData): void {
+	/** @param inBranch - Whether a branch retains this copy rather than the main history */
+	public add(sessionId: SessionId, thought: ThoughtData, inBranch = false): void {
 		if (thought.id === undefined) return;
 		let session = this._sessions.get(sessionId);
 		if (session === undefined) {
-			session = new Map();
+			session = { idsByNumber: new Map(), identities: new Map() };
 			this._sessions.set(sessionId, session);
 		}
-		this._addToSession(session, thought);
-		this._addIdentity(sessionId, thought.id);
+		this._addToSession(session, thought, inBranch);
 	}
 
-	public remove(sessionId: SessionId, thought: ThoughtData): void {
+	/** Removes one copy that was added with the same `inBranch`; an unknown record changes nothing. */
+	public remove(sessionId: SessionId, thought: ThoughtData, inBranch = false): void {
 		if (thought.id === undefined) return;
 		const session = this._sessions.get(sessionId);
-		const bucket = session?.get(thought.thought_number);
-		const count = bucket?.get(thought.id);
-		if (session === undefined || bucket === undefined || count === undefined) return;
-		if (count > 1) {
-			bucket.set(thought.id, count - 1);
-		} else {
-			bucket.delete(thought.id);
-		}
-		if (bucket.size === 0) session.delete(thought.thought_number);
-		if (session.size === 0) this._sessions.delete(sessionId);
-		this._removeIdentity(sessionId, thought.id);
+		const identity = session?.identities.get(thought.id);
+		const position = identity?.copies.indexOf(thought) ?? -1;
+		if (session === undefined || identity === undefined || position === -1) return;
+		identity.copies.splice(position, 1);
+		if (inBranch) identity.branchCopies -= 1;
+		if (identity.copies.length === 0) session.identities.delete(thought.id);
+		this._removeNumber(session, thought.thought_number, thought.id);
+		if (session.identities.size === 0) this._sessions.delete(sessionId);
 	}
 
 	public has(sessionId: SessionId, thoughtId: ThoughtId): boolean {
-		return this._identities.get(sessionId)?.has(thoughtId) === true;
+		return this._sessions.get(sessionId)?.identities.has(thoughtId) === true;
+	}
+
+	/** Whether at least one branch retains the thought. */
+	public hasInBranch(sessionId: SessionId, thoughtId: ThoughtId): boolean {
+		return (this._sessions.get(sessionId)?.identities.get(thoughtId)?.branchCopies ?? 0) > 0;
+	}
+
+	/** The live records retained under an id, one per place; the same record can be listed twice. */
+	public copies(sessionId: SessionId, thoughtId: ThoughtId): readonly ThoughtData[] {
+		return this._sessions.get(sessionId)?.identities.get(thoughtId)?.copies ?? NO_COPIES;
 	}
 
 	public resolve(sessionId: SessionId, thoughtNumber: number): ThoughtReferenceResolution {
-		const bucket = this._sessions.get(sessionId)?.get(thoughtNumber);
+		const bucket = this._sessions.get(sessionId)?.idsByNumber.get(thoughtNumber);
 		if (bucket === undefined || bucket.size === 0) return MISSING;
 		if (bucket.size === 1) {
 			const thoughtId = bucket.keys().next().value;
@@ -55,55 +78,54 @@ export class ThoughtReferenceIndex {
 		return Object.freeze({ kind: 'ambiguous', thoughtIds });
 	}
 
-	public replaceSession(sessionId: SessionId, thoughts: Iterable<ThoughtData>): void {
-		const replacement = new Map<number, Map<ThoughtId, number>>();
-		const identities = new Map<ThoughtId, number>();
-		for (const thought of thoughts) {
-			this._addToSession(replacement, thought);
-			if (thought.id !== undefined)
-				identities.set(thought.id, (identities.get(thought.id) ?? 0) + 1);
-		}
-		if (replacement.size === 0) {
-			this._sessions.delete(sessionId);
-		} else {
-			this._sessions.set(sessionId, replacement);
-		}
-		if (identities.size === 0) this._identities.delete(sessionId);
-		else this._identities.set(sessionId, identities);
+	/** Builds the index of one session in one pass, for a session whose retained state is replaced. */
+	public replaceSession(
+		sessionId: SessionId,
+		history: Iterable<ThoughtData>,
+		branchThoughts: Iterable<ThoughtData> = []
+	): void {
+		const replacement: SessionReferences = { idsByNumber: new Map(), identities: new Map() };
+		for (const thought of history) this._addToSession(replacement, thought, false);
+		for (const thought of branchThoughts) this._addToSession(replacement, thought, true);
+		if (replacement.identities.size === 0) this._sessions.delete(sessionId);
+		else this._sessions.set(sessionId, replacement);
 	}
 
 	public clearSession(sessionId: SessionId): void {
 		this._sessions.delete(sessionId);
-		this._identities.delete(sessionId);
 	}
 
 	public clearAll(): void {
 		this._sessions.clear();
-		this._identities.clear();
 	}
 
-	private _addIdentity(sessionId: SessionId, thoughtId: ThoughtId): void {
-		const identities = this._identities.get(sessionId) ?? new Map<ThoughtId, number>();
-		identities.set(thoughtId, (identities.get(thoughtId) ?? 0) + 1);
-		this._identities.set(sessionId, identities);
-	}
-
-	private _removeIdentity(sessionId: SessionId, thoughtId: ThoughtId): void {
-		const identities = this._identities.get(sessionId);
-		const count = identities?.get(thoughtId);
-		if (identities === undefined || count === undefined) return;
-		if (count > 1) identities.set(thoughtId, count - 1);
-		else identities.delete(thoughtId);
-		if (identities.size === 0) this._identities.delete(sessionId);
-	}
-
-	private _addToSession(session: Map<number, Map<ThoughtId, number>>, thought: ThoughtData): void {
+	private _addToSession(session: SessionReferences, thought: ThoughtData, inBranch: boolean): void {
 		if (thought.id === undefined) return;
-		let bucket = session.get(thought.thought_number);
+		let identity = session.identities.get(thought.id);
+		if (identity === undefined) {
+			identity = { copies: [], branchCopies: 0 };
+			session.identities.set(thought.id, identity);
+		}
+		identity.copies.push(thought);
+		if (inBranch) identity.branchCopies += 1;
+		let bucket = session.idsByNumber.get(thought.thought_number);
 		if (bucket === undefined) {
 			bucket = new Map();
-			session.set(thought.thought_number, bucket);
+			session.idsByNumber.set(thought.thought_number, bucket);
 		}
 		bucket.set(thought.id, (bucket.get(thought.id) ?? 0) + 1);
+	}
+
+	private _removeNumber(
+		session: SessionReferences,
+		thoughtNumber: number,
+		thoughtId: ThoughtId
+	): void {
+		const bucket = session.idsByNumber.get(thoughtNumber);
+		const count = bucket?.get(thoughtId);
+		if (bucket === undefined || count === undefined) return;
+		if (count > 1) bucket.set(thoughtId, count - 1);
+		else bucket.delete(thoughtId);
+		if (bucket.size === 0) session.idsByNumber.delete(thoughtNumber);
 	}
 }

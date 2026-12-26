@@ -87,4 +87,44 @@ describe('ThoughtReferenceIndex', () => {
 		expect(index.resolve(SESSION, 1)).toEqual({ kind: 'missing' });
 		expect(index.resolve(other, 2)).toEqual({ kind: 'missing' });
 	});
+
+	it('lists every retained copy of an id and tells whether a branch holds one', () => {
+		const index = new ThoughtReferenceIndex();
+		const id = asThoughtId('shared');
+		const inHistory = createTestThought({ id, thought_number: 2 });
+		const [inFirst, inSecond] = [{ ...inHistory }, { ...inHistory }];
+
+		index.replaceSession(SESSION, [inHistory], [inFirst, inSecond]);
+		expect(index.copies(SESSION, id)).toEqual([inHistory, inFirst, inSecond]);
+		expect(index.copies(SESSION, id)[1]).toBe(inFirst);
+
+		index.remove(SESSION, inFirst, true);
+		expect(index.hasInBranch(SESSION, id)).toBe(true);
+		index.remove(SESSION, inSecond, true);
+		expect(index.hasInBranch(SESSION, id)).toBe(false);
+		expect(index.has(SESSION, id)).toBe(true);
+		expect(index.copies(SESSION, id)).toEqual([inHistory]);
+
+		index.add(SESSION, inHistory, true);
+		index.remove(SESSION, inHistory);
+		expect(index.hasInBranch(SESSION, id)).toBe(true);
+		expect(index.resolve(SESSION, 2)).toEqual({ kind: 'unique', thoughtId: id });
+
+		index.remove(SESSION, inHistory, true);
+		expect(index.has(SESSION, id)).toBe(false);
+		expect(index.hasInBranch(SESSION, id)).toBe(false);
+		expect(index.copies(SESSION, id)).toEqual([]);
+		expect(index.resolve(SESSION, 2)).toEqual({ kind: 'missing' });
+	});
+
+	it('keeps the copies of an id when a record that is not one of them is removed', () => {
+		const index = new ThoughtReferenceIndex();
+		const kept = createTestThought({ id: 'kept', thought_number: 2 });
+		index.add(SESSION, kept);
+
+		index.remove(SESSION, { ...kept });
+
+		expect(index.copies(SESSION, asThoughtId('kept'))).toEqual([kept]);
+		expect(index.resolve(SESSION, 2).kind).toBe('unique');
+	});
 });

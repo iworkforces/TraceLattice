@@ -2,7 +2,7 @@
  * Tests for the EdgeStore implementation.
  */
 
-import { asSessionId, asThoughtId, type ThoughtId } from '../../../contracts/ids.js';
+import { asEdgeId, asSessionId, asThoughtId, type ThoughtId } from '../../../contracts/ids.js';
 import { describe, it, expect } from 'vitest';
 import { EdgeStore } from '../../../core/graph/EdgeStore.js';
 import { generateUlid } from '../../../core/ids.js';
@@ -359,6 +359,78 @@ describe('EdgeStore', () => {
 			expect(store.edgesForSession(asSessionId('s1')).map((edge) => edge.createdAt)).toEqual([
 				100, 200, 300,
 			]);
+		});
+
+		it('checks only the edges attached to the dropped thoughts', () => {
+			// Given: a chain of thoughts that all hang on one hub as well.
+			const reads: string[] = [];
+			const store = new EdgeStore();
+			const counted = (edge: Edge): Edge =>
+				new Proxy(edge, {
+					get: (target, key, receiver) => {
+						reads.push(target.id);
+						return Reflect.get(target, key, receiver) as unknown;
+					},
+				});
+			for (let index = 1; index <= 50; index++) {
+				const next = createTestEdge({ from: `t${index}`, to: `t${index + 1}`, sessionId: 's1' });
+				const hub = createTestEdge({ from: 'hub', to: `t${index}`, sessionId: 's1' });
+				store.addEdge(counted({ ...next, id: asEdgeId(`next-${index}`) }));
+				store.addEdge(counted({ ...hub, id: asEdgeId(`hub-${index}`) }));
+			}
+			const gone = asThoughtId('t7');
+			const everyThought = { has: () => true };
+			const everyOtherThought = { has: (id: ThoughtId) => id !== gone };
+			store.pruneSession(asSessionId('s1'), everyThought, everyThought, []);
+			reads.length = 0;
+
+			// When
+			const removed = store.pruneSession(asSessionId('s1'), everyOtherThought, everyOtherThought, [
+				gone,
+			]);
+
+			// Then
+			expect(removed).toBe(3);
+			expect(new Set(reads)).toEqual(new Set(['next-6', 'next-7', 'hub-7']));
+			expect(store.size(asSessionId('s1'))).toBe(97);
+			expect(store.outgoing(asSessionId('s1'), 'hub')).toHaveLength(49);
+			expect(store.outgoing(asSessionId('s1'), 't6')).toEqual([]);
+			expect(store.incoming(asSessionId('s1'), 't8').map(({ from }) => from)).toEqual(['hub']);
+			expect(store.outgoing(asSessionId('s1'), gone)).toEqual([]);
+			expect(store.incoming(asSessionId('s1'), gone)).toEqual([]);
+		});
+
+		it('drops the branch edge of a retained thought that no branch holds any more', () => {
+			const store = new EdgeStore();
+			const branch = createTestEdge({ from: 'a', to: 'b', sessionId: 's1', kind: 'branch' });
+			const sequence = createTestEdge({ from: 'a', to: 'b', sessionId: 's1' });
+			const onward = createTestEdge({ from: 'b', to: 'c', sessionId: 's1', kind: 'branch' });
+			for (const edge of [branch, sequence, onward]) store.addEdge(edge);
+
+			const removed = store.pruneSession(
+				asSessionId('s1'),
+				retained('a', 'b', 'c'),
+				retained('c'),
+				[asThoughtId('b')]
+			);
+
+			expect(removed).toBe(1);
+			expect(store.edgesForSession(asSessionId('s1'))).toEqual([sequence, onward]);
+			expect(store.incoming(asSessionId('s1'), 'b')).toEqual([sequence]);
+		});
+
+		it('checks an edge once after it was added and then only when a thought at its end is dropped', () => {
+			const store = new EdgeStore();
+			const kept = createTestEdge({ from: 'a', to: 'b', sessionId: 's1' });
+			const dangling = createTestEdge({ from: 'a', to: 'unknown', sessionId: 's1' });
+			store.addEdge(kept);
+			store.addEdge(dangling);
+
+			expect(store.pruneSession(asSessionId('s1'), retained('a', 'b'), retained(), [])).toBe(1);
+			expect(store.pruneSession(asSessionId('s1'), retained(), retained(), [])).toBe(0);
+			expect(store.edgesForSession(asSessionId('s1'))).toEqual([kept]);
+			expect(store.pruneSession(asSessionId('s1'), retained(), retained())).toBe(1);
+			expect(store.size()).toBe(0);
 		});
 
 		it('returns zero when the session is unknown', () => {

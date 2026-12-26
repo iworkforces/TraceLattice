@@ -138,6 +138,9 @@ export interface IOutcomeRecorder {
 	readonly enabled: boolean;
 }
 
+/** Answers whether a thought id belongs to a set, which need not exist as a collection. */
+export type ThoughtIdLookup = Pick<ReadonlySet<ThoughtId>, 'has'>;
+
 /**
  * Edge store interface for managing directed acyclic graph edges.
  *
@@ -204,12 +207,16 @@ export interface IEdgeStore {
 	 * Remove unless both endpoints are retained; leave other sessions untouched and delete empty containers.
 	 * @param sessionId - Session whose edges should be pruned
 	 * @param retainedThoughtIds - Union of all retained thought ids in the session
+	 * @param retainedBranchThoughtIds - Retained targets for branch edges; not checked if omitted
+	 * @param droppedThoughtIds - Every thought that lost a copy since the last prune. Then only their
+	 * edges and those added since that prune are checked; every edge if omitted
 	 * @returns The exact number of removed edges
 	 */
 	pruneSession(
 		sessionId: SessionId,
-		retainedThoughtIds: ReadonlySet<ThoughtId>,
-		retainedBranchThoughtIds?: ReadonlySet<ThoughtId>
+		retainedThoughtIds: ThoughtIdLookup,
+		retainedBranchThoughtIds?: ThoughtIdLookup,
+		droppedThoughtIds?: Iterable<ThoughtId>
 	): number;
 
 	/**
