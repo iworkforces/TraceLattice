@@ -441,6 +441,25 @@ describe('ServerConfig', () => {
 		});
 	});
 
+	describe('tool interleave timing', () => {
+		it('should accept a sweep interval up to 2147483647', () => {
+			expect(new ServerConfig({ toolInterleaveSweepMs: 2_147_483_647 }).toolInterleaveSweepMs).toBe(
+				2_147_483_647
+			);
+		});
+
+		it.each([2_147_483_648, 1e12])('should throw for a sweep interval of %s', (value) => {
+			const construct = () => new ServerConfig({ toolInterleaveSweepMs: value });
+
+			expect(construct).toThrow(ConfigurationError);
+			expect(construct).toThrow(`toolInterleaveSweepMs must not exceed 2147483647, got ${value}`);
+		});
+
+		it('should keep accepting a longer TTL, which never becomes a timer delay', () => {
+			expect(new ServerConfig({ toolInterleaveTtlMs: 1e12 }).toolInterleaveTtlMs).toBe(1e12);
+		});
+	});
+
 	describe('boolean settings', () => {
 		type Flag = Exclude<keyof FeatureFlags, 'reasoningStrategy'>;
 		const settings: ReadonlyArray<readonly [string, (value: unknown) => ServerConfigOptions]> = [

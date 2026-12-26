@@ -12,6 +12,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { ConfigurationError } from './errors.js';
 import type { PersistenceConfig } from './contracts/PersistenceBackend.js';
+import { MAX_TIMER_DELAY_MS } from './utils.js';
 
 /**
  * Configuration options for creating a `ServerConfig` instance.
@@ -134,7 +135,7 @@ export interface ServerConfigOptions {
 	toolInterleaveTtlMs?: number;
 
 	/**
-	 * Sweep interval in milliseconds for SuspensionStore expiration cleanup.
+	 * Sweep interval in milliseconds for SuspensionStore expiration cleanup, at most 2147483647.
 	 * @default 60000
 	 */
 	toolInterleaveSweepMs?: number;
@@ -268,7 +269,8 @@ export class ServerConfig {
 		this.toolInterleaveSweepMs = this.validatePositiveMs(
 			options.toolInterleaveSweepMs,
 			60000,
-			'toolInterleaveSweepMs'
+			'toolInterleaveSweepMs',
+			MAX_TIMER_DELAY_MS
 		);
 		this.maxSessionsPerOwner = this.validateMaxSessionsPerOwner(options.maxSessionsPerOwner);
 	}
@@ -504,7 +506,6 @@ export class ServerConfig {
 	 */
 	private validatePersistenceWriteTimeout(value?: number): number {
 		const defaultValue = 5000;
-		const maximum = 2_147_483_647;
 		if (value === undefined || value === null) return defaultValue;
 		if (typeof value !== 'number' || !Number.isFinite(value)) {
 			throw new ConfigurationError(`persistenceWriteTimeout must be a finite number, got ${value}`);
@@ -512,9 +513,9 @@ export class ServerConfig {
 		if (value <= 0) {
 			throw new ConfigurationError(`persistenceWriteTimeout must be greater than 0, got ${value}`);
 		}
-		if (value > maximum) {
+		if (value > MAX_TIMER_DELAY_MS) {
 			throw new ConfigurationError(
-				`persistenceWriteTimeout must not exceed ${maximum}, got ${value}`
+				`persistenceWriteTimeout must not exceed ${MAX_TIMER_DELAY_MS}, got ${value}`
 			);
 		}
 		return value;
@@ -573,13 +574,15 @@ export class ServerConfig {
 	 * @param value - The value to validate
 	 * @param defaultValue - Default applied if value is undefined/null
 	 * @param fieldName - Field name for error messages
+	 * @param maximum - Largest accepted value; needed only where the value becomes a timer delay
 	 * @returns The validated millisecond value
 	 * @private
 	 */
 	private validatePositiveMs(
 		value: number | undefined,
 		defaultValue: number,
-		fieldName: string
+		fieldName: string,
+		maximum = Number.POSITIVE_INFINITY
 	): number {
 		if (value === undefined || value === null) return defaultValue;
 		if (typeof value !== 'number' || !Number.isFinite(value)) {
@@ -587,6 +590,9 @@ export class ServerConfig {
 		}
 		if (value < 1) {
 			throw new ConfigurationError(`${fieldName} must be at least 1, got ${value}`);
+		}
+		if (value > maximum) {
+			throw new ConfigurationError(`${fieldName} must not exceed ${maximum}, got ${value}`);
 		}
 		return value;
 	}

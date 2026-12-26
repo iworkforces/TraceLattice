@@ -130,7 +130,7 @@ overrides, not another set of defaults.
 | `TRACELATTICE_PRETTY_LOG`               | `true`       | Only the literal `false` disables pretty logging; other values do not override a file setting |
 | `TRACELATTICE_SESSION_MAX_PER_OWNER`    | `50`         | Maximum isolated sessions per owner                                                           |
 | `TRACELATTICE_TOOL_INTERLEAVE_TTL_MS`   | `60000`      | Suspended tool-call token TTL in ms                                                           |
-| `TRACELATTICE_TOOL_INTERLEAVE_SWEEP_MS` | `60000`      | Expired suspension cleanup interval in ms                                                     |
+| `TRACELATTICE_TOOL_INTERLEAVE_SWEEP_MS` | `60000`      | Expired suspension cleanup interval in ms, at most 2147483647                                 |
 
 ### Config files
 
@@ -170,7 +170,7 @@ features:
   newThoughtTypes: true
   outcomeRecording: true
 toolInterleaveTtlMs: 45000 # example override in milliseconds; default 60000
-toolInterleaveSweepMs: 55000 # example override in milliseconds; default 60000
+toolInterleaveSweepMs: 55000 # example override in milliseconds; default 60000, maximum 2147483647
 maxSessionsPerOwner: 50
 ```
 

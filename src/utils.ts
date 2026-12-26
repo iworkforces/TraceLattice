@@ -27,3 +27,6 @@
 export function assertNever(value: never, message?: string): never {
 	throw new Error(message ?? `Unexpected value: ${String(value)}`);
 }
+
+/** Longest delay Node and Bun timers hold; they turn anything above it into 1 ms. */
+export const MAX_TIMER_DELAY_MS = 2_147_483_647;

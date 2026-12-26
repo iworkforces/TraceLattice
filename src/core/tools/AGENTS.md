@@ -32,7 +32,7 @@ Contract: `src/contracts/suspension.ts`.
 ## DEFAULTS
 
 - Direct construct TTL **300_000** ms. Wired `ServerConfig` defaults TTL/sweep **60_000** ms.
-- Sweep **60_000** ms.
+- Sweep **60_000** ms, at most 2147483647. `ServerConfig` and the constructor refuse more, because a timer would turn it into 1 ms. The TTL has no such limit.
 - Per-record TTL, not per-session.
 
 ## FLOW

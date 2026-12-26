@@ -6,12 +6,11 @@
 
 import type { PersistenceBackend } from '../contracts/PersistenceBackend.js';
 import type { PersistenceWork, PersistenceWorkFailure } from '../contracts/persistence-work.js';
-import { assertNever } from '../utils.js';
+import { assertNever, MAX_TIMER_DELAY_MS } from '../utils.js';
 import { callWithinDeadline, type PersistenceCallOutcome } from './PersistenceCallDeadline.js';
 import { PersistenceWriteTimeoutError } from './PersistenceBufferErrors.js';
 
 const DEFAULT_RETRY_DELAYS = [100, 500, 2000] as const;
-const MAX_TIMER_DELAY_MS = 2_147_483_647;
 
 /** Async scheduler used between persistence attempts. */
 export type PersistenceDelay = (milliseconds: number) => Promise<void>;

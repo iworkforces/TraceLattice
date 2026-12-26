@@ -201,6 +201,31 @@ describe('InMemorySuspensionStore', () => {
 		}).not.toThrow();
 	});
 
+	it.each([2_147_483_648, Number.POSITIVE_INFINITY, Number.NaN])(
+		'refuses a sweep interval of %s, which a timer would turn into 1 ms',
+		(sweepIntervalMs) => {
+			expect(() => new InMemorySuspensionStore({ sweepIntervalMs })).toThrow(RangeError);
+			expect(() => new InMemorySuspensionStore({ sweepIntervalMs })).toThrow('2147483647');
+		}
+	);
+
+	it('sweeps with one timer at the largest interval', () => {
+		vi.useFakeTimers();
+		const interval = 2_147_483_647;
+		store = new InMemorySuspensionStore({ ttlMs: 1_000, sweepIntervalMs: interval });
+		const sweep = vi.spyOn(store, 'expireOlderThan');
+
+		store.start();
+		store.start();
+		expect(vi.getTimerCount()).toBe(1);
+		vi.advanceTimersByTime(interval - 1);
+		expect(sweep).not.toHaveBeenCalled();
+		vi.advanceTimersByTime(1);
+		expect(sweep).toHaveBeenCalledTimes(1);
+		vi.advanceTimersByTime(interval);
+		expect(sweep).toHaveBeenCalledTimes(2);
+	});
+
 	it('compareAndAdmit rejects a wrong canonical session without consuming the token', async () => {
 		const record = suspend({
 			sessionId: asSessionId('session-a'),
