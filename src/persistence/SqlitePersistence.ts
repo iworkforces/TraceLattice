@@ -61,8 +61,12 @@ function closeFailedStart(database: SqliteDatabase): unknown[] {
 	}
 }
 
+/** Sessions whose thoughts stay in memory between saves: as many as a server keeps live. */
+const MAX_KEPT_STATES = 100;
+
 export class SqlitePersistence implements PersistenceBackend {
-	// Valid while `data_version` still has this value, so while no other connection has committed.
+	// In the order of their last save. Valid while `data_version` still has this value, so while no
+	// other connection has committed.
 	private readonly _keptStates = new Map<SessionId, SqliteThoughtState>();
 	private _keptVersion: number | undefined;
 
@@ -506,8 +510,12 @@ export class SqlitePersistence implements PersistenceBackend {
 	}
 
 	private _keepState(sessionId: SessionId, state: SqliteThoughtState | undefined): void {
-		if (state === undefined || state.isEmpty) this._keptStates.delete(sessionId);
-		else this._keptStates.set(sessionId, state);
+		this._keptStates.delete(sessionId);
+		if (state === undefined || state.isEmpty) return;
+		this._keptStates.set(sessionId, state);
+		const [leastRecent] = this._keptStates.keys();
+		if (leastRecent === undefined || this._keptStates.size <= MAX_KEPT_STATES) return;
+		this._keptStates.delete(leastRecent);
 	}
 
 	private _loadState(sessionId: SessionId, replacedBranch?: BranchId): SqliteThoughtState {

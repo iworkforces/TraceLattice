@@ -1865,6 +1865,28 @@ describe('SqlitePersistence kept thought state', () => {
 		expect(cost).toEqual({ read: 0, decoded: 1 });
 	});
 
+	it('keeps the state of the hundred sessions saved last and reads an older one again', async () => {
+		// Given
+		const fixture = await openSession({ thoughts: 20, branches: 0 });
+		const saveOther = (index: number) => {
+			const other = asSessionId(`other-session-${index}`);
+			return fixture.persistence.saveThoughtForSession(
+				other,
+				createTestThought({ id: `other-${index}`, session_id: other })
+			);
+		};
+
+		// When
+		for (let index = 1; index < 100; index++) await saveOther(index);
+		const amongTheLast = await costOf(fixture, () => WRITES.thought(fixture.persistence, 'recent'));
+		for (let index = 1; index <= 100; index++) await saveOther(100 + index);
+		const pushedOut = await costOf(fixture, () => WRITES.thought(fixture.persistence, 'returned'));
+
+		// Then
+		expect(amongTheLast.read).toBe(0);
+		expect(pushedOut.read).toBe(22);
+	});
+
 	it('validates a branch without reading the session again when branches are not stored', async () => {
 		const fixture = await openSession({ thoughts: 50, branches: 5 }, { persistBranches: false });
 		expect(await costOf(fixture, () => WRITES.branch(fixture.persistence, 'unstored'))).toEqual({
