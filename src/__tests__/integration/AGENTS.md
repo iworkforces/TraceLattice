@@ -30,6 +30,7 @@ Cross-module + child-process harnesses. New multi-module work goes HERE, not sui
 - Disable persistence timers: `persistenceFlushInterval: 60_000` so flushes are explicit (`_flushBuffer()` / barrier).
 - Flags via constructor (see parent).
 - Temp dirs via `mkdtemp`; remove in `afterEach`. Close backends before `rm`.
+- Session retention never waits on real time. In process, fake only `Date`/`setInterval`/`clearInterval`, before constructing the transport. Against the built CLI, wait for expiry on `/health` `sessions`: it sits ahead of the 100/min rate limit.
 
 ## NOTES
 

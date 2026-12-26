@@ -1,7 +1,7 @@
 import { writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import type { HealthCheckResult } from '../../health/HealthChecker.js';
 import { INITIALIZE_PARAMS, postJson } from './ProtocolHarness.js';
 import {
@@ -9,6 +9,7 @@ import {
 	closeServer,
 	createTemporaryDirectory,
 	listenOnEphemeralPort,
+	type RunningProcess,
 	spawnCli,
 	stopChild,
 	withDeadline,
@@ -18,6 +19,17 @@ const retention = {
 	TRACELATTICE_STREAMABLE_HTTP_MAX_SESSIONS: '1',
 	TRACELATTICE_STREAMABLE_HTTP_SESSION_IDLE_TIMEOUT_MS: '300',
 	TRACELATTICE_STREAMABLE_HTTP_SESSION_SWEEP_INTERVAL_MS: '50',
+};
+// Capacity is asserted between two requests, so the first session must outlive any delay between them.
+const capacityRetention = {
+	...retention,
+	TRACELATTICE_STREAMABLE_HTTP_SESSION_IDLE_TIMEOUT_MS: '600000',
+};
+const initializeRequest = {
+	jsonrpc: '2.0',
+	id: 1,
+	method: 'initialize',
+	params: INITIALIZE_PARAMS,
 };
 
 afterEach(async () => {
@@ -43,6 +55,42 @@ async function cliEnvironment() {
 			TRACELATTICE_SHUTDOWN_DEADLINE_MS: undefined,
 		},
 	};
+}
+
+async function startHttpCli(overrides: Readonly<NodeJS.ProcessEnv>) {
+	const { port, env } = await cliEnvironment();
+	const running = spawnCli({ ...env, ...overrides });
+	await withDeadline(running.waitForStderr('running on Streamable HTTP'), 5000, 'HTTP readiness');
+	return { running, origin: `http://127.0.0.1:${port}` };
+}
+
+async function openSession(origin: string): Promise<string> {
+	const response = await postJson(`${origin}/mcp`, initializeRequest);
+	expect(response.status).toBe(200);
+	const session = response.headers.get('mcp-session-id');
+	if (session === null) throw new Error('Missing CLI transport session');
+	return session;
+}
+
+// /health is answered ahead of the rate limiter and touches no session, so it can be asked until the
+// sweep has run. Each request starts when the previous answer has arrived.
+async function waitForNoSessions(origin: string): Promise<void> {
+	const bound = AbortSignal.timeout(3000);
+	let health: { sessions: number };
+	do {
+		bound.throwIfAborted();
+		const response = await fetch(`${origin}/health`, { signal: AbortSignal.timeout(5000) });
+		health = JSON.parse(await response.text());
+	} while (health.sessions !== 0);
+}
+
+async function expectCleanExit(running: RunningProcess): Promise<void> {
+	running.child.kill('SIGTERM');
+	expect(await withDeadline(running.exited, 5000, 'valid CLI shutdown')).toEqual({
+		code: 0,
+		signal: null,
+	});
+	expect(running.stdout()).toBe('');
 }
 
 describe('built CLI invalid transport configuration rollback', () => {
@@ -72,39 +120,28 @@ describe('built CLI invalid transport configuration rollback', () => {
 });
 
 describe('built CLI transport retention', () => {
-	it('enforces capacity and releases idle transport sessions', async () => {
-		const { port, env } = await cliEnvironment();
-		const running = spawnCli({ ...env, ...retention });
-		await withDeadline(running.waitForStderr('running on Streamable HTTP'), 5000, 'HTTP readiness');
-		const url = `http://127.0.0.1:${port}/mcp`;
-		const request = { jsonrpc: '2.0', id: 1, method: 'initialize', params: INITIALIZE_PARAMS };
-		const first = await postJson(url, request);
-		expect(first.status).toBe(200);
-		const session = first.headers.get('mcp-session-id');
-		if (session === null) throw new Error('Missing CLI transport session');
-		const full = await postJson(url, { ...request, id: 2 });
+	it('rejects a second session at capacity', async () => {
+		const { running, origin } = await startHttpCli(capacityRetention);
+		await openSession(origin);
+		const full = await postJson(`${origin}/mcp`, initializeRequest);
 		expect(full.status).toBe(503);
 		expect(full.body?.error?.code).toBe(-32000);
-		// Headerless admission probes do not refresh the old session's idle clock.
-		await vi.waitFor(
-			async () => {
-				expect((await postJson(url, { ...request, id: 3 })).status).toBe(200);
-			},
-			{ timeout: 3000, interval: 25 }
-		);
+		await expectCleanExit(running);
+	});
+
+	it('releases an idle transport session', async () => {
+		const { running, origin } = await startHttpCli(retention);
+		const session = await openSession(origin);
+		await waitForNoSessions(origin);
 		const expired = await postJson(
-			url,
-			{ jsonrpc: '2.0', id: 4, method: 'tools/list' },
+			`${origin}/mcp`,
+			{ jsonrpc: '2.0', id: 2, method: 'tools/list' },
 			{ 'mcp-session-id': session }
 		);
 		expect(expired.status).toBe(404);
 		expect(expired.body?.error?.code).toBe(-32001);
-		running.child.kill('SIGTERM');
-		expect(await withDeadline(running.exited, 5000, 'valid CLI shutdown')).toEqual({
-			code: 0,
-			signal: null,
-		});
-		expect(running.stdout()).toBe('');
+		expect(await openSession(origin)).not.toBe(session);
+		await expectCleanExit(running);
 	});
 
 	it('starts stdio while ignoring garbage HTTP-only variables', async () => {
@@ -125,7 +162,6 @@ describe('built CLI transport retention', () => {
 
 describe('built CLI readiness probes', () => {
 	async function startReadyCli(persistence: 'disabled' | 'file') {
-		const { port, env } = await cliEnvironment();
 		const directory = await createTemporaryDirectory('tracelattice-cli-ready-');
 		const dataDir = join(directory, 'data');
 		const configPath = join(directory, 'config.json');
@@ -137,10 +173,9 @@ describe('built CLI readiness probes', () => {
 					: {}
 			)
 		);
-		const running = spawnCli({ ...env, TRACELATTICE_CONFIG: configPath });
-		await withDeadline(running.waitForStderr('running on Streamable HTTP'), 5000, 'HTTP readiness');
+		const { origin } = await startHttpCli({ TRACELATTICE_CONFIG: configPath });
 		const ready = async () => {
-			const response = await fetch(`http://127.0.0.1:${port}/ready`, {
+			const response = await fetch(`${origin}/ready`, {
 				signal: AbortSignal.timeout(5000),
 			});
 			const body: HealthCheckResult = JSON.parse(await response.text());

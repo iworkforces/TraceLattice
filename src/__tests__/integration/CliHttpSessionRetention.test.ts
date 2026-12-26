@@ -25,6 +25,8 @@ type Fixture = {
 	url: string;
 };
 const fixtures: Fixture[] = [];
+const IDLE_TIMEOUT_MS = 150;
+const SWEEP_INTERVAL_MS = 10;
 
 async function startFixture(): Promise<Fixture> {
 	const config = parseCliTransportConfig({
@@ -32,8 +34,8 @@ async function startFixture(): Promise<Fixture> {
 		TRACELATTICE_STREAMABLE_HTTP_PORT: '0',
 		TRACELATTICE_STREAMABLE_HTTP_HOST: '127.0.0.1',
 		TRACELATTICE_STREAMABLE_HTTP_MAX_SESSIONS: '1',
-		TRACELATTICE_STREAMABLE_HTTP_SESSION_IDLE_TIMEOUT_MS: '150',
-		TRACELATTICE_STREAMABLE_HTTP_SESSION_SWEEP_INTERVAL_MS: '10',
+		TRACELATTICE_STREAMABLE_HTTP_SESSION_IDLE_TIMEOUT_MS: String(IDLE_TIMEOUT_MS),
+		TRACELATTICE_STREAMABLE_HTTP_SESSION_SWEEP_INTERVAL_MS: String(SWEEP_INTERVAL_MS),
 	});
 	if (config.kind !== 'streamable-http') throw new Error('Expected HTTP config');
 	const thinking = await createServer({
@@ -62,6 +64,9 @@ async function startFixture(): Promise<Fixture> {
 			return { content: [{ type: 'text', text: 'released' }] };
 		}
 	);
+	// The sweep interval and the idle clock move only when a test advances them. setTimeout stays real
+	// for the request and test deadlines.
+	vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] });
 	const transport = new StreamableHttpTransport({
 		port: config.port,
 		host: config.host,
@@ -82,6 +87,7 @@ afterEach(async () => {
 	for (const fixture of fixtures.splice(0)) {
 		fixture.release.resolve();
 		await fixture.transport.stop();
+		vi.useRealTimers();
 		await fixture.thinking.stop();
 	}
 	vi.restoreAllMocks();
@@ -122,15 +128,16 @@ describe('CLI HTTP session retention wiring', () => {
 	it('rejects capacity, sweeps idle sessions and admits a fresh initialize', async () => {
 		const { transport, url } = await startFixture();
 		const session = await initialize(url);
-		const full = await postJson(url, {
-			jsonrpc: '2.0',
-			id: 2,
-			method: 'initialize',
-			params: INITIALIZE_PARAMS,
-		});
+		const second = { jsonrpc: '2.0', id: 2, method: 'initialize', params: INITIALIZE_PARAMS };
+		const full = await postJson(url, second);
 		expect(full.status).toBe(503);
 		expect(full.body?.error?.code).toBe(-32000);
-		await vi.waitFor(() => expect(transport.clientCount).toBe(0), { timeout: 2000, interval: 10 });
+		vi.advanceTimersByTime(IDLE_TIMEOUT_MS - SWEEP_INTERVAL_MS);
+		// A rejected initialize must not refresh the idle clock of the session holding the slot.
+		expect((await postJson(url, second)).status).toBe(503);
+		expect(transport.clientCount).toBe(1);
+		vi.advanceTimersByTime(SWEEP_INTERVAL_MS);
+		expect(transport.clientCount).toBe(0);
 		const expired = await postJson(
 			url,
 			{ jsonrpc: '2.0', id: 3, method: 'tools/list' },
@@ -150,11 +157,7 @@ describe('CLI HTTP session retention wiring', () => {
 			{ 'mcp-session-id': session }
 		);
 		await withDeadline(started.promise, 2000, 'accepted barrier');
-		const acceptedAt = Date.now();
-		await vi.waitFor(() => expect(Date.now() - acceptedAt).toBeGreaterThan(300), {
-			timeout: 2000,
-			interval: 10,
-		});
+		vi.advanceTimersByTime(2 * IDLE_TIMEOUT_MS);
 		expect(transport.clientCount).toBe(1);
 		let stopped = false;
 		const stopping = transport.stop().then(() => {
@@ -183,7 +186,8 @@ describe('transport and thought session separation', () => {
 		const manager: unknown = Reflect.get(thinking.history, '_sessionManager');
 		if (typeof manager !== 'object' || manager === null) throw new Error('Missing TTL policy');
 		expect(Reflect.get(manager, '_sessionTtlMs')).toBe(30 * 60 * 1000);
-		await vi.waitFor(() => expect(transport.clientCount).toBe(0), { timeout: 2000, interval: 10 });
+		vi.advanceTimersByTime(IDLE_TIMEOUT_MS);
+		expect(transport.clientCount).toBe(0);
 		expect(sessions.get('retained-thoughts')).toBe(state);
 		expect(Reflect.get(state, 'lastAccessedAt')).toBe(lastAccessedAt);
 		expect(Reflect.get(state, 'owner')).toBe(owner);
