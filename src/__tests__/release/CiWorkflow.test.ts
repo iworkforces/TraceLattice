@@ -91,7 +91,7 @@ describe('CI workflow release policy', () => {
 		]);
 	});
 
-	it('runs the canonical library gate on the exact Node matrix', async () => {
+	it('runs the canonical library gate on the exact Node matrix with the Bun its tests need', async () => {
 		// Given
 		const libraryJob = getJob(await readWorkflow(), 'library');
 		// When
@@ -103,7 +103,12 @@ describe('CI workflow release policy', () => {
 		expect(libraryJob['runs-on']).toBe('ubuntu-latest');
 		expect(new Set(nodeVersions)).toEqual(new Set(['24.x', '26.x']));
 		expectPinnedNodeSteps(libraryJob, '${{ matrix.node-version }}');
-		expect(runCommands).toEqual(['npm install', 'npm run verify:library']);
+		expect(getStepByUses(libraryJob, setupBunAction).with).toEqual({ 'bun-version': '1.4.2' });
+		expect(runCommands).toEqual([
+			'test "$(bun --version)" = "1.4.2"',
+			'npm install',
+			'npm run verify:library',
+		]);
 	});
 
 	it('makes native SQLite conformance mandatory on Node 26', async () => {
