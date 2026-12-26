@@ -24,10 +24,10 @@ persistence/
 
 ## BACKENDS
 
-| Backend   | Storage                           | Notes                                                       |
-| --------- | --------------------------------- | ----------------------------------------------------------- |
-| Memory    | 4 `Map`s by `SessionId`           | In-memory sink. `enabled: false` → factory `null`. Omitted `backend` throws (no memory fallback) |
-| File v2   | **one** `<dataDir>/snapshot.json` | Exclusive lock; full rewrite; not `edges/{session}.json`    |
+| Backend   | Storage                           | Notes                                                                                                                     |
+| --------- | --------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| Memory    | 4 `Map`s by `SessionId`           | In-memory sink. `enabled: false` → factory `null`. Omitted `backend` throws (no memory fallback)                          |
+| File v2   | **one** `<dataDir>/snapshot.json` | Exclusive lock; full rewrite; not `edges/{session}.json`                                                                  |
 | SQLite v2 | tables + `schema_version=(1,2)`   | WAL unless `enableWAL === false`; Bun uses built-in `bun:sqlite`, Node uses optional `better-sqlite3`; no driver fallback |
 
 All three implement the indivisible, session-scoped `PersistenceBackend`. Every thought, branch, edge, summary, and single-session clear operation carries an explicit named `SessionId`; no backend recognizes a default or `__global__` session.
@@ -41,7 +41,7 @@ All three implement the indivisible, session-scoped `PersistenceBackend`. Every 
 - `listSessions()` and `clearAll()` are explicit all-session administration. They do not imply that a scoped operation may omit its session.
 - Edges/summaries are replace-sets per session. Scope mismatch → `PersistenceScopeMismatchError`.
 - File and SQLite startup validate the exact v2 shape and fail closed on incompatible storage.
-- File and SQLite remain v2 with no migration or version bump. `repairRetainedBacktracks` rewrites retained copies in memory only (no storage write), ignores a missing target, and rejects an ambiguous numeric target. Already-pruned or evicted evidence cannot be recovered.
+- File and SQLite remain v2 with no migration or version bump. `repairRetainedBacktracks` rewrites retained copies in memory only (no storage write), ignores a missing target, and rejects an ambiguous numeric target. Only thoughts admitted before a backtrack can make its target ambiguous: branch-only rows precede all history rows, and rows after the backtrack in its own collection never count. Order between branch-only rows of different branches is not stored, so those stay candidates and two of them still fail closed. The result names the branches it changed (`repairedBranchIds`). Already-pruned or evicted evidence cannot be recovered.
 
 ## ANTI-PATTERNS
 

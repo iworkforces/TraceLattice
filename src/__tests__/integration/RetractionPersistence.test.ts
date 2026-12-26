@@ -78,6 +78,26 @@ const fixtures: readonly ReopenFixture[] = [
 			};
 		},
 	},
+	{
+		name: 'SQLite',
+		create: async (maxHistorySize) => {
+			const dataDir = await mkdtemp(join(tmpdir(), 'tracelattice-retraction-sqlite-'));
+			const options = { dbPath: join(dataDir, 'history.db'), maxHistorySize };
+			let current = await SqlitePersistence.create(options);
+			return {
+				backend: current,
+				reopen: async () => {
+					await current.close();
+					current = await SqlitePersistence.create(options);
+					return current;
+				},
+				cleanup: async () => {
+					await current.close();
+					await rm(dataDir, { recursive: true, force: true });
+				},
+			};
+		},
+	},
 ];
 
 describe.each(fixtures)('$name atomic retraction persistence', ({ create }) => {
@@ -163,6 +183,81 @@ describe.each(fixtures)('$name atomic retraction persistence', ({ create }) => {
 		}
 	});
 });
+
+describe.each(fixtures)(
+	'$name restart after a backed-out thought number is reused',
+	({ create }) => {
+		const managers: HistoryManager[] = [];
+
+		afterEach(async () => {
+			for (const manager of managers.splice(0)) await manager.shutdown();
+		});
+
+		function manage(persistence: PersistenceBackend): HistoryManager {
+			const manager = new HistoryManager({ persistence, persistenceFlushInterval: 60_000 });
+			managers.push(manager);
+			return manager;
+		}
+
+		it('retracts only the thought admitted before the backtrack and rewrites nothing', async () => {
+			const fixture = await create();
+			try {
+				const live = manage(fixture.backend);
+				live.addThought(createTestThought({ id: 'one', session_id: sessionId, thought_number: 1 }));
+				live.addThought(
+					createTestThought({
+						id: 'first-two',
+						session_id: sessionId,
+						thought_number: 2,
+						branch_id: branchId,
+						branch_from_thought: 1,
+					})
+				);
+				live.addThought(
+					createTestThought({
+						id: 'back-out',
+						session_id: sessionId,
+						thought_number: 3,
+						thought_type: 'backtrack',
+						backtrack_target: 2,
+					})
+				);
+				live.addThought(
+					createTestThought({
+						id: 'second-two',
+						session_id: sessionId,
+						thought_number: 2,
+						branch_id: branchId,
+						branch_from_thought: 1,
+					})
+				);
+				await live.shutdown();
+				const reopened = await fixture.reopen();
+				const stored = structuredClone(await reopened.loadAllSessionsForRestore());
+
+				const restarted = manage(reopened);
+				await restarted.loadFromPersistence();
+
+				const marks = (thoughts: readonly ThoughtData[] | undefined) =>
+					thoughts?.map((thought) => [thought.id, thought.retracted === true]);
+				expect(marks(restarted.getHistory(sessionId))).toEqual([
+					['one', false],
+					['first-two', true],
+					['back-out', false],
+					['second-two', false],
+				]);
+				expect(marks(restarted.getBranch(branchId, sessionId))).toEqual([
+					['first-two', true],
+					['second-two', false],
+				]);
+				await restarted.shutdown();
+				expect(await reopened.loadAllSessionsForRestore()).toEqual(stored);
+			} finally {
+				await fixture.cleanup();
+			}
+		});
+	}
+);
 
 describe('HistoryManager atomic backtrack pipeline', () => {
 	it('corrects an already-flushed branch-only target without DAG storage', async () => {
