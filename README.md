@@ -281,6 +281,24 @@ reset, so durable history keeps accepted order. Each rejection retries the retai
 and timer and size-triggered drains retry them on a backoff capped at one minute, so the backlog clears
 once the backend is back.
 
+When a write cannot be saved, the server logs one line at level `error`. Look for
+`Persistence write failed` on stderr:
+
+```text
+[2026-12-26T09:15:45.038Z] [ERROR] [SequentialThinking] Persistence write failed; it is kept and retried {"sessionId":"billing-review","kind":"thought","attempts":4,"heldWrites":50,"code":"ENOSPC","error":{"name":"Error","message":"ENOSPC: no space left on device, write","code":"ENOSPC"}}
+```
+
+`code` says what broke, for example `ENOSPC` or `SQLITE_FULL` for a full disk and `EACCES` for a missing
+permission; `error` is the backend's error with its causes. `kind` is the write that failed: `thought`,
+`backtrack`, `branch`, `edge` or `summary`. `heldWrites` counts the accepted writes of that session that
+were waiting behind it when the line was written. They exist only in memory, so fix the cause before
+you restart the process. The line appears once per failure: retries stay silent, whether they fail or
+succeed, and in Streamable HTTP mode `GET /ready` shows how many writes still wait. The server puts no
+thought text in this line; it prints the messages of a backend's errors, but none of their other
+fields. A write that ran into `persistenceWriteTimeout` logs the warning `Persistence write timed out`
+instead. Library callers find the same facts on `PersistenceDrainError`: `failures`, `heldWrites`, and
+the first failure's `cause`.
+
 ## Transports
 
 Set `TRACELATTICE_TRANSPORT_TYPE` to pick one:

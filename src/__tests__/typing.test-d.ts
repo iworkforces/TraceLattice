@@ -263,7 +263,8 @@ function _classifyRootError(caught: unknown): readonly unknown[] {
 	}
 	if (caught instanceof PersistenceDrainError) {
 		const failures: readonly PersistenceWorkFailure[] = caught.failures;
-		return [failures];
+		const heldWrites: number = caught.heldWrites;
+		return [failures, heldWrites];
 	}
 	if (caught instanceof SessionLifecycleClosedError) {
 		const phase: SessionLifecycleClosedPhase = caught.phase;

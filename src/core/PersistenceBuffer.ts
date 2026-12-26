@@ -8,9 +8,14 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 
 import type { PersistenceBackend } from '../contracts/PersistenceBackend.js';
 import type { BranchId, SessionId, ThoughtId } from '../contracts/ids.js';
-import type { PersistenceWork, PersistenceWorkToken } from '../contracts/persistence-work.js';
+import type {
+	PersistenceWork,
+	PersistenceWorkFailure,
+	PersistenceWorkToken,
+} from '../contracts/persistence-work.js';
 import type { PersistenceBacklogView } from '../contracts/persistence-backlog.js';
 import {
+	LoggedPersistenceCause,
 	PersistenceBacklogFullError,
 	PersistenceDrainError,
 	PersistenceSessionAdmissionClosedError,
@@ -488,7 +493,7 @@ export class PersistenceBuffer {
 	): unknown {
 		if (reason instanceof PersistenceDrainError) {
 			const failures = reason.failures.filter((failure) => failure.sessionId === sessionId);
-			if (failures.length > 0) return new PersistenceDrainError(failures);
+			if (failures.length > 0) return this._drainError(failures);
 		} else if (!(reason instanceof PersistenceWriteTimeoutError)) {
 			return reason;
 		}
@@ -964,11 +969,35 @@ export class PersistenceBuffer {
 			this._queue.acknowledgeSuccess(work);
 			return;
 		}
-		if (this._queue.acknowledgeFailure(work, result)) generation.retainedNewFailure = true;
+		const newlyRetained = this._queue.acknowledgeFailure(work, result);
+		if (newlyRetained) generation.retainedNewFailure = true;
 		if (result.cause instanceof PersistenceWriteTimeoutError) {
 			generation.stalledWriteRetained = this._queue.isRetainedFailure(work);
 			this._closeWriteGate(generation, { kind: 'work', work, error: result.cause });
+		} else if (newlyRetained) {
+			this._logRetainedFailure(result);
 		}
+	}
+
+	/** Written once per failure: later attempts of the same write, or of its replacement, are silent. */
+	private _logRetainedFailure(failure: PersistenceWorkFailure): void {
+		const error = LoggedPersistenceCause.from(failure.cause);
+		this._logger.error('Persistence write failed; it is kept and retried', {
+			sessionId: failure.sessionId,
+			kind: failure.kind,
+			attempts: failure.attempts,
+			heldWrites: this._queue.heldWriteCount(failure),
+			code: error.rootCode,
+			error,
+		});
+	}
+
+	private _drainError(failures: readonly PersistenceWorkFailure[]): PersistenceDrainError {
+		const held = failures.map((failure) => this._queue.heldWriteCount(failure));
+		return new PersistenceDrainError(
+			failures,
+			held.reduce((sum, count) => sum + count, 0)
+		);
 	}
 
 	/**
@@ -1171,7 +1200,7 @@ export class PersistenceBuffer {
 	private _generationSettlement(generation: ActiveDrain): DrainSettlement {
 		const { failures } = this._queue.generationResult(generation.selectedTokens);
 		if (failures.length > 0) {
-			return { kind: 'rejected', reason: new PersistenceDrainError(failures) };
+			return { kind: 'rejected', reason: this._drainError(failures) };
 		}
 		const timeout = generation.stalledWrite ?? generation.gateError;
 		if (timeout !== null) return { kind: 'rejected', reason: timeout };
@@ -1229,12 +1258,11 @@ export class PersistenceBuffer {
 			generation.mode === 'background' ? undefined : generation.selectedTokens,
 			sessionId
 		);
-		if (failures.length > 0)
-			return { kind: 'rejected', reason: new PersistenceDrainError(failures) };
+		if (failures.length > 0) return { kind: 'rejected', reason: this._drainError(failures) };
 		const blocking = this._queue.blockingFailure(sessionId);
 		return blocking === undefined
 			? { kind: 'resolved' }
-			: { kind: 'rejected', reason: new PersistenceDrainError([blocking]) };
+			: { kind: 'rejected', reason: this._drainError([blocking]) };
 	}
 
 	/** Whether a write of the session, or of any session, is in flight or waits for its retry. */

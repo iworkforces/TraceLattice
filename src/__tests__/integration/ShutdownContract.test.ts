@@ -893,8 +893,12 @@ describe('server stop with one quarantined session', () => {
 	});
 });
 
-describe('server stop that joins a background drain', () => {
+describe('server stop that joins a background drain or fails to save', () => {
 	const [FAILED, HELD] = [asSessionId('stop-failed'), asSessionId('stop-held')];
+
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
 
 	/** Runs `operation` and resolves once the server has joined the drain for its shutdown. */
 	async function whenFlushJoined(operation: () => void): Promise<void> {
@@ -948,5 +952,30 @@ describe('server stop that joins a background drain', () => {
 		expect(ids(restarted, FAILED)).toEqual(['stop-failed-1']);
 		expect(ids(restarted, HELD)).toEqual(['stop-held-1']);
 		await restarted.stop();
+	});
+
+	it('reports the cause and the held writes of a failed drain', async () => {
+		// Given
+		const backend = new RecordingBackend();
+		const server = await startServer(backend);
+		const diskFull = Object.assign(new Error('ENOSPC: no space left on device, write'), {
+			code: 'ENOSPC',
+		});
+		vi.spyOn(backend, 'saveThoughtForSession').mockRejectedValue(diskFull);
+		await think(server, FAILED, 1);
+		await think(server, FAILED, 2);
+		const logged = vi.spyOn(StructuredLogger.prototype, 'error').mockReturnValue(undefined);
+
+		// When
+		const failures = await stopFailures(server, undefined);
+
+		// Then: the second thought and the edge between the two wait behind the first
+		expect(failures).toHaveLength(1);
+		expect(failures[0]).toMatchObject({ code: 'PERSISTENCE_DRAIN', heldWrites: 2 });
+		expect(failures[0] instanceof Error && failures[0].cause).toBe(diskFull);
+		expect(logged).toHaveBeenCalledWith(
+			'Persistence write failed; it is kept and retried',
+			expect.objectContaining({ sessionId: FAILED, code: 'ENOSPC', heldWrites: 2 })
+		);
 	});
 });

@@ -1,7 +1,7 @@
 // allow: SIZE_OK - Task 8's contract matrix is intentionally colocated in its one authorized test file.
 
 import { AsyncLocalStorage } from 'node:async_hooks';
-
+import { inspect } from 'node:util';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type {
 	PersistenceBackend,
@@ -31,11 +31,13 @@ import { PersistenceWriter, type PersistenceDelay } from '../../core/Persistence
 import type { ThoughtData } from '../../core/thought.js';
 import {
 	PersistenceBacklogFullError,
+	PersistenceDrainError,
 	PersistenceSessionBarrierReentrancyError,
 	PersistenceWriteTimeoutError,
 } from '../../core/PersistenceBufferErrors.js';
 import { NullLogger } from '../../logger/NullLogger.js';
-import type { Logger } from '../../logger/StructuredLogger.js';
+import { getErrorMessage, PersistencePublicationError } from '../../errors.js';
+import type { Logger, LogLevel } from '../../logger/StructuredLogger.js';
 import { createTestThought } from '../helpers/factories.js';
 import { eventLoopTurns } from '../helpers/timers.js';
 
@@ -4974,5 +4976,320 @@ describe('PersistenceWorkQueue replaced failed snapshots', () => {
 
 		// Then
 		expect(reachable(queue).has(old)).toBe(false);
+	});
+});
+
+describe('PersistenceBuffer failure log', () => {
+	const [A, B] = [asSessionId('log-a'), asSessionId('log-b')];
+	const FLUSH_MS = 1_000;
+	const MARKER = 'MARKER-thought-text';
+
+	interface LogLine {
+		readonly level: LogLevel;
+		readonly message: string;
+		readonly meta?: Record<string, unknown>;
+	}
+
+	interface LogHarness extends Harness {
+		readonly lines: LogLine[];
+		readonly events: Error[];
+		readonly errorLines: () => LogLine[];
+		/** Rejects every backend write with `reason` while it is set. */
+		readonly backend: { failure: { readonly reason: unknown } | null };
+	}
+
+	function diskFull(): Error & { code: string } {
+		return Object.assign(new Error('ENOSPC: no space left on device, write'), { code: 'ENOSPC' });
+	}
+
+	function createLogHarness(options: Partial<HarnessOptions> = {}): LogHarness {
+		const lines: LogLine[] = [];
+		const events: Error[] = [];
+		const backend: LogHarness['backend'] = { failure: { reason: diskFull() } };
+		const write = async (): Promise<void> => {
+			if (backend.failure !== null) throw backend.failure.reason;
+		};
+		const record =
+			(level: LogLevel): Logger['info'] =>
+			(message, meta) => {
+				lines.push({ level, message, meta });
+			};
+		const { buffer } = createHarness({
+			persistence: new RecordingPersistence({
+				thought: write,
+				backtrack: write,
+				branch: write,
+				branchDelete: write,
+				edges: write,
+				summaries: write,
+			}),
+			flushInterval: FLUSH_MS,
+			delay: () => Promise.resolve(),
+			logger: {
+				debug: record('debug'),
+				info: record('info'),
+				warn: record('warn'),
+				error: record('error'),
+				setLevel: () => undefined,
+				getLevel: () => 'debug',
+			},
+			eventEmitter: { emit: (_event, { error }) => events.push(error) > 0 },
+			...options,
+		});
+		const errorLines = (): LogLine[] => lines.filter(({ level }) => level === 'error');
+		return { buffer, lines, events, errorLines, backend };
+	}
+
+	it('names the cause once for one failed thought that holds fifty later writes', async () => {
+		// Given
+		const harness = createLogHarness({ maxRetries: 3 });
+		const { buffer, backend, errorLines } = harness;
+		const failure = diskFull();
+		backend.failure = { reason: failure };
+		for (let n = 1; n <= 51; n += 1) acceptThought(harness, A, n);
+
+		// When: background drains try the write again and again, then an explicit one does
+		buffer.startFlushTimer();
+		await vi.advanceTimersByTimeAsync(20 * FLUSH_MS);
+		buffer.stopFlushTimer();
+		const outcome = await settle(drain(buffer));
+
+		// Then
+		expect(errorLines()).toEqual([
+			{
+				level: 'error',
+				message: 'Persistence write failed; it is kept and retried',
+				meta: {
+					sessionId: A,
+					kind: 'thought',
+					attempts: 4,
+					heldWrites: 50,
+					code: 'ENOSPC',
+					error: expect.any(Error),
+				},
+			},
+		]);
+		expect(errorLines()[0]?.meta?.['error']).toMatchObject({
+			name: 'Error',
+			message: 'ENOSPC: no space left on device, write',
+			code: 'ENOSPC',
+		});
+		const reason = outcome.status === 'rejected' ? outcome.reason : undefined;
+		expect(reason).toMatchObject({ code: 'PERSISTENCE_DRAIN', heldWrites: 50 });
+		expect(reason).toMatchObject({ failures: [{ kind: 'thought', sessionId: A, attempts: 4 }] });
+		expect(reason instanceof PersistenceDrainError && reason.cause).toBe(failure);
+		expect(harness.events).toHaveLength(2);
+
+		// When: the write succeeds, and a later one fails
+		backend.failure = null;
+		await drain(buffer);
+		backend.failure = { reason: failure };
+		acceptThought(harness, A, 52);
+		await settle(drain(buffer));
+
+		// Then
+		expect(errorLines()).toHaveLength(2);
+		expect(errorLines()[1]?.meta).toMatchObject({ heldWrites: 0 });
+	});
+
+	it.each([
+		{ kind: 'thought', heldWrites: 1 },
+		{ kind: 'backtrack', heldWrites: 1 },
+		{ kind: 'branch', heldWrites: 0 },
+		{ kind: 'edge', heldWrites: 0 },
+		{ kind: 'summary', heldWrites: 0 },
+	])('names a failed $kind write and what it holds', async ({ kind, heldWrites }) => {
+		// Given
+		const harness = createLogHarness();
+		const { buffer } = harness;
+		const accept: Record<string, () => void> = {
+			thought: () => acceptThought(harness, A, 1),
+			backtrack: () => buffer.bufferBacktrack(A, createTestThought(), asThoughtId('target')),
+			branch: () => acceptBranchDelete(buffer, A, asBranchId('gone')),
+			edge: () => acceptEdges(harness, A, [edge(A, 'logged', 1)]),
+			summary: () => acceptSummaries(buffer, A, [summary(A, 'logged')]),
+		};
+		accept[kind]?.();
+		acceptThought(harness, A, 2);
+
+		// When
+		await settle(drain(buffer));
+
+		// Then
+		expect(harness.errorLines()[0]?.meta).toMatchObject({ kind, attempts: 1, heldWrites });
+	});
+
+	it('counts the writes behind each failed thought, of every kind and per session', async () => {
+		// Given: failed edges and a failed thought in A, and a failed thought in B
+		const harness = createLogHarness();
+		const { buffer } = harness;
+		acceptEdges(harness, A, [edge(A, 'old', 1)]);
+		for (const n of [1, 2]) acceptThought(harness, A, n);
+		acceptBranch(buffer, A, asBranchId('held'), []);
+		for (const n of [1, 2]) acceptThought(harness, B, n);
+		await settle(drain(buffer));
+		const logged = harness.errorLines().map(({ meta }) => [meta?.['kind'], meta?.['heldWrites']]);
+
+		// When: newer edges replace the failed ones, so they now wait behind A's thought
+		acceptEdges(harness, A, [edge(A, 'new', 2)]);
+		const [all, session, barrier] = [
+			await settle(drain(buffer)),
+			await settle(drainSession(buffer, A)),
+			await settle(buffer.withSessionBarrier(A, async () => undefined)),
+		];
+
+		// Then
+		const failed = (sessionId: SessionId): object => ({ kind: 'thought', sessionId });
+		expect(logged).toEqual([
+			['edge', 0],
+			['thought', 2],
+			['thought', 1],
+		]);
+		expect(all).toMatchObject({ reason: { failures: [failed(A), failed(B)], heldWrites: 4 } });
+		expect(session).toMatchObject({ reason: { failures: [failed(A)], heldWrites: 3 } });
+		expect(barrier).toMatchObject({ reason: { failures: [failed(A)], heldWrites: 3 } });
+	});
+
+	it('counts only what the session accepted after the failed write', () => {
+		// Given: a write fails while an older one of its session was not tried yet
+		const queue = new PersistenceWorkQueue();
+		const [older, failed] = [1, 2, 3].map(() => queue.enqueueThought(A, createTestThought()));
+		if (older === undefined || failed === undefined) throw new Error('nothing accepted');
+		queue.enqueueThought(B, createTestThought());
+
+		// When
+		const failure = createWorkFailure(failed, 1, 'refused');
+		queue.acknowledgeFailure(failed, failure);
+
+		// Then
+		expect(queue.heldWriteCount(failure)).toBe(1);
+		expect(queue.heldWriteCount(createWorkFailure(older, 1, 'refused'))).toBe(0);
+	});
+
+	it('logs no second line for a failure that a newer snapshot took over', async () => {
+		// Given
+		const harness = createLogHarness();
+		harness.buffer.startFlushTimer();
+
+		// When: each flush interval brings a newer edge snapshot, and all of them fail
+		for (let n = 1; n <= 10; n += 1) {
+			acceptEdges(harness, A, [edge(A, 'carried', n)]);
+			await vi.advanceTimersByTimeAsync(FLUSH_MS);
+		}
+		await settle(drain(harness.buffer));
+
+		// Then
+		expect(harness.errorLines()).toHaveLength(1);
+	});
+
+	it('logs no second line for the extra attempt cycle of a late explicit join', async () => {
+		// Given: the caller joins in the turn after the failed write
+		const joined: Promise<PromiseOutcome>[] = [];
+		const harness = createLogHarness({
+			yieldTurn: async () => {
+				if (joined.length === 0) joined.push(settle(drain(harness.buffer)));
+			},
+		});
+		acceptEdges(harness, A, [edge(A, 'joined', 1)]);
+		acceptEdges(harness, B, [edge(B, 'other', 1)]);
+
+		// When
+		harness.buffer.startFlushTimer();
+		await vi.advanceTimersByTimeAsync(FLUSH_MS);
+		const [outcome] = await Promise.all(joined);
+
+		// Then
+		expect(outcome).toMatchObject({ reason: { failures: [{ attempts: 1 }, { attempts: 1 }] } });
+		expect(harness.errorLines().map(({ meta }) => meta?.['sessionId'])).toEqual([A, B]);
+	});
+
+	it.each([
+		{ wrapper: 'a publication error', wrap: (cause: Error) => cause },
+		{
+			wrapper: 'an aggregate of a publication and a cleanup error',
+			wrap: (cause: Error) =>
+				new PersistencePublicationError(
+					'/data/a.json',
+					'cleanup',
+					new AggregateError([cause, new Error('EIO: i/o error, unlink')])
+				),
+		},
+	])('finds the code of a full disk inside $wrapper', async ({ wrap }) => {
+		// Given
+		const harness = createLogHarness();
+		const wrapped = new PersistencePublicationError('/data/a.json', 'temporary-write', diskFull());
+		harness.backend.failure = { reason: wrap(wrapped) };
+		acceptThought(harness, A, 1);
+
+		// When
+		await settle(drain(harness.buffer));
+
+		// Then: the whole chain stays readable
+		const meta = harness.errorLines()[0]?.meta;
+		expect(meta).toMatchObject({ code: 'ENOSPC', error: { code: 'PERSISTENCE_PUBLICATION' } });
+		expect(inspect(meta, { depth: 20 })).toContain('ENOSPC: no space left on device, write');
+	});
+
+	it.each<{ name: string; reason: (payload: ThoughtData) => unknown; shown: string }>([
+		{ name: 'has no payload', reason: () => diskFull(), shown: 'ENOSPC: no space left' },
+		{
+			name: 'carries the payload in other fields',
+			reason: (payload) =>
+				Object.assign(diskFull(), { params: [JSON.stringify(payload)], input: payload }),
+			shown: 'ENOSPC: no space left',
+		},
+		{
+			name: 'has a cause that carries the payload',
+			reason: (payload) =>
+				new Error('insert failed', {
+					cause: Object.assign(new Error('constraint'), { issues: [{ input: payload }] }),
+				}),
+			shown: 'constraint',
+		},
+		{
+			name: 'has the payload as its cause',
+			reason: (payload) => new Error('insert failed', { cause: payload }),
+			shown: 'insert failed',
+		},
+		{ name: 'is the payload itself', reason: (payload) => payload, shown: 'not an error' },
+		{ name: 'is the payload as text', reason: JSON.stringify, shown: 'not an error' },
+		{
+			name: 'quotes stored text that is no longer valid JSON',
+			reason: ({ thought }) => {
+				try {
+					return JSON.parse(thought);
+				} catch (cause) {
+					return new Error('snapshot is corrupt', { cause });
+				}
+			},
+			shown: 'snapshot is corrupt',
+		},
+		{
+			name: 'refers back to itself',
+			reason: () => {
+				const error: Error = new Error('circular');
+				error.cause = error;
+				return error;
+			},
+			shown: 'circular',
+		},
+	])('keeps thought text out of every line when the rejection $name', async ({ reason, shown }) => {
+		// Given
+		const harness = createLogHarness();
+		const payload = createTestThought({ id: 'logged', session_id: A, thought: MARKER });
+		harness.backend.failure = { reason: reason(payload) };
+		acceptThoughtData(harness, A, payload);
+		acceptBranch(harness.buffer, B, asBranchId('logged'), [payload]);
+
+		// When
+		const outcome = await settle(drain(harness.buffer));
+
+		// Then
+		const written = inspect(harness.lines, { depth: Number.POSITIVE_INFINITY, showHidden: true });
+		const message = outcome.status === 'rejected' && getErrorMessage(outcome.reason);
+		expect(harness.errorLines()).toHaveLength(2);
+		expect(written).toContain(shown);
+		expect(written).not.toContain(MARKER);
+		expect(message).toBe('Persistence drain failed with 2 terminal failures');
 	});
 });

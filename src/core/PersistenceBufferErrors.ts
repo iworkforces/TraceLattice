@@ -12,14 +12,62 @@ import type { PersistenceCallOutcome } from './PersistenceCallDeadline.js';
 export class PersistenceDrainError extends SequentialThinkingError {
 	/** Failures captured when the drain generation settled. */
 	public readonly failures: readonly PersistenceWorkFailure[];
+	/** Accepted writes of every kind that wait until the failed ones before them succeed. */
+	public readonly heldWrites: number;
+	/** Cause of the first failure. */
+	public override readonly cause: unknown;
 
-	constructor(failures: readonly PersistenceWorkFailure[]) {
+	constructor(failures: readonly PersistenceWorkFailure[], heldWrites = 0) {
 		super(
 			`Persistence drain failed with ${failures.length} terminal ${failures.length === 1 ? 'failure' : 'failures'}`,
 			ERROR_CODES.PERSISTENCE_DRAIN
 		);
 		this.name = 'PersistenceDrainError';
 		this.failures = Object.freeze([...failures]);
+		this.heldWrites = heldWrites;
+		this.cause = failures[0]?.cause;
+	}
+}
+
+/** Errors inside each other that the log follows: a backend may link its causes in a circle. */
+const MAX_LOGGED_CAUSES = 8;
+
+/**
+ * What the log may show of the reason for a failed write: name, message and code of each error in
+ * its chain of causes. Never log the reason itself. An error can carry the refused value in another
+ * field, as a validation error does, and a backend can reject with that value instead of an error.
+ * The message of a `SyntaxError` is withheld, because `JSON.parse` quotes the stored text in it.
+ */
+export class LoggedPersistenceCause extends Error {
+	/** Code of this error, for example `ENOSPC`. */
+	public readonly code?: string | number;
+
+	private constructor(message: string, source?: Error, cause?: LoggedPersistenceCause) {
+		super(message, cause && { cause });
+		if (source === undefined) return;
+		this.name = source.name;
+		// A stack starts with the message.
+		if (message === source.message) this.stack = source.stack;
+		const code: unknown = Reflect.get(source, 'code');
+		if (typeof code === 'string' || typeof code === 'number') this.code = code;
+	}
+
+	public static from(reason: unknown, depth = MAX_LOGGED_CAUSES): LoggedPersistenceCause {
+		if (!(reason instanceof Error)) {
+			return new LoggedPersistenceCause('Backend rejected with a value that is not an error');
+		}
+		// An aggregate without a cause of its own lists the primary error first.
+		const first: unknown = reason instanceof AggregateError ? reason.errors[0] : undefined;
+		const cause = reason.cause ?? first;
+		const inner = cause === undefined || depth === 1 ? undefined : this.from(cause, depth - 1);
+		const message = reason instanceof SyntaxError ? 'Stored data is malformed' : reason.message;
+		return new LoggedPersistenceCause(message, reason, inner);
+	}
+
+	/** Code of the innermost error that has one: a backend may wrap the error that says what broke. */
+	public get rootCode(): string | number | undefined {
+		const inner = this.cause instanceof LoggedPersistenceCause ? this.cause.rootCode : undefined;
+		return inner ?? this.code;
 	}
 }
 

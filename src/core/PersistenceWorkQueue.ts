@@ -567,6 +567,23 @@ export class PersistenceWorkQueue {
 	}
 
 	/**
+	 * @param failure - Failure of a current entry.
+	 * @returns Accepted writes of every kind that wait until the failed write succeeds; 0 for a
+	 * snapshot, which holds nothing.
+	 */
+	public heldWriteCount(failure: PersistenceWorkFailure): number {
+		const session = this._sessions.get(failure.sessionId);
+		if (session?.hold === undefined || session.hold.work.token !== failure.token) return 0;
+		let held = session.fresh.size;
+		for (const entry of session.fresh) {
+			if (this._isHeld(entry, session)) break;
+			held -= 1;
+		}
+		for (const entry of session.failed) if (this._isHeld(entry, session)) held += 1;
+		return held;
+	}
+
+	/**
 	 * Forgets version coordinates only after all accepted work for a session is gone.
 	 *
 	 * @returns `false` without mutation while any accepted work remains.

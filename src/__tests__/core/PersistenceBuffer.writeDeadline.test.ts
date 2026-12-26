@@ -24,6 +24,7 @@ type Harness = {
 	readonly buffer: PersistenceBuffer;
 	readonly events: Error[];
 	readonly warn: MockInstance;
+	readonly error: MockInstance;
 };
 
 type HarnessOptions = { readonly writeTimeout?: number | undefined; readonly bufferSize?: number };
@@ -40,6 +41,7 @@ function createHarness(options: HarnessOptions = {}): Harness {
 	const events: Error[] = [];
 	const logger = new NullLogger();
 	const warn = vi.spyOn(logger, 'warn');
+	const error = vi.spyOn(logger, 'error');
 	const buffer = new PersistenceBuffer({
 		persistence,
 		bufferSize: options.bufferSize ?? 100,
@@ -54,7 +56,7 @@ function createHarness(options: HarnessOptions = {}): Harness {
 		},
 		logger,
 	});
-	const harness = { persistence, buffer, events, warn };
+	const harness = { persistence, buffer, events, warn, error };
 	harnesses.add(harness);
 	return harness;
 }
@@ -344,6 +346,27 @@ describe('PersistenceBuffer write deadline gate', () => {
 		expect(eventsAfterFirstTimeout).toBe(1);
 		expect(harness.events).toHaveLength(1);
 		expect(harness.buffer.getBacklogView().retainedFailureCount).toBe(1);
+	});
+
+	it('gives a timed-out write its one warning and no error line', async () => {
+		// Given
+		const harness = createHarness();
+		await stallFirstWrite(harness);
+
+		// When: the call fails late, and background and explicit retries fail at once
+		harness.persistence.holdWrites = false;
+		harness.persistence.down = true;
+		harness.persistence.releaseHeldCall(new Error('late failure'));
+		harness.buffer.startFlushTimer();
+		await advanceTimeAsync(20 * FLUSH_MS);
+		const drained = track(harness.buffer.drain());
+		await advanceTimeAsync(5 * FLUSH_MS);
+
+		// Then
+		expect(harness.persistence.thoughtAttempts).toBeGreaterThan(4);
+		expect(reasonOf(drained())).toMatchObject({ code: 'PERSISTENCE_DRAIN' });
+		expect(harness.warn).toHaveBeenCalledTimes(1);
+		expect(harness.error).not.toHaveBeenCalled();
 	});
 
 	it('reports every explicit drain whose retry of a retained write times out again', async () => {
