@@ -13,10 +13,12 @@ import type { Edge } from '../core/graph/Edge.js';
 import { PersistenceCompatibilityError, PersistenceCorruptionError } from '../errors.js';
 import type {
 	SqliteDatabase,
+	SqliteDatabaseConstructor,
 	SqliteRunResult,
 	SqliteStatement,
 } from '../persistence/SqliteDriver.js';
 import { runSqliteReadTransaction, runSqliteTransaction } from '../persistence/SqliteDriver.js';
+import type { SqliteDriverRuntime } from '../persistence/SqliteDriverLoader.js';
 import { decodeEdgeRow, decodeSummaryRow, decodeThoughtRow } from '../persistence/SqlitePayload.js';
 import type * as SqlitePayloadModule from '../persistence/SqlitePayload.js';
 import { SqlitePersistence } from '../persistence/SqlitePersistence.js';
@@ -160,6 +162,16 @@ function summaryFixture({ id, sessionId, createdAt, branchId }: TimedFixture): S
 		aggregateConfidence: 0.75,
 		createdAt,
 		meta: { source: id },
+	};
+}
+
+function nodeRuntime(database: SqliteDatabaseConstructor): SqliteDriverRuntime {
+	return {
+		isBun: () => false,
+		importBunSqlite: async () => {
+			throw new TypeError('the Bun driver must not be selected');
+		},
+		importBetterSqlite3: async () => ({ default: database }),
 	};
 }
 
@@ -329,6 +341,48 @@ describe.each([
 			errors: [failure, { message: expect.stringContaining('ROLLBACK') }],
 		});
 		expect(database.execLog).toEqual([begin, 'ROLLBACK']);
+	});
+});
+
+describe('SqlitePersistence startup', () => {
+	const incompatibleRow = {
+		type: 'table',
+		name: 'other',
+		tbl_name: 'other',
+		sql: 'CREATE TABLE other (id INTEGER)',
+	};
+
+	it.each([
+		{ closing: 'works', closeFailure: undefined },
+		{ closing: 'fails too', closeFailure: new Error('close failed') },
+	])('reports the startup failure when closing $closing', async ({ closeFailure }) => {
+		// Given
+		const close = vi.fn(() => {
+			if (closeFailure !== undefined) throw closeFailure;
+		});
+		class IncompatibleDatabase extends StructuralDatabase {
+			constructor() {
+				super([incompatibleRow]);
+			}
+			public override close(): void {
+				close();
+			}
+		}
+
+		// When
+		const failure: unknown = await SqlitePersistence.create(
+			{ dbPath: 'incompatible.db' },
+			nodeRuntime(IncompatibleDatabase)
+		).catch((error: unknown) => error);
+
+		// Then
+		const startupError = expect.objectContaining({ code: 'PERSISTENCE_COMPATIBILITY' });
+		expect(close).toHaveBeenCalledOnce();
+		expect(failure).toEqual(
+			closeFailure === undefined
+				? startupError
+				: expect.objectContaining({ cause: startupError, errors: [startupError, closeFailure] })
+		);
 	});
 });
 

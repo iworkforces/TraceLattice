@@ -9,7 +9,8 @@ const constants = {
 const statement = {
 	run: vi.fn(() => ({ changes: 2, lastInsertRowid: 9n })),
 	get: vi.fn<(...params: readonly unknown[]) => unknown>(() => null),
-	all: vi.fn(() => [{ value: 1 }]),
+	all: vi.fn<(...params: readonly unknown[]) => unknown[]>(() => [{ value: 1 }]),
+	finalize: vi.fn(),
 };
 const calls = {
 	open: vi.fn(),
@@ -35,6 +36,7 @@ function open(options?: { readonly?: boolean; fileMustExist?: boolean }) {
 describe('Bun SQLite adapter', () => {
 	beforeEach(() => {
 		vi.clearAllMocks();
+		calls.prepare.mockImplementation(() => statement);
 		statement.get.mockReturnValue(null);
 	});
 
@@ -96,8 +98,77 @@ describe('Bun SQLite adapter', () => {
 		expect(open().inTransaction).toBe(true);
 	});
 
-	it('closes the underlying database', () => {
+	it('closes the underlying database and asks it to report a failure', () => {
 		open().close();
-		expect(calls.close).toHaveBeenCalledOnce();
+		expect(calls.close).toHaveBeenCalledExactlyOnceWith(true);
+	});
+
+	it('finalizes every prepared statement before the connection closes', () => {
+		const statements = ['SELECT 1', 'SELECT 2'].map((sql) => ({
+			...statement,
+			sql,
+			finalize: vi.fn(),
+		}));
+		calls.prepare.mockImplementation(
+			(sql) => statements.find((candidate) => candidate.sql === sql) ?? statement
+		);
+		const database = open();
+		for (const { sql } of statements) database.prepare(sql).all();
+		expect(statements.map(({ finalize }) => finalize.mock.calls.length)).toEqual([0, 0]);
+		database.close();
+		const closedAt = calls.close.mock.invocationCallOrder[0];
+		for (const { finalize } of statements) {
+			expect(finalize).toHaveBeenCalledOnce();
+			expect(finalize.mock.invocationCallOrder[0]).toBeLessThan(closedAt ?? 0);
+		}
+	});
+
+	it('keeps one statement per SQL text, so open statements stay bounded', () => {
+		const database = open();
+		for (let index = 0; index < 100; index++) database.prepare('SELECT ?').all(index);
+		expect(calls.prepare).toHaveBeenCalledOnce();
+		expect(statement.all).toHaveBeenLastCalledWith(99);
+		database.close();
+		expect(statement.finalize).toHaveBeenCalledOnce();
+	});
+
+	it('finalizes a pragma statement once its rows are read', () => {
+		open().pragma('synchronous = NORMAL');
+		expect(statement.finalize).toHaveBeenCalledOnce();
+		expect(statement.finalize.mock.invocationCallOrder[0]).toBeGreaterThan(
+			statement.all.mock.invocationCallOrder[0] ?? Infinity
+		);
+	});
+
+	it('finalizes a pragma statement that fails', () => {
+		const failure = new Error('database is locked');
+		statement.all.mockImplementationOnce(() => {
+			throw failure;
+		});
+		expect(() => open().pragma('journal_mode = WAL')).toThrow(failure);
+		expect(statement.finalize).toHaveBeenCalledOnce();
+	});
+
+	it('reports a close failure and accepts a repeated close', () => {
+		const failure = new Error('disk I/O error');
+		calls.close.mockImplementationOnce(() => {
+			throw failure;
+		});
+		const database = open();
+		database.prepare('SELECT 1').all();
+		expect(() => database.close()).toThrow(failure);
+		expect(() => database.close()).not.toThrow();
+		expect(statement.finalize).toHaveBeenCalledOnce();
+	});
+
+	it('does not reuse a finalized statement after close', () => {
+		const database = open();
+		database.prepare('SELECT 1').all();
+		database.close();
+		const failure = new RangeError('Cannot use a closed database');
+		calls.prepare.mockImplementationOnce(() => {
+			throw failure;
+		});
+		expect(() => database.prepare('SELECT 1')).toThrow(failure);
 	});
 });

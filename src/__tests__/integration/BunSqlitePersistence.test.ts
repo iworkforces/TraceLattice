@@ -46,6 +46,8 @@ class BunShapedDatabase {
 				}
 				return statement.all(...params);
 			},
+			// better-sqlite3 has no finalize and closes its own statements.
+			finalize: () => undefined,
 		};
 	}
 	get inTransaction(): boolean {
@@ -251,5 +253,69 @@ it.skipIf(!BUN_AVAILABLE)('reports a full disk under real Bun', async () => {
 		inTransaction: false,
 		readFailure: { name: 'Error', message: 'read failed' },
 		history: [thought],
+	});
+});
+
+it.skipIf(!BUN_AVAILABLE)('leaves every saved record in history.db alone after close', async () => {
+	const records = {
+		sessionId: sessionA,
+		history: [createTestThought({ id: 'closed-thought', session_id: sessionA })],
+		branches: [
+			{
+				branchId,
+				thoughts: [
+					createTestThought({ id: 'closed-branch', session_id: sessionA, branch_id: branchId }),
+				],
+			},
+		],
+		edges: [
+			{
+				id: asEdgeId('closed-edge'),
+				from: asThoughtId('closed-thought'),
+				to: asThoughtId('closed-branch'),
+				kind: 'branch',
+				sessionId: sessionA,
+				createdAt: 1,
+			},
+		],
+		summaries: [
+			{
+				id: asSummaryId('closed-summary'),
+				sessionId: sessionA,
+				rootThoughtId: asThoughtId('closed-thought'),
+				coveredIds: [asThoughtId('closed-thought')],
+				coveredRange: [1, 1],
+				topics: ['topic'],
+				aggregateConfidence: 0.7,
+				createdAt: 1,
+			},
+		],
+	};
+	const report = await runBunSqliteProcess('closed-copy', {
+		dbPath: join(root, 'history.db'),
+		copyPath: join(root, 'copy.db'),
+		records,
+	});
+	expect(report).toEqual({
+		copied: { sessions: [records] },
+		healthyAfterClose: false,
+		saveAfterClose: { name: 'Error', message: 'Database has closed' },
+		loadAfterClose: { name: 'Error', message: 'Database has closed' },
+		listAfterClose: { name: 'RangeError', message: 'Cannot use a closed database' },
+		secondClose: 'closed',
+	});
+});
+
+it.skipIf(!BUN_AVAILABLE)('releases its database files on every close', async () => {
+	const cycles = 50;
+	const report = await runBunSqliteProcess('reopen-cycles', {
+		dbPath: join(root, 'history.db'),
+		cycles,
+		sessionId: sessionA,
+		thought: createTestThought({ id: 'cycle', session_id: sessionA }),
+	});
+	expect(report).toEqual({
+		openWhileInUse: Array.from({ length: cycles }, () => true),
+		descriptorsAfterClose: Array.from({ length: cycles }, () => 0),
 	});
 });

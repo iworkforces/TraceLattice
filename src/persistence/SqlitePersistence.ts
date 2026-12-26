@@ -43,6 +43,15 @@ type ValidatedThoughtState = {
 	readonly branches: ReadonlyMap<BranchId, ThoughtData[]>;
 };
 
+function closeFailedStart(database: SqliteDatabase): unknown[] {
+	try {
+		database.close();
+		return [];
+	} catch (error) {
+		return [error];
+	}
+}
+
 export class SqlitePersistence implements PersistenceBackend {
 	private constructor(
 		private readonly _db: SqliteDatabase,
@@ -85,8 +94,13 @@ export class SqlitePersistence implements PersistenceBackend {
 			database.pragma('temp_store = MEMORY');
 			return persistence;
 		} catch (error) {
-			database.close();
-			throw error;
+			const closeErrors = closeFailedStart(database);
+			if (closeErrors.length === 0) throw error;
+			throw new AggregateError(
+				[error, ...closeErrors],
+				'SQLite startup failed and closing the database also failed',
+				{ cause: error }
+			);
 		}
 	}
 

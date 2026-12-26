@@ -3,6 +3,7 @@ declare module 'bun:sqlite' {
 		run(...params: readonly unknown[]): { changes: number; lastInsertRowid: number | bigint };
 		get(...params: readonly unknown[]): unknown;
 		all(...params: readonly unknown[]): unknown[];
+		finalize(): void;
 	}
 
 	export class Database {
@@ -10,7 +11,7 @@ declare module 'bun:sqlite' {
 		get inTransaction(): boolean;
 		exec(sql: string): void;
 		prepare(sql: string): Statement;
-		close(): void;
+		close(throwOnError?: boolean): void;
 	}
 
 	export const constants: {

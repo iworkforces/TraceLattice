@@ -1,3 +1,5 @@
+import { fstatSync, readdirSync, statSync } from 'node:fs';
+import { copyFile } from 'node:fs/promises';
 import { runSqliteReadTransaction } from '../../persistence/SqliteDriver.js';
 import { loadSqliteDatabaseConstructor } from '../../persistence/SqliteDriverLoader.js';
 import { SqlitePersistence } from '../../persistence/SqlitePersistence.js';
@@ -29,6 +31,24 @@ async function openRaw(dbPath) {
 	return { database, backend: SqlitePersistence.createWithDatabase(database, {}, dbPath) };
 }
 
+function fileIdentity(read) {
+	try {
+		const { dev, ino } = read();
+		return `${dev}:${ino}`;
+	} catch (error) {
+		// A side file may not exist, and the directory listing holds its own closed descriptor.
+		if (error.code === 'ENOENT' || error.code === 'EBADF') return undefined;
+		throw error;
+	}
+}
+
+/** Counts the descriptors this process holds on the database and its WAL side files. */
+function countDescriptors(dbPath) {
+	const files = ['', '-wal', '-shm'].map((suffix) => fileIdentity(() => statSync(dbPath + suffix)));
+	const descriptors = readdirSync('/dev/fd').map((fd) => fileIdentity(() => fstatSync(Number(fd))));
+	return descriptors.filter((file) => file !== undefined && files.includes(file)).length;
+}
+
 const modes = {
 	async 'full-database'({ dbPath, sessionId, thought, oversized }) {
 		const { database, backend } = await openRaw(dbPath);
@@ -45,6 +65,41 @@ const modes = {
 		const history = await backend.loadHistoryForSession(sessionId);
 		await backend.close();
 		return { failure, inTransaction, readFailure, history };
+	},
+	async 'closed-copy'({ dbPath, copyPath, records }) {
+		const { sessionId, history, branches, edges, summaries } = records;
+		const backend = await SqlitePersistence.create({ dbPath });
+		for (const thought of history) await backend.saveThoughtForSession(sessionId, thought);
+		for (const { branchId, thoughts } of branches)
+			await backend.saveBranchForSession(sessionId, branchId, thoughts);
+		await backend.saveEdges(sessionId, edges);
+		await backend.saveSummaries(sessionId, summaries);
+		await backend.close();
+		await copyFile(dbPath, copyPath);
+		const copy = await SqlitePersistence.create({ dbPath: copyPath });
+		const copied = await copy.loadAllSessionsForRestore();
+		await copy.close();
+		return {
+			copied,
+			healthyAfterClose: await backend.healthy(),
+			saveAfterClose: await rejection(() => backend.saveThoughtForSession(sessionId, history[0])),
+			loadAfterClose: await rejection(() => backend.loadHistoryForSession(sessionId)),
+			listAfterClose: await rejection(() => backend.listSessions()),
+			secondClose: await backend.close().then(() => 'closed'),
+		};
+	},
+	async 'reopen-cycles'({ dbPath, cycles, sessionId, thought }) {
+		const openWhileInUse = [];
+		const descriptorsAfterClose = [];
+		for (let cycle = 0; cycle < cycles; cycle++) {
+			const backend = await SqlitePersistence.create({ dbPath });
+			await backend.saveThoughtForSession(sessionId, { ...thought, id: `${thought.id}-${cycle}` });
+			await backend.loadHistoryForSession(sessionId);
+			openWhileInUse.push(countDescriptors(dbPath) > 0);
+			await backend.close();
+			descriptorsAfterClose.push(countDescriptors(dbPath));
+		}
+		return { openWhileInUse, descriptorsAfterClose };
 	},
 };
 

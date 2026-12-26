@@ -53,6 +53,8 @@ Thought append and retention, atomic backtrack correction and append, branch rep
 
 WAL is enabled unless `enableWAL` is `false`. Foreign keys, a five-second busy timeout, and normal synchronization are configured at startup. Bun, including the packed `tracelattice` CLI, uses built-in `bun:sqlite`; Node uses the optional `better-sqlite3` package, which the caller must install. There is no fallback between drivers. A missing or failing driver rejects startup with a `PersistenceCompatibilityError` naming the required driver. Both drivers use the same v2 schema and validation contract.
 
+`close()` finalizes every open statement and closes the connection on both drivers. When it was the last connection, `history.db` alone then holds every committed record, so it can be copied without its `-wal` and `-shm` files, which Bun can leave behind on macOS. Later calls on the backend reject and `healthy()` returns `false`. A second `close()` does nothing. A close that fails rejects, and `stop()` reports it for a backend the server owns.
+
 ## Ordering and Buffering
 
 The core owns buffering; persistence backends are sinks and do not create timers or retry loops.

@@ -1,7 +1,16 @@
 import type { SqliteDatabase, SqliteDatabaseConstructor, SqliteStatement } from './SqliteDriver.js';
 
+interface BunSqliteStatement extends SqliteStatement {
+	finalize(): void;
+}
+
+interface BunSqliteConnection extends Omit<SqliteDatabase, 'pragma' | 'prepare' | 'close'> {
+	prepare(sql: string): BunSqliteStatement;
+	close(throwOnError: boolean): void;
+}
+
 export interface BunSqliteModule {
-	readonly Database: new (path: string, flags: number) => Omit<SqliteDatabase, 'pragma'>;
+	readonly Database: new (path: string, flags: number) => BunSqliteConnection;
 	readonly constants: {
 		readonly SQLITE_OPEN_READONLY: number;
 		readonly SQLITE_OPEN_READWRITE: number;
@@ -13,7 +22,9 @@ export function createBunSqliteDatabaseConstructor(
 	module: BunSqliteModule
 ): SqliteDatabaseConstructor {
 	return class BunSqliteDatabase implements SqliteDatabase {
-		private readonly _database: Omit<SqliteDatabase, 'pragma'>;
+		private readonly _database: BunSqliteConnection;
+		// Bun keeps the connection open while a statement lives, so close() must reach every one.
+		private readonly _statements = new Map<string, BunSqliteStatement>();
 
 		constructor(
 			path: string,
@@ -35,7 +46,8 @@ export function createBunSqliteDatabaseConstructor(
 		}
 
 		prepare(sql: string): SqliteStatement {
-			const statement = this._database.prepare(sql);
+			const statement = this._statements.get(sql) ?? this._database.prepare(sql);
+			this._statements.set(sql, statement);
 			return {
 				run: (...params) => {
 					const { changes, lastInsertRowid } = statement.run(...params);
@@ -47,11 +59,18 @@ export function createBunSqliteDatabaseConstructor(
 		}
 
 		pragma(source: string): unknown {
-			return this._database.prepare(`PRAGMA ${source}`).all();
+			const statement = this._database.prepare(`PRAGMA ${source}`);
+			try {
+				return statement.all();
+			} finally {
+				statement.finalize();
+			}
 		}
 
 		close(): void {
-			this._database.close();
+			for (const statement of this._statements.values()) statement.finalize();
+			this._statements.clear();
+			this._database.close(true);
 		}
 	};
 }

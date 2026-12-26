@@ -6,7 +6,12 @@ class FakeDatabase {
 	inTransaction = false;
 	exec() {}
 	prepare() {
-		return { run: () => ({ changes: 0, lastInsertRowid: 0 }), get: () => null, all: () => [] };
+		return {
+			run: () => ({ changes: 0, lastInsertRowid: 0 }),
+			get: () => null,
+			all: () => [],
+			finalize: () => undefined,
+		};
 	}
 	close() {}
 	pragma() {}
