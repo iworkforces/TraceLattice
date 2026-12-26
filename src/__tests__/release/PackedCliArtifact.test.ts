@@ -132,9 +132,16 @@ if (config.features?.dagEdges) {
   serveHttp();
 } else {
   const lines = createInterface({ input: process.stdin });
-  lines.on('close', () => {
+  const releaseLock = () => {
     if (lockPath) rmSync(lockPath, { recursive: true, force: true });
-  });
+  };
+  const leave = () => {
+    releaseLock();
+    process.exit(0);
+  };
+  lines.on('close', releaseLock);
+  process.on('SIGHUP', leave);
+  process.stdout.on('error', leave);
   lines.on('line', (line) => {
     const request = JSON.parse(line);
     if (request.method === 'notifications/initialized') return;
@@ -511,6 +518,48 @@ const cases: readonly FixtureCase[] = [
 			writeFile(
 				join(root, 'dist/cli.js'),
 				cliBody.replace('+ config.features.dagEdges', '+ config.features.dagEdges.slice(0, 65536)')
+			),
+	},
+	{
+		label: 'packed CLI that dies of a hangup',
+		code: 'PACKED_DRAIN_FAILED: hangup did not drain: PackedCliError: CLI exited SIGHUP',
+		mutate: async (root) =>
+			writeFile(join(root, 'dist/cli.js'), cliBody.replace("process.on('SIGHUP', leave);", '')),
+	},
+	{
+		label: 'packed CLI that leaves its writer lock behind after a hangup',
+		code: 'PACKED_DRAIN_FAILED: hangup did not drain: PackedCliError: the writer lock was left behind',
+		mutate: async (root) =>
+			writeFile(
+				join(root, 'dist/cli.js'),
+				cliBody.replace(
+					"process.on('SIGHUP', leave);",
+					"process.on('SIGHUP', () => process.exit(0));"
+				)
+			),
+	},
+	{
+		label: 'packed CLI that dies of a closed stdout',
+		code: 'PACKED_DRAIN_FAILED: closed stdout did not drain: PackedCliError: CLI exited 1',
+		mutate: async (root) =>
+			writeFile(
+				join(root, 'dist/cli.js'),
+				cliBody.replace(
+					"process.stdout.on('error', leave);",
+					"process.stdout.on('error', () => process.exit(1));"
+				)
+			),
+	},
+	{
+		label: 'packed CLI that loses an accepted thought at a hangup',
+		code: 'PACKED_DRAIN_FAILED: hangup did not drain: PackedCliError: the accepted thought was lost',
+		mutate: async (root) =>
+			writeFile(
+				join(root, 'dist/cli.js'),
+				cliBody.replace(
+					'        writeSnapshot();',
+					'        if (config.persistenceFlushInterval < 1000) writeSnapshot();'
+				)
 			),
 	},
 	{
@@ -968,6 +1017,7 @@ describe('packed CLI artifact contract', () => {
 				dropsReported: true,
 				startupErrorComplete: true,
 			});
+			expect(receipt).toHaveProperty('drainCheck', { hangup: true, closedStdout: true });
 		},
 		120_000
 	);

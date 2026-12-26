@@ -17,7 +17,7 @@ import {
 	stopWithin,
 } from './CliLifecycle.js';
 import { parseCliTransportConfig } from './config/CliTransportConfig.js';
-import type { CliHttpTransportConfig } from './config/CliTransportConfig.js';
+import type { CliHttpTransportConfig, CliTransportConfig } from './config/CliTransportConfig.js';
 import type { ToolAwareSequentialThinkingServer } from './lib.js';
 import { initializeServer } from './lib.js';
 import { flushLogs, StructuredLogger } from './logger/StructuredLogger.js';
@@ -82,7 +82,7 @@ async function main() {
 		} else {
 			await startStdioTransport(server, thinkingServer, lifecycle);
 		}
-		registerShutdownHandlers(lifecycle, thinkingServer, transportConfig.kind === 'stdio');
+		registerShutdownHandlers(lifecycle, thinkingServer, transportConfig.kind);
 	} catch (error) {
 		const owner = lifecycle ?? new CliLifecycle(thinkingServer);
 		await owner
@@ -155,12 +155,13 @@ async function startStdioTransport(
 	thinkingServer['_logger'].info('Sequential Thinking MCP Server running on stdio');
 }
 /**
- * Register shutdown signal handlers for a common pattern
+ * Sends every trigger into one shutdown. The client of a stdio server is gone when stdin ends or
+ * stdout fails; an HTTP server does not need either.
  */
 function registerShutdownHandlers(
 	lifecycle: CliLifecycle,
 	thinkingServer: ToolAwareSequentialThinkingServer,
-	shutdownOnStdinEnd: boolean
+	kind: CliTransportConfig['kind']
 ): void {
 	const shutdown = createCliShutdownHandler(lifecycle, {
 		reportFailure: async (error) => {
@@ -175,9 +176,15 @@ function registerShutdownHandlers(
 	const requestShutdown = (): void => {
 		void shutdown();
 	};
+	process.on('SIGHUP', requestShutdown);
 	process.on('SIGINT', requestShutdown);
 	process.on('SIGTERM', requestShutdown);
-	if (shutdownOnStdinEnd) process.stdin.on('end', requestShutdown);
+	if (kind === 'stdio') process.stdin.on('end', requestShutdown);
+	// Bun reports a closed stdout only here, not as an uncaughtException.
+	process.stdout.on('error', (error) => {
+		thinkingServer['_logger'].warn('Writing to stdout failed', { error });
+		if (kind === 'stdio') requestShutdown();
+	});
 }
 
 function failureMetadata(error: unknown): Record<string, unknown> {

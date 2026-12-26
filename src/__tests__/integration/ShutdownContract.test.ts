@@ -1,4 +1,5 @@
 import { existsSync } from 'node:fs';
+import { writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -24,10 +25,13 @@ import {
 	listenOnEphemeralPort,
 	postJson,
 	requireNumber,
+	type RunningProcess,
+	sendThought,
 	spawnCli,
 	spawnFixture,
 	stopChild,
 	withDeadline,
+	writeThought,
 } from './ShutdownContractHarness.js';
 
 /** Backend the in-process servers of this file own; the CLI fixtures run in their own process. */
@@ -193,6 +197,157 @@ describe('built CLI shutdown contract', () => {
 	});
 });
 
+/** Settings of a CLI that keeps accepted thoughts in memory until it drains at shutdown. */
+async function fileCliSettings() {
+	const directory = await createTemporaryDirectory('tracelattice-cli-drain-');
+	const dataDir = join(directory, 'data');
+	const configPath = join(directory, 'config.json');
+	await writeFile(
+		configPath,
+		JSON.stringify({
+			persistence: { enabled: true, backend: 'file', options: { dataDir } },
+			persistenceBufferSize: 1000,
+			persistenceFlushInterval: 60_000,
+		})
+	);
+	return { dataDir, settings: { TRACELATTICE_CONFIG: configPath } };
+}
+
+const DRAIN_SESSION = 'drained-session';
+const drainThought = (thought_number: number) => ({
+	session_id: DRAIN_SESSION,
+	thought: `accepted thought ${thought_number}`,
+	thought_number,
+	total_thoughts: 2,
+});
+
+async function startStdioFileCli() {
+	const { dataDir, settings } = await fileCliSettings();
+	const running = spawnCli(settings);
+	await sendThought(running, 'first', drainThought(1));
+	return { running, dataDir };
+}
+
+async function startHttpFileCli(preload?: string) {
+	const reservation = createServer();
+	const port = await listenOnEphemeralPort(reservation);
+	await closeServer(reservation);
+	const { dataDir, settings } = await fileCliSettings();
+	const running = spawnCli({
+		...settings,
+		TRACELATTICE_TRANSPORT_TYPE: 'streamable-http',
+		TRACELATTICE_STREAMABLE_HTTP_HOST: '127.0.0.1',
+		TRACELATTICE_STREAMABLE_HTTP_PORT: String(port),
+		TRACELATTICE_STREAMABLE_HTTP_STATEFUL: 'false',
+		...(preload ? { NODE_OPTIONS: `--import=${preload}` } : {}),
+	});
+	await withDeadline(running.waitForStderr('running on'), 20_000, 'Streamable HTTP readiness');
+	const postThought = async (thought_number: number): Promise<void> => {
+		const response = await postJson(`http://127.0.0.1:${port}/mcp`, {
+			jsonrpc: '2.0',
+			id: thought_number,
+			method: 'tools/call',
+			params: {
+				name: 'sequentialthinking_tools',
+				arguments: { next_thought_needed: false, ...drainThought(thought_number) },
+			},
+		});
+		expect(response.status).toBe(200);
+		expect(response.body).toContain(DRAIN_SESSION);
+	};
+	await postThought(1);
+	return { running, dataDir, postThought };
+}
+
+async function expectDrained(
+	running: RunningProcess,
+	dataDir: string,
+	thoughts: readonly number[]
+): Promise<void> {
+	expect(await withDeadline(running.exited, 20_000, 'drained CLI exit')).toEqual({
+		code: 0,
+		signal: null,
+	});
+	expect(existsSync(join(dataDir, FILE_WRITER_LOCK_NAME))).toBe(false);
+	expect(await reloadRaceHistory(dataDir, DRAIN_SESSION)).toEqual(
+		thoughts.map((thought) => ({ thought: `accepted thought ${thought}` }))
+	);
+}
+
+const countOf = (text: string, part: string): number => text.split(part).length - 1;
+
+describe('built CLI whose terminal or client goes away', () => {
+	it('drains stdio after a hangup', async () => {
+		const { running, dataDir } = await startStdioFileCli();
+		expect(existsSync(join(dataDir, 'snapshot.json'))).toBe(false);
+
+		running.child.kill('SIGHUP');
+
+		await expectDrained(running, dataDir, [1]);
+	});
+
+	it('drains Streamable HTTP after a hangup', async () => {
+		const { running, dataDir } = await startHttpFileCli();
+		expect(existsSync(join(dataDir, 'snapshot.json'))).toBe(false);
+
+		running.child.kill('SIGHUP');
+
+		await expectDrained(running, dataDir, [1]);
+	});
+
+	it('drains stdio once an answer finds stdout closed', async () => {
+		const { running, dataDir } = await startStdioFileCli();
+
+		running.child.stdout.destroy();
+		writeThought(running, 'second', drainThought(2));
+
+		await expectDrained(running, dataDir, [1, 2]);
+	});
+
+	it('drains stdio when stderr is closed as well', async () => {
+		const { running, dataDir } = await startStdioFileCli();
+
+		running.child.stderr.destroy();
+		running.child.stdout.destroy();
+		writeThought(running, 'second', drainThought(2));
+
+		await expectDrained(running, dataDir, [1, 2]);
+	});
+
+	it('runs one shutdown for every trigger at once', async () => {
+		const { running, dataDir } = await startStdioFileCli();
+
+		running.child.stdout.destroy();
+		writeThought(running, 'second', drainThought(2));
+		for (const signal of ['SIGHUP', 'SIGTERM', 'SIGINT', 'SIGHUP'] as const) {
+			running.child.kill(signal);
+		}
+		running.child.stdin.end();
+
+		expect(await withDeadline(running.exited, 20_000, 'mixed shutdown')).toEqual({
+			code: 0,
+			signal: null,
+		});
+		expect(countOf(running.stderr(), 'Server stopped, watchers cleaned up')).toBe(1);
+		expect(existsSync(join(dataDir, FILE_WRITER_LOCK_NAME))).toBe(false);
+		expect(await reloadRaceHistory(dataDir, DRAIN_SESSION)).toContainEqual({
+			thought: 'accepted thought 1',
+		});
+	});
+
+	it('keeps serving Streamable HTTP after a write to a closed stdout', async () => {
+		const preload = new URL('./stdout-writer.fixture.mjs', import.meta.url).href;
+		const { running, dataDir, postThought } = await startHttpFileCli(preload);
+
+		running.child.stdout.destroy();
+		running.child.kill('SIGUSR2');
+		await withDeadline(running.waitForStderr('EPIPE'), 20_000, 'failed write to stdout');
+		await postThought(2);
+
+		running.child.kill('SIGTERM');
+		await expectDrained(running, dataDir, [1, 2]);
+	});
+});
 describe('built shutdown lifecycle evidence fixtures', () => {
 	it('starts the server stop at the transport slice while the transport never settles', async () => {
 		// Given

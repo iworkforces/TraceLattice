@@ -1,3 +1,4 @@
+import { EventEmitter } from 'node:events';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
 	CLI_SHUTDOWN_DEADLINE_MS,
@@ -568,6 +569,74 @@ describe('CliLifecycle shutdown budget', () => {
 	});
 });
 
+describe('mixed shutdown triggers', () => {
+	const triggers = ['SIGHUP', 'SIGINT', 'SIGTERM', 'stdin end', 'stdout EPIPE'];
+
+	function connectTriggers(serverStop: () => Promise<void>) {
+		const source = new EventEmitter();
+		const server = { stop: vi.fn(serverStop) } satisfies CliOwnedResource;
+		const transport = { stop: vi.fn(async () => undefined) } satisfies CliOwnedResource;
+		const lifecycle = new CliLifecycle(server);
+		lifecycle.attachTransport(transport);
+		const exited = Promise.withResolvers<0 | 1>();
+		const exit = vi.fn((code: 0 | 1) => exited.resolve(code));
+		const reportFailure = vi.fn();
+		const shutdown = createCliShutdownHandler(lifecycle, { exit, reportFailure });
+		for (const trigger of triggers) source.on(trigger, () => void shutdown());
+		return { source, server, transport, exit, reportFailure, exited: exited.promise };
+	}
+
+	it.each(triggers)(
+		'runs one shutdown when %s comes first and every other one follows',
+		async (first) => {
+			const gate = deferred();
+			const rig = connectTriggers(() => gate.promise);
+			const others = triggers.filter((trigger) => trigger !== first);
+
+			rig.source.emit(first);
+			rig.source.emit(first);
+			for (const trigger of others) rig.source.emit(trigger);
+			gate.resolve();
+			expect(await rig.exited).toBe(0);
+			for (const trigger of triggers) rig.source.emit(trigger);
+
+			expect(rig.transport.stop).toHaveBeenCalledOnce();
+			expect(rig.server.stop).toHaveBeenCalledOnce();
+			expect(rig.exit).toHaveBeenCalledOnce();
+			expect(rig.reportFailure).not.toHaveBeenCalled();
+		}
+	);
+
+	it('reports a failed drain once and exits with code 1', async () => {
+		const failure = new LifecycleFixtureError('drain failed');
+		const rig = connectTriggers(() => Promise.reject(failure));
+
+		for (const trigger of triggers) rig.source.emit(trigger);
+
+		expect(await rig.exited).toBe(1);
+		expect(rig.server.stop).toHaveBeenCalledOnce();
+		expect(rig.reportFailure).toHaveBeenCalledOnce();
+		expect(rig.exit).toHaveBeenCalledOnce();
+	});
+
+	it('waits for the report of a failure before it exits', async () => {
+		const asked = deferred();
+		const reported = deferred();
+		const server = { stop: () => Promise.reject(new LifecycleFixtureError('drain failed')) };
+		const exit = vi.fn();
+		const reportFailure = vi.fn(() => {
+			asked.resolve();
+			return reported.promise;
+		});
+		const finished = createCliShutdownHandler(new CliLifecycle(server), { exit, reportFailure })();
+
+		await asked.promise;
+		expect(exit).not.toHaveBeenCalled();
+		reported.resolve();
+		await finished;
+		expect(exit).toHaveBeenCalledExactlyOnceWith(1);
+	});
+});
 describe('stopWithin', () => {
 	it('settles with a close that finishes inside the slice and clears its guard', async () => {
 		// Given

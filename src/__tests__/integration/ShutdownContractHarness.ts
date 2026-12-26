@@ -142,12 +142,12 @@ export function spawnCli(environment: NodeJS.ProcessEnv): RunningProcess {
 	);
 }
 
-/** Calls the thinking tool of a stdio CLI and waits for the answer with this id. */
-export async function sendThought(
+/** Calls the thinking tool of a stdio CLI. */
+export function writeThought(
 	running: RunningProcess,
 	id: string,
 	thought: Readonly<Record<string, unknown>>
-): Promise<void> {
+): void {
 	const request = {
 		jsonrpc: '2.0',
 		id,
@@ -158,6 +158,15 @@ export async function sendThought(
 		},
 	};
 	running.child.stdin.write(`${JSON.stringify(request)}\n`);
+}
+
+/** Calls the thinking tool of a stdio CLI and waits for the answer with this id. */
+export async function sendThought(
+	running: RunningProcess,
+	id: string,
+	thought: Readonly<Record<string, unknown>>
+): Promise<void> {
+	writeThought(running, id, thought);
 	await withDeadline(running.waitForStdout(`"id":"${id}"`), 20_000, `answer to ${id}`);
 }
 

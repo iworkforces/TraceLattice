@@ -34,6 +34,9 @@ const UNREAD_CALLS_PER_SESSION = 100;
 const UNREAD_THOUGHT = 'Verify the installed CLI while nobody reads its log. '.repeat(80);
 const DROP_NOTICE = 'Log lines were dropped because stderr was not read';
 const LONG_ERROR_LENGTH = 400_000;
+const DRAIN_FAILED = 'PACKED_DRAIN_FAILED';
+// Longer than any check runs, so only the shutdown can write the thought.
+const HELD_FLUSH_INTERVAL_MS = 60_000;
 
 function runtimeError(code, message) {
 	return new PackedCliError(code, message, STAGE);
@@ -557,7 +560,7 @@ async function restartOnKilledOwnerLock(artifact, paths) {
 	}
 }
 
-async function prepareFileRoot(root) {
+async function prepareFileRoot(root, persistenceFlushInterval = 100) {
 	const dataDir = join(root, 'data');
 	await mkdir(dataDir);
 	const canonicalDataDir = await realpath(dataDir);
@@ -566,7 +569,7 @@ async function prepareFileRoot(root) {
 		configPath,
 		JSON.stringify({
 			persistence: { enabled: true, backend: 'file', options: { dataDir } },
-			persistenceFlushInterval: 100,
+			persistenceFlushInterval,
 		})
 	);
 	return {
@@ -887,6 +890,68 @@ async function verifyStderr(artifact) {
 	return { unreadCalls: UNREAD_CALLS, dropsReported: true, startupErrorComplete: true };
 }
 
+/** Holds a thought in memory, lets `leave` end the connection, and requires it on disk afterwards. */
+async function exerciseDrain(artifact, trigger, leave) {
+	const root = await mkdtemp(join(tmpdir(), 'tracelattice-packed-drain-'));
+	let primary = null;
+	try {
+		const paths = await prepareFileRoot(root, HELD_FLUSH_INTERVAL_MS);
+		const { running, client } = startFileCli(artifact, paths.configPath);
+		try {
+			await initializeProtocol(client);
+			requireSessionPayload(
+				requireResult(await callThought(client, 'drain-write', fileThought(false)), 'drain-write'),
+				FILE_SESSION,
+				DRAIN_FAILED
+			);
+			leave(running, client);
+			const status = await deadline(running.closed, OPERATION_TIMEOUT_MS, `exit after ${trigger}`);
+			if (status.code !== 0) {
+				throw runtimeError(DRAIN_FAILED, `CLI exited ${status.code ?? status.signal}`);
+			}
+			if (!(await snapshotHoldsThought(paths.snapshotPath))) {
+				throw runtimeError(DRAIN_FAILED, 'the accepted thought was lost');
+			}
+			await requireNoLock(paths.lockPath);
+		} finally {
+			client.close();
+			await terminate(running);
+		}
+	} catch (error) {
+		primary = runtimeError(DRAIN_FAILED, `${trigger} did not drain: ${String(error)}`);
+	}
+	const cleanupErrors = await removeTemporaryRoots([root]);
+	if (primary) throw appendCleanupDiagnostics(primary, cleanupErrors);
+	if (cleanupErrors.length > 0) {
+		throw appendCleanupDiagnostics(
+			runtimeError('PACKED_DRAIN_CLEANUP_FAILED', 'drain temporary root removal failed'),
+			cleanupErrors
+		);
+	}
+}
+
+async function requireNoLock(lockPath) {
+	try {
+		await lstat(lockPath);
+	} catch (error) {
+		if (error?.code === 'ENOENT') return;
+		throw error;
+	}
+	throw runtimeError(DRAIN_FAILED, 'the writer lock was left behind');
+}
+
+async function verifyDrainTriggers(artifact) {
+	await exerciseDrain(artifact, 'hangup', ({ child }) => {
+		child.stderr.destroy();
+		child.kill('SIGHUP');
+	});
+	await exerciseDrain(artifact, 'closed stdout', ({ child }, client) => {
+		child.stdout.destroy();
+		client.notify({ jsonrpc: '2.0', id: 'unanswerable', method: 'ping' });
+	});
+	return { hangup: true, closedStdout: true };
+}
+
 export async function verifyPackedRuntime(artifact) {
 	const version = await verifyVersion(artifact);
 	const exercised = await exerciseProtocol(artifact);
@@ -894,5 +959,6 @@ export async function verifyPackedRuntime(artifact) {
 	const fileLockCheck = await verifyFileLockRecovery(artifact);
 	const httpCheck = await verifyHttpSessions(artifact);
 	const stderrCheck = await verifyStderr(artifact);
-	return { version, ...exercised, sqliteCheck, fileLockCheck, httpCheck, stderrCheck };
+	const drainCheck = await verifyDrainTriggers(artifact);
+	return { version, ...exercised, sqliteCheck, fileLockCheck, httpCheck, stderrCheck, drainCheck };
 }

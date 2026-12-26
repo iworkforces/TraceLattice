@@ -79,6 +79,7 @@ function createReceipt(tarball: Buffer, receiptSourceSha: string | null = source
 			statelessChain: true,
 		},
 		stderrCheck: { unreadCalls: 3000, dropsReported: true, startupErrorComplete: true },
+		drainCheck: { hangup: true, closedStdout: true },
 		cleanup: { tempRootsRemoved: true, outputPreserved: true },
 	};
 }
@@ -371,6 +372,12 @@ describe('release receipt validator', () => {
 		['too few unread calls', (receipt: Receipt) => (receipt.stderrCheck.unreadCalls = 10)],
 		['unreported log drops', (receipt: Receipt) => (receipt.stderrCheck.dropsReported = false)],
 		['cut startup error', (receipt: Receipt) => (receipt.stderrCheck.startupErrorComplete = false)],
+		['missing drain section', (receipt: Receipt) => Reflect.deleteProperty(receipt, 'drainCheck')],
+		['lost thought after a hangup', (receipt: Receipt) => (receipt.drainCheck.hangup = false)],
+		[
+			'lost thought after a closed stdout',
+			(receipt: Receipt) => (receipt.drainCheck.closedStdout = false),
+		],
 		['wrong schema version', (receipt: Receipt) => (receipt.schemaVersion = 2)],
 		['wrong source SHA', (receipt: Receipt) => (receipt.sourceSha = '1'.repeat(40))],
 		['wrong package name', (receipt: Receipt) => (receipt.name = 'other-package')],

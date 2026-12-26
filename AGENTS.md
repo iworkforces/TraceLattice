@@ -14,7 +14,7 @@ MCP sequential-thinking server (`@iworkforces/tracelattice`). TypeScript ESM + V
 ./
 ├── src/lib.ts            # Public API: createServer / initializeServer / HttpTransport
 ├── src/cli.ts            # Bin entry (tracelattice). Do not mix with lib.ts
-├── src/CliLifecycle.ts   # SIGINT/SIGTERM + stdin-end shutdown
+├── src/CliLifecycle.ts   # One shutdown for SIGHUP/SIGINT/SIGTERM, stdin end, closed stdout
 ├── src/schema.ts         # Valibot SSOT + TOOL_DESCRIPTION
 ├── src/ServerConfig.ts   # Validated config + 7 feature flags
 ├── src/errors.ts         # SequentialThinkingError + ERROR_CODES (43)

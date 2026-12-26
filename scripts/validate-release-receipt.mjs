@@ -190,6 +190,10 @@ function validateStderrCheck(stderrCheck) {
 	}
 }
 
+function validateDrainCheck(drainCheck) {
+	if (drainCheck.hangup !== true || drainCheck.closedStdout !== true) fail('drainCheck failed');
+}
+
 function validateReceiptContract(receipt, expectedSourceSha) {
 	if (!isRecord(receipt)) fail('receipt must be an object');
 	const {
@@ -202,6 +206,7 @@ function validateReceiptContract(receipt, expectedSourceSha) {
 		fileLockCheck,
 		httpCheck,
 		stderrCheck,
+		drainCheck,
 		cleanup,
 		manifest,
 	} = receipt;
@@ -215,6 +220,7 @@ function validateReceiptContract(receipt, expectedSourceSha) {
 		fileLockCheck,
 		httpCheck,
 		stderrCheck,
+		drainCheck,
 		cleanup,
 		manifest,
 	];
@@ -228,6 +234,7 @@ function validateReceiptContract(receipt, expectedSourceSha) {
 	validateFileLockCheck(fileLockCheck);
 	validateHttpCheck(httpCheck);
 	validateStderrCheck(stderrCheck);
+	validateDrainCheck(drainCheck);
 	return { version, tarball };
 }
 
