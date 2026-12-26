@@ -667,6 +667,7 @@ export class HistoryManager implements IHistoryManager {
 
 		if (thought.branch_from_thought && thought.branch_id) {
 			this._addToSessionBranch(sessionId, session, thought.branch_id, thought);
+			this._persistenceBuffer?.shareThoughtCopy(thought, queuedThought);
 		}
 
 		if (thought.merge_from_thoughts?.length || thought.merge_branch_ids?.length) {
@@ -873,7 +874,10 @@ export class HistoryManager implements IHistoryManager {
 	 * correction and would undo it.
 	 */
 	private _applyRetraction(sessionId: SessionId, session: SessionState, targetId: ThoughtId): void {
-		for (const copy of this._referenceIndex.copies(sessionId, targetId)) copy.retracted = true;
+		for (const copy of this._referenceIndex.copies(sessionId, targetId)) {
+			copy.retracted = true;
+			this._persistenceBuffer?.forgetThoughtCopy(copy);
+		}
 		if (this._isPersistenceQuiescent(sessionId)) session.unsavedBranchIds.clear();
 		for (const branchId of session.unsavedBranchIds) {
 			if (session.branches[branchId]?.some((thought) => thought.id === targetId)) {

@@ -38,6 +38,7 @@ import {
 import { NullLogger } from '../../logger/NullLogger.js';
 import { getErrorMessage, PersistencePublicationError } from '../../errors.js';
 import type { Logger, LogLevel } from '../../logger/StructuredLogger.js';
+import { countClonedRecords, countRetained, isDeepFrozen } from '../helpers/clonedRecords.js';
 import { createTestThought } from '../helpers/factories.js';
 import { eventLoopTurns } from '../helpers/timers.js';
 
@@ -5291,5 +5292,170 @@ describe('PersistenceBuffer failure log', () => {
 		expect(written).toContain(shown);
 		expect(written).not.toContain(MARKER);
 		expect(message).toBe('Persistence drain failed with 2 terminal failures');
+	});
+});
+
+describe('PersistenceWorkQueue shared snapshot records', () => {
+	const SESSION = asSessionId('shared-records');
+	const BRANCH = asBranchId('shared-branch');
+
+	/** Live records of one kind and the snapshots a queue takes of them. */
+	interface LiveRecords {
+		readonly records: object[];
+		readonly grow: () => void;
+		readonly takeSnapshot: () => readonly object[];
+	}
+
+	function liveRecords<T extends object>(
+		create: (index: number) => T,
+		replace: (queue: PersistenceWorkQueue, records: readonly T[]) => PersistenceWork
+	) {
+		return (queue: PersistenceWorkQueue, size: number): LiveRecords => {
+			const records = Array.from({ length: size }, (_, index) => create(index));
+			return {
+				records,
+				grow: () => void records.push(create(records.length)),
+				takeSnapshot: () => {
+					const work = replace(queue, records);
+					return 'snapshot' in work ? work.snapshot : [];
+				},
+			};
+		};
+	}
+
+	const thoughtAt = (index: number): ThoughtData =>
+		createTestThought({
+			id: `thought-${index}`,
+			session_id: SESSION,
+			thought_number: index + 1,
+			branch_id: BRANCH,
+			available_mcp_tools: ['search'],
+		});
+	const KINDS = [
+		{
+			kind: 'edge',
+			open: liveRecords(
+				(index) => ({ ...edge(SESSION, String(index), index), metadata: { hops: [index] } }),
+				(queue, edges: readonly Edge[]) => queue.replaceEdges(SESSION, edges)
+			),
+		},
+		{
+			kind: 'branch',
+			open: liveRecords(thoughtAt, (queue, thoughts: readonly ThoughtData[]) =>
+				queue.replaceBranch(SESSION, BRANCH, thoughts)
+			),
+		},
+		{
+			kind: 'summary',
+			open: liveRecords(
+				(index) => summary(SESSION, String(index)),
+				(queue, summaries: readonly Summary[]) => queue.replaceSummaries(SESSION, summaries)
+			),
+		},
+	];
+
+	it.each(KINDS.flatMap((entry) => [100, 5_000].map((size) => ({ ...entry, size }))))(
+		'clones only the new record of a $kind snapshot with $size older ones',
+		({ open, size }) => {
+			// Given
+			const live = open(new PersistenceWorkQueue(), size);
+			const earlier = live.takeSnapshot();
+			live.grow();
+
+			// When
+			let later: readonly object[] = [];
+			const cloned = countClonedRecords(() => (later = live.takeSnapshot()));
+
+			// Then
+			expect(cloned).toBe(1);
+			expect(later).toEqual(live.records);
+			expect(later.filter((record, index) => record === earlier[index])).toHaveLength(size);
+			expect(later.some((record) => live.records.includes(record))).toBe(false);
+			expect(isDeepFrozen(later)).toBe(true);
+		}
+	);
+
+	it.each(KINDS)('keeps a queued $kind snapshot when the live list is trimmed', ({ open }) => {
+		// Given
+		const live = open(new PersistenceWorkQueue(), 4);
+		const all = [...live.records];
+		const queued = live.takeSnapshot();
+
+		// When
+		live.records.splice(0, 3);
+		let trimmed: readonly object[] = [];
+		const cloned = countClonedRecords(() => (trimmed = live.takeSnapshot()));
+
+		// Then
+		expect(cloned).toBe(0);
+		expect(queued).toEqual(all);
+		expect(trimmed).toEqual(all.slice(3));
+	});
+
+	it('clones a thought again after it changed in place, and no other one', () => {
+		// Given
+		const queue = new PersistenceWorkQueue();
+		const thoughts = [0, 1, 2].map(thoughtAt);
+		const [, changed] = thoughts;
+		if (changed === undefined) throw new Error('missing thought');
+		const live = liveRecords(
+			(index) => thoughts[index] ?? thoughtAt(index),
+			(target, branch: readonly ThoughtData[]) => target.replaceBranch(SESSION, BRANCH, branch)
+		)(queue, 3);
+		const queued = live.takeSnapshot();
+
+		// When
+		changed.retracted = true;
+		queue.forgetThoughtCopy(changed);
+		let corrected: readonly object[] = [];
+		const cloned = countClonedRecords(() => (corrected = live.takeSnapshot()));
+
+		// Then
+		expect(cloned).toBe(1);
+		expect(queued).toEqual([0, 1, 2].map(thoughtAt));
+		expect(corrected).toEqual(thoughts);
+		expect(corrected.map((record, index) => record === queued[index])).toEqual([true, false, true]);
+	});
+
+	it('puts the prepared copy of a thought into the snapshot of its branch', () => {
+		// Given
+		const queue = new PersistenceWorkQueue();
+		const thought = thoughtAt(0);
+		const prepared = queue.prepareThought(thought);
+		queue.shareThoughtCopy(thought, prepared);
+
+		// When
+		let work: PersistenceWork | undefined;
+		const cloned = countClonedRecords(
+			() => (work = queue.replaceBranch(SESSION, BRANCH, [thought]))
+		);
+
+		// Then
+		expect(cloned).toBe(0);
+		expect(work).toMatchObject({ snapshot: [thought] });
+		expect(work !== undefined && 'snapshot' in work && work.snapshot[0]).toBe(prepared);
+	});
+
+	it.each(KINDS)('drops a $kind copy with its record and the last snapshot', async ({ open }) => {
+		// Given
+		const queue = new PersistenceWorkQueue();
+		const live = open(queue, 3);
+		const copies = live.takeSnapshot().map((record) => new WeakRef(record));
+		const save = (): void => {
+			const work = queue.nextEligibleWork(new Set(), 'explicit');
+			if (work !== undefined) queue.acknowledgeSuccess(work);
+		};
+
+		// When, Then: a saved record that is still live keeps its copy for the next snapshot
+		save();
+		expect(await countRetained(copies)).toBe(3);
+
+		live.takeSnapshot();
+		live.records.length = 0;
+		expect(await countRetained(copies)).toBe(3);
+
+		save();
+		expect(await countRetained(copies)).toBe(0);
+		expect(queue.nextEligibleWork(new Set(), 'explicit')).toBeUndefined();
 	});
 });

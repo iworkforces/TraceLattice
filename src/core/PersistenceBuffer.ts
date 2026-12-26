@@ -295,6 +295,16 @@ export class PersistenceBuffer {
 		return this._queue.prepareThought(thought);
 	}
 
+	/** @see PersistenceWorkQueue.shareThoughtCopy */
+	public shareThoughtCopy(live: ThoughtData, prepared: ThoughtData): void {
+		this._queue.shareThoughtCopy(live, prepared);
+	}
+
+	/** @see PersistenceWorkQueue.forgetThoughtCopy */
+	public forgetThoughtCopy(live: ThoughtData): void {
+		this._queue.forgetThoughtCopy(live);
+	}
+
 	/**
 	 * Accepts a thought with authoritative session attribution.
 	 *
@@ -327,7 +337,7 @@ export class PersistenceBuffer {
 	 *
 	 * @param sessionId - Session that owns the branch.
 	 * @param branchId - Stable branch coordinate.
-	 * @param thoughts - Branch snapshot copied by the queue.
+	 * @param thoughts - Live branch; the queue shares the copies of thoughts it knows.
 	 */
 	public bufferBranch(
 		sessionId: SessionId,
@@ -353,7 +363,7 @@ export class PersistenceBuffer {
 	 * Accepts the latest edge snapshot for one session.
 	 *
 	 * @param sessionId - Session that owns the edges.
-	 * @param edges - Edge snapshot copied by the queue.
+	 * @param edges - Live edges; the queue copies the new ones.
 	 */
 	public bufferEdges(sessionId: SessionId, edges: readonly Edge[]): void {
 		this._assertSessionAdmissionOpen(sessionId);
@@ -365,7 +375,7 @@ export class PersistenceBuffer {
 	 * Accepts the latest summary snapshot for one session.
 	 *
 	 * @param sessionId - Session that owns the summaries.
-	 * @param summaries - Summary snapshot copied by the queue.
+	 * @param summaries - Live summaries; the queue copies the new ones.
 	 */
 	public bufferSummaries(sessionId: SessionId, summaries: readonly Summary[]): void {
 		this._assertSessionAdmissionOpen(sessionId);

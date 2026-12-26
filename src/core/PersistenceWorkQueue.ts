@@ -20,6 +20,7 @@ import {
 	type DurableIdentitySession,
 	normalizeDurableHistoryRetention,
 } from './DurableThoughtIdentityIndex.js';
+import { FrozenCopies, freezeClone } from './FrozenCopies.js';
 import type { Edge } from './graph/Edge.js';
 import { LinkedSet } from './LinkedSet.js';
 import { MinHeap } from './MinHeap.js';
@@ -107,6 +108,8 @@ function snapshotCoordinate(work: PersistenceWork): string | undefined {
  *
  * Thought entries retain FIFO acceptance order. Auxiliary snapshots coalesce at
  * their stable coordinate and use versioned compare-and-set acknowledgement.
+ * A snapshot is taken when it is accepted and never reads live state again, but it shares the frozen
+ * copies of unchanged records with the snapshots before it.
  * Generation state remains caller-owned in a `Set` passed to selection methods.
  * A retained thought or backtrack failure holds every entry its session accepted after it,
  * of every kind, until that write succeeds or the session is discarded. While a write waits for
@@ -156,6 +159,9 @@ export class PersistenceWorkQueue {
 	private _nextSequence = 1;
 	private readonly _retrySchedule: PersistenceRetrySchedule;
 	private readonly _preparedThoughts = new WeakSet<ThoughtData>();
+	private readonly _branchThoughts = new FrozenCopies<ThoughtData>();
+	private readonly _edges = new FrozenCopies<Edge>();
+	private readonly _summaries = new FrozenCopies<Summary>();
 
 	public constructor(
 		durableHistorySize = 10_000,
@@ -174,9 +180,19 @@ export class PersistenceWorkQueue {
 	 * a caller can fail on it before it changes its own state. They store it without another copy.
 	 */
 	public prepareThought(thought: ThoughtData): ThoughtData {
-		const prepared = this._freezeClone(thought);
+		const prepared = freezeClone(thought);
 		this._preparedThoughts.add(prepared);
 		return prepared;
+	}
+
+	/** Lets the snapshots of a branch that `live` joined list its prepared copy instead of a new one. */
+	public shareThoughtCopy(live: ThoughtData, prepared: ThoughtData): void {
+		this._branchThoughts.share(live, prepared);
+	}
+
+	/** Must follow every change of a live thought in place; queued snapshots keep the older copy. */
+	public forgetThoughtCopy(live: ThoughtData): void {
+		this._branchThoughts.forget(live);
 	}
 
 	/**
@@ -192,7 +208,7 @@ export class PersistenceWorkQueue {
 			kind: 'thought',
 			token: acceptance.token,
 			sessionId,
-			thought: this._preparedThoughts.has(thought) ? thought : this._freezeClone(thought),
+			thought: this._preparedThoughts.has(thought) ? thought : freezeClone(thought),
 		});
 		this._insert(work, acceptance.sequence);
 		if (thought.id !== undefined) this._addThoughtIdentity(sessionId, thought.id);
@@ -209,7 +225,7 @@ export class PersistenceWorkQueue {
 			kind: 'backtrack',
 			token: acceptance.token,
 			sessionId,
-			thought: this._preparedThoughts.has(thought) ? thought : this._freezeClone(thought),
+			thought: this._preparedThoughts.has(thought) ? thought : freezeClone(thought),
 			targetThoughtId,
 		});
 		this._insert(work, acceptance.sequence);
@@ -233,7 +249,8 @@ export class PersistenceWorkQueue {
 	 *
 	 * @param sessionId - Session that owns the branch.
 	 * @param branchId - Stable branch coordinate within the session.
-	 * @param thoughts - Branch snapshot; its array is copied before storage.
+	 * @param thoughts - Live branch. A thought without a shared copy is cloned, see
+	 * {@link forgetThoughtCopy}.
 	 * @returns The new immutable, versioned work handle.
 	 */
 	public replaceBranch(
@@ -254,7 +271,7 @@ export class PersistenceWorkQueue {
 			sessionId,
 			key: branchId,
 			version,
-			snapshot: this._freezeClone(thoughts),
+			snapshot: this._branchThoughts.snapshot(thoughts),
 		});
 		this._insert(work, acceptance.sequence);
 		return work;
@@ -288,7 +305,7 @@ export class PersistenceWorkQueue {
 	 * Replaces the pending edge snapshot for a session.
 	 *
 	 * @param sessionId - Stable session coordinate for the edge set.
-	 * @param edges - Edge snapshot; its array is copied before storage.
+	 * @param edges - Live edges, which never change in place. Only the new ones are cloned.
 	 * @returns The new immutable, versioned work handle.
 	 */
 	public replaceEdges(sessionId: SessionId, edges: readonly Edge[]): WorkOf<'edge'> {
@@ -301,7 +318,7 @@ export class PersistenceWorkQueue {
 			sessionId,
 			key: sessionId,
 			version,
-			snapshot: this._freezeClone(edges),
+			snapshot: this._edges.snapshot(edges),
 		});
 		this._insert(work, acceptance.sequence);
 		return work;
@@ -311,7 +328,7 @@ export class PersistenceWorkQueue {
 	 * Replaces the pending summary snapshot for a session.
 	 *
 	 * @param sessionId - Stable session coordinate for the summary set.
-	 * @param summaries - Summary snapshot; its array is copied before storage.
+	 * @param summaries - Live summaries, which never change in place. Only the new ones are cloned.
 	 * @returns The new immutable, versioned work handle.
 	 */
 	public replaceSummaries(sessionId: SessionId, summaries: readonly Summary[]): WorkOf<'summary'> {
@@ -324,7 +341,7 @@ export class PersistenceWorkQueue {
 			sessionId,
 			key: sessionId,
 			version,
-			snapshot: this._freezeClone(summaries),
+			snapshot: this._summaries.snapshot(summaries),
 		});
 		this._insert(work, acceptance.sequence);
 		return work;
@@ -742,19 +759,6 @@ export class PersistenceWorkQueue {
 			if (!this._selection.has(entry.work.token)) return this._list(entry, 'ready');
 			this._passedOver.add(entry);
 		}
-	}
-
-	private _freezeClone<T>(value: T): T {
-		const clone = structuredClone(value);
-		return this._deepFreeze(clone);
-	}
-
-	private _deepFreeze<T>(value: T): T {
-		if (value !== null && typeof value === 'object') {
-			for (const nested of Object.values(value)) this._deepFreeze(nested);
-			Object.freeze(value);
-		}
-		return value;
 	}
 
 	private _addThoughtIdentity(sessionId: SessionId, thoughtId: ThoughtId): void {
