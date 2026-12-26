@@ -8,7 +8,11 @@
  * @module core/tools/InMemorySuspensionStore
  */
 
-import type { ISuspensionStore, SuspensionRecord } from '../../contracts/suspension.js';
+import {
+	MAX_PENDING_TOOL_CALLS_PER_SESSION,
+	type ISuspensionStore,
+	type SuspensionRecord,
+} from '../../contracts/suspension.js';
 import {
 	generateSuspensionToken,
 	asSessionId,
@@ -16,7 +20,11 @@ import {
 	type SuspensionToken,
 } from '../../contracts/ids.js';
 import type { Logger } from '../../logger/StructuredLogger.js';
-import { SuspensionExpiredError, SuspensionNotFoundError } from '../../errors.js';
+import {
+	SuspensionExpiredError,
+	SuspensionLimitReachedError,
+	SuspensionNotFoundError,
+} from '../../errors.js';
 import { MAX_TIMER_DELAY_MS } from '../../utils.js';
 
 /**
@@ -74,6 +82,7 @@ export class InMemorySuspensionStore implements ISuspensionStore {
 	suspend(
 		record: Omit<SuspensionRecord, 'token' | 'createdAt'> & { ttlMs?: number }
 	): SuspensionRecord {
+		this.assertCanSuspend(record.sessionId);
 		const token = generateSuspensionToken();
 		const createdAt = Date.now();
 		const ttlMs = record.ttlMs ?? this._ttlMs;
@@ -99,6 +108,19 @@ export class InMemorySuspensionStore implements ISuspensionStore {
 		bucket.add(token);
 
 		return full;
+	}
+
+	assertCanSuspend(sessionId: SessionId): void {
+		const pending = this._bySession.get(sessionId);
+		if (pending === undefined || pending.size < MAX_PENDING_TOOL_CALLS_PER_SESSION) return;
+		const now = Date.now();
+		for (const token of pending) {
+			const record = this._byToken.get(token);
+			if (record !== undefined && record.expiresAt <= now) this._delete(token, sessionId);
+		}
+		if (pending.size >= MAX_PENDING_TOOL_CALLS_PER_SESSION) {
+			throw new SuspensionLimitReachedError(MAX_PENDING_TOOL_CALLS_PER_SESSION);
+		}
 	}
 
 	resume(token: string): SuspensionRecord | null {

@@ -500,6 +500,10 @@ export class ThoughtProcessor {
 			this._logger.debug('State reset for session', { sessionId });
 		}
 		this.historyManager.assertThoughtIdentityAvailable(checkedInput);
+		// No await between this check and `suspend`, so two calls cannot share the last place.
+		if (validated.thought_type === 'tool_call') {
+			this._suspensionStore?.assertCanSuspend?.(sessionId);
+		}
 		if (registerBranchId !== undefined) {
 			this.historyManager.registerBranch(sessionId, registerBranchId);
 		}

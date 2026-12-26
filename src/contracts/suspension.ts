@@ -11,6 +11,14 @@
 import type { SessionId, SuspensionToken, ThoughtId } from './ids.js';
 
 /**
+ * Number of unexpired `tool_call` suspensions one session may hold at a time.
+ *
+ * Fixed: well above the number of tools an agent runs in parallel, and low enough that calls
+ * which never get a result hold about one megabyte of arguments per session.
+ */
+export const MAX_PENDING_TOOL_CALLS_PER_SESSION = 64;
+
+/**
  * A single pending tool-call suspension record.
  *
  * Created when a `tool_call` thought is processed and the system is
@@ -87,6 +95,26 @@ export interface ISuspensionStore {
 	suspend(
 		record: Omit<SuspensionRecord, 'token' | 'createdAt'> & { ttlMs?: number }
 	): SuspensionRecord;
+
+	/**
+	 * Check that the session can hold one more pending call.
+	 *
+	 * Optional: a store without this member accepts any number of calls. The caller checks before
+	 * it changes any session state and calls {@link suspend} in the same synchronous step, so
+	 * concurrent calls cannot pass the check for one place. Expired records of the session do not
+	 * count and may be removed; a record that can still be resumed is never dropped to make room.
+	 *
+	 * @param sessionId - Session that is about to suspend a call.
+	 * @throws {SuspensionLimitReachedError} If the session is at its limit.
+	 *
+	 * @example
+	 * ```typescript
+	 * store.assertCanSuspend?.(sessionId);
+	 * history.addThought(toolCall);
+	 * const record = store.suspend({ sessionId, ...call });
+	 * ```
+	 */
+	assertCanSuspend?(sessionId: SessionId): void;
 
 	/**
 	 * Consume a suspension by token.

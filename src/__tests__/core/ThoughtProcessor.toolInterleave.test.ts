@@ -7,7 +7,18 @@ import { MockHistoryManager, createMockToolRegistry } from '../helpers/factories
 import type { FeatureFlags } from '../../contracts/features.js';
 import { NullLogger } from '../../logger/NullLogger.js';
 import type { Logger } from '../../logger/StructuredLogger.js';
-import { asSessionId, asThoughtId, type SuspensionToken } from '../../contracts/ids.js';
+import { asBranchId, asSessionId, asThoughtId, type SuspensionToken } from '../../contracts/ids.js';
+import {
+	MAX_PENDING_TOOL_CALLS_PER_SESSION,
+	type ISuspensionStore,
+	type SuspensionRecord,
+} from '../../contracts/suspension.js';
+import { EdgeStore } from '../../core/graph/EdgeStore.js';
+import { HistoryManager } from '../../core/HistoryManager.js';
+import { SessionLifecycleCoordinator } from '../../core/SessionLifecycleCoordinator.js';
+import { SessionLock } from '../../core/SessionLock.js';
+import type { ThoughtData } from '../../core/thought.js';
+import { MemoryPersistence } from '../../persistence/MemoryPersistence.js';
 import { createDisabledThoughtEvaluator } from '../helpers/evaluator.js';
 
 function makeFeatures(overrides: Partial<FeatureFlags> = {}): FeatureFlags {
@@ -523,5 +534,223 @@ describe('ThoughtProcessor — tool interleave', () => {
 			expect(peekA?.sessionId).toBe('session-A');
 			expect(peekB?.sessionId).toBe('session-B');
 		});
+	});
+});
+
+describe('ThoughtProcessor — pending tool call limit', () => {
+	const SESSION = asSessionId('busy-agent');
+	const LIMIT = MAX_PENDING_TOOL_CALLS_PER_SESSION;
+	const histories = new Set<HistoryManager>();
+
+	afterEach(async () => {
+		vi.useRealTimers();
+		for (const history of histories) await history.shutdown();
+		histories.clear();
+	});
+
+	function limitHarness(store: ISuspensionStore = new InMemorySuspensionStore()) {
+		const edgeStore = new EdgeStore();
+		const lifecycle = new SessionLifecycleCoordinator();
+		const lock = new SessionLock();
+		const history = new HistoryManager({
+			persistence: new MemoryPersistence(),
+			persistenceBufferSize: 1_000,
+			maxBranches: 1,
+			edgeStore,
+			dagEdges: true,
+			sessionLock: lock,
+			lifecycleCoordinator: lifecycle,
+			clearSessionAuxiliaryState: (sessionId) => processor.clearSessionAuxiliaryState(sessionId),
+		});
+		const processor = new ThoughtProcessor(
+			history,
+			new ThoughtFormatter(),
+			createDisabledThoughtEvaluator(),
+			undefined,
+			new SequentialStrategy(),
+			undefined,
+			store,
+			createMockToolRegistry(['search']),
+			makeFeatures({ dagEdges: true }),
+			lock,
+			undefined,
+			lifecycle
+		);
+		histories.add(history);
+		const surface = (): unknown =>
+			structuredClone({
+				session: history.inspectSession(SESSION),
+				edges: edgeStore.edgesForSession(SESSION),
+				queued: history.getWriteBufferLength(),
+				suspensions: store.size(SESSION),
+			});
+		return { history, processor, store, surface };
+	}
+
+	type Harness = ReturnType<typeof limitHarness>;
+	async function send(
+		{ processor }: Harness,
+		fields: Partial<ThoughtData> & { register_branch_id?: string } = {}
+	): Promise<Record<string, unknown>> {
+		const result = await processor.process({
+			thought: 'invoke search',
+			thought_number: 1,
+			total_thoughts: 200,
+			next_thought_needed: true,
+			session_id: SESSION,
+			thought_type: 'tool_call',
+			tool_name: 'search',
+			tool_arguments: {},
+			...fields,
+		});
+		return JSON.parse(result.content[0]!.text) as Record<string, unknown>;
+	}
+
+	async function fill(harness: Harness, count: number): Promise<SuspensionToken[]> {
+		const tokens: SuspensionToken[] = [];
+		for (let index = 0; index < count; index++) {
+			const suspended = await send(harness, { thought_number: index + 1 });
+			expect(suspended.status).toBe('suspended');
+			tokens.push(suspended.continuation_token as SuspensionToken);
+		}
+		return tokens;
+	}
+
+	it('refuses a call at the limit before the session changes', async () => {
+		// Given
+		const harness = limitHarness();
+		await send(harness, { thought_type: 'regular', register_branch_id: 'kept' });
+		const tokens = await fill(harness, LIMIT);
+		const before = harness.surface();
+
+		// When
+		const refused = await send(harness, {
+			id: asThoughtId('retried'),
+			thought_number: 90,
+			register_branch_id: 'dropped-by-refusal',
+		});
+		const refusedOnBranch = await send(harness, {
+			thought_number: 90,
+			branch_id: asBranchId('side'),
+			branch_from_thought: 2,
+		});
+
+		// Then
+		expect(refused).toMatchObject({ status: 'failed', code: 'SUSPENSION_LIMIT_REACHED' });
+		expect(refused.message).toContain('tool_observation');
+		expect(refusedOnBranch.code).toBe('SUSPENSION_LIMIT_REACHED');
+		expect(harness.surface()).toEqual(before);
+		expect(tokens.every((token) => harness.store.peek(token) !== null)).toBe(true);
+		const other = await send(harness, { session_id: asSessionId('another-agent') });
+		expect(other.status).toBe('suspended');
+		const plain = await send(harness, { thought_type: 'regular', thought_number: 91 });
+		expect(plain.status).not.toBe('failed');
+	});
+
+	it('accepts the same call again once a pending one is observed', async () => {
+		// Given
+		const harness = limitHarness();
+		const [oldest] = await fill(harness, LIMIT);
+		const call = { id: asThoughtId('retried'), thought_number: 90 };
+		expect((await send(harness, call)).code).toBe('SUSPENSION_LIMIT_REACHED');
+
+		// When
+		const observed = await send(harness, {
+			thought_type: 'tool_observation',
+			thought_number: 80,
+			continuation_token: oldest,
+		});
+		const accepted = await send(harness, call);
+		const next = await send(harness, { thought_number: 91 });
+
+		// Then
+		expect(observed.status).not.toBe('failed');
+		expect(accepted.status).toBe('suspended');
+		expect(next.code).toBe('SUSPENSION_LIMIT_REACHED');
+	});
+
+	it('accepts exactly one of two concurrent calls at limit minus one', async () => {
+		// Given
+		const harness = limitHarness();
+		await fill(harness, LIMIT - 1);
+
+		// When
+		const answers = await Promise.all([
+			send(harness, { thought_number: 90 }),
+			send(harness, { thought_number: 91 }),
+		]);
+
+		// Then
+		expect(answers.map((answer) => answer.code ?? answer.status)).toEqual([
+			'suspended',
+			'SUSPENSION_LIMIT_REACHED',
+		]);
+		expect(harness.store.size(SESSION)).toBe(LIMIT);
+		expect(harness.history.getHistoryLength(SESSION)).toBe(LIMIT);
+	});
+
+	it('suspends again as soon as every pending call has expired, without a sweep', async () => {
+		// Given
+		vi.useFakeTimers({ now: 0 });
+		const harness = limitHarness(new InMemorySuspensionStore({ ttlMs: 1_000 }));
+		await fill(harness, LIMIT);
+		vi.setSystemTime(999);
+		expect((await send(harness, { thought_number: 90 })).code).toBe('SUSPENSION_LIMIT_REACHED');
+
+		// When
+		vi.setSystemTime(1_000);
+		const accepted = await send(harness, { thought_number: 90 });
+
+		// Then
+		expect(accepted.status).toBe('suspended');
+		expect(harness.store.size(SESSION)).toBe(1);
+	});
+
+	it('gives every place back when the session is reset or evicted', async () => {
+		// Given
+		const harness = limitHarness();
+		await fill(harness, LIMIT);
+
+		// When: the call that resets the session is itself a tool call.
+		const afterReset = await send(harness, { reset_state: true });
+		await fill(harness, LIMIT - 1);
+		await harness.history.drainSession(SESSION);
+		for (let index = 0; index < 100; index++) {
+			harness.history.registerBranch(`other-${index}`, asBranchId('idle'));
+		}
+
+		// Then
+		expect(afterReset.status).toBe('suspended');
+		expect(harness.history.getSessionIds()).not.toContain(SESSION);
+		expect(harness.store.size(SESSION)).toBe(0);
+	});
+
+	it('keeps suspending in a custom store that has no limit', async () => {
+		// Given
+		const inner = new InMemorySuspensionStore();
+		const records = new Map<string, SuspensionRecord>();
+		const unlimited: ISuspensionStore = {
+			suspend: (record) => {
+				const stored = inner.suspend(record);
+				inner.resume(stored.token);
+				records.set(stored.token, stored);
+				return stored;
+			},
+			resume: () => null,
+			compareAndAdmit: (token, sessionId, admit) => inner.compareAndAdmit(token, sessionId, admit),
+			peek: (token) => records.get(token) ?? null,
+			expireOlderThan: () => 0,
+			clearSession: () => undefined,
+			clearAll: () => undefined,
+			size: () => records.size,
+			start: () => undefined,
+			stop: () => undefined,
+		};
+
+		// When
+		const tokens = await fill(limitHarness(unlimited), LIMIT + 6);
+
+		// Then
+		expect(tokens).toHaveLength(LIMIT + 6);
 	});
 });

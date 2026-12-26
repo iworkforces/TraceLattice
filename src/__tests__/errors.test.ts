@@ -16,6 +16,7 @@ import {
 	PersistenceCompatibilityError,
 	PersistenceUnavailableError,
 	ServerStopTimeoutError,
+	SuspensionLimitReachedError,
 	ValidationError,
 } from '../errors.js';
 import { asSessionId } from '../contracts/ids.js';
@@ -183,7 +184,6 @@ describe('Custom Error Types', () => {
 			});
 		});
 	});
-
 });
 
 describe('SessionNotActiveError', () => {
@@ -224,6 +224,16 @@ describe('MaxSessionsReachedError', () => {
 		);
 		expect(error.code).toBe('MAX_SESSIONS_REACHED');
 		expect(error.name).toBe('MaxSessionsReachedError');
+	});
+});
+
+describe('SuspensionLimitReachedError', () => {
+	it('should create suspension limit error with limit', () => {
+		const error = new SuspensionLimitReachedError(64);
+		expect(error).toBeInstanceOf(SequentialThinkingError);
+		expect(error.code).toBe('SUSPENSION_LIMIT_REACHED');
+		expect(error.name).toBe('SuspensionLimitReachedError');
+		expect(error.message).toContain('64');
 	});
 });
 

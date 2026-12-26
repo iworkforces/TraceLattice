@@ -132,6 +132,8 @@ overrides, not another set of defaults.
 | `TRACELATTICE_TOOL_INTERLEAVE_TTL_MS`   | `60000`      | Suspended tool-call token TTL in ms                                                           |
 | `TRACELATTICE_TOOL_INTERLEAVE_SWEEP_MS` | `60000`      | Expired suspension cleanup interval in ms, at most 2147483647                                 |
 
+A session holds at most 64 suspended tool calls at a time, a fixed limit. A call is pending until its `tool_observation` arrives or its token expires after `TRACELATTICE_TOOL_INTERLEAVE_TTL_MS`. At the limit a further `tool_call` is refused with `SUSPENSION_LIMIT_REACHED` and records nothing; earlier tokens stay valid.
+
 ### Config files
 
 Configuration files are loaded from the first valid path in this order: an explicit `ConfigLoader` path or `TRACELATTICE_CONFIG` replaces the search list; otherwise `.claude/config.json`, `.claude/config.yaml`, `.claude/config.yml`, then the same filenames under `~/.claude/`. An invalid file is logged and the next candidate is tried. A file named explicitly that does not exist is logged as an error on stderr too, while missing default files are skipped silently. With no valid file, the loader applies environment overrides to an empty object; `ServerConfig` supplies defaults. Only supported environment variables override file values. Logging (`logLevel` and `prettyLog`) is read from the loaded file/environment configuration separately from `ServerConfig`.

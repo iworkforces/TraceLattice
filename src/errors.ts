@@ -49,6 +49,7 @@ export const ERROR_CODES = {
 	CYCLE_DETECTED: 'CYCLE_DETECTED',
 	SUSPENSION_NOT_FOUND: 'SUSPENSION_NOT_FOUND',
 	SUSPENSION_EXPIRED: 'SUSPENSION_EXPIRED',
+	SUSPENSION_LIMIT_REACHED: 'SUSPENSION_LIMIT_REACHED',
 	INVALID_TOOL_CALL: 'INVALID_TOOL_CALL',
 	INVALID_BACKTRACK: 'INVALID_BACKTRACK',
 	DUPLICATE_SUMMARY: 'DUPLICATE_SUMMARY',
@@ -654,6 +655,22 @@ export class SuspensionExpiredError extends SequentialThinkingError {
 	constructor(message: string) {
 		super(message, ERROR_CODES.SUSPENSION_EXPIRED);
 		this.name = 'SuspensionExpiredError';
+	}
+}
+
+/**
+ * Error thrown when a session already holds the maximum number of pending tool calls.
+ *
+ * The refused `tool_call` changes nothing: earlier tokens stay valid, and the same thought is
+ * admitted once a place is free.
+ */
+export class SuspensionLimitReachedError extends SequentialThinkingError {
+	constructor(limit: number) {
+		super(
+			`Session already has ${limit} pending tool calls. Finish one with its tool_observation, or abandon one by letting its token expire, then retry.`,
+			ERROR_CODES.SUSPENSION_LIMIT_REACHED
+		);
+		this.name = 'SuspensionLimitReachedError';
 	}
 }
 

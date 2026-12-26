@@ -40,6 +40,7 @@ import type { ERROR_CODES, ErrorCode } from '../errors.js';
  *  - CycleDetectedError        → CYCLE_DETECTED
  *  - SuspensionNotFoundError   → SUSPENSION_NOT_FOUND
  *  - SuspensionExpiredError    → SUSPENSION_EXPIRED
+ *  - SuspensionLimitReachedError → SUSPENSION_LIMIT_REACHED
  *  - InvalidToolCallError      → INVALID_TOOL_CALL
  *  - InvalidBacktrackError     → INVALID_BACKTRACK
  *  - UnknownToolError          → UNKNOWN_TOOL
@@ -82,6 +83,7 @@ type _AllSubclassCodes =
 	| 'CYCLE_DETECTED'
 	| 'SUSPENSION_NOT_FOUND'
 	| 'SUSPENSION_EXPIRED'
+	| 'SUSPENSION_LIMIT_REACHED'
 	| 'INVALID_TOOL_CALL'
 	| 'INVALID_BACKTRACK'
 	| 'UNKNOWN_TOOL'
