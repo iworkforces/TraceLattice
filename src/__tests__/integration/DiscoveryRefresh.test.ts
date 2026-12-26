@@ -1,5 +1,7 @@
 import { on } from 'node:events';
-import { mkdir, mkdtemp, rm, unlink, writeFile } from 'node:fs/promises';
+import { writeFileSync } from 'node:fs';
+import type * as FileSystem from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { watch, type FSWatcher } from 'chokidar';
@@ -11,6 +13,11 @@ import { ToolRegistry } from '../../registry/ToolRegistry.js';
 import { ServerConfig } from '../../ServerConfig.js';
 import { SkillWatcher } from '../../watchers/SkillWatcher.js';
 import { ToolWatcher } from '../../watchers/ToolWatcher.js';
+
+vi.mock('node:fs/promises', async (importOriginal) => {
+	const actual = await importOriginal<typeof FileSystem>();
+	return { ...actual, readdir: vi.fn(actual.readdir), readFile: vi.fn(actual.readFile) };
+});
 
 const EVENT_DEADLINE_MS = 5_000;
 const PROBE_PREFIX = 'delivery-probe-';
@@ -711,5 +718,131 @@ describe('Discovery refresh integration', () => {
 		expect(server.tools.get('manual-tool')?.description).toBe('manual');
 		expect(server.tools.has('sequentialthinking_tools')).toBe(true);
 		expect(server.tools.get('sequentialthinking_tools')?.description).not.toBe('filesystem');
+	});
+
+	describe('calls to refreshDiscovery() during a scan', () => {
+		/** Lets a scan list its directories, then holds it at the next file it reads. */
+		function holdNextRead(): { readonly started: Promise<void>; readonly release: () => void } {
+			const started = Promise.withResolvers<void>();
+			const released = Promise.withResolvers<void>();
+			const read = vi.mocked(readFile).getMockImplementation();
+			if (read === undefined) throw new TypeError('Expected the real readFile');
+			vi.mocked(readFile).mockImplementationOnce(async (path, options) => {
+				started.resolve();
+				await released.promise;
+				return await read(path, options);
+			});
+			return {
+				started: withDeadline(started.promise, 'held file read'),
+				release: () => released.resolve(),
+			};
+		}
+
+		function listingsOf(directory: string): number {
+			return vi.mocked(readdir).mock.calls.filter(([path]) => path === directory).length;
+		}
+
+		async function createDiscoveryServer(
+			kind: 'skills' | 'tools'
+		): Promise<{ server: ToolAwareSequentialThinkingServer; directory: string }> {
+			const directory = join(rootDir, kind);
+			await mkdir(directory);
+			const server = await createServer({
+				config: new ServerConfig({
+					skillDirs: kind === 'skills' ? [directory] : [],
+					toolDirs: kind === 'tools' ? [directory] : [],
+					features: { toolInterleave: false },
+				}),
+				enableWatcher: false,
+				autoDiscover: false,
+				loadFromPersistence: false,
+			});
+			activeServers.push(server);
+			vi.mocked(readdir).mockClear();
+			return { server, directory };
+		}
+
+		const kinds = [
+			{ kind: 'skills', extension: '.md', document: skillDocument },
+			{ kind: 'tools', extension: '.tool.md', document: toolDocument },
+		] as const;
+
+		it.each(kinds)(
+			'includes a file written after the running scan listed the $kind',
+			async ({ kind, extension, document }) => {
+				// Given
+				const { server, directory } = await createDiscoveryServer(kind);
+				await writeFile(join(directory, `early${extension}`), document('early', 'first'));
+				const held = holdNextRead();
+				const first = server.refreshDiscovery();
+				await held.started;
+
+				// When
+				await writeFile(join(directory, `late${extension}`), document('late', 'first'));
+				const second = server.refreshDiscovery();
+				held.release();
+
+				// Then
+				await expect(first).resolves.toMatchObject({ [kind]: 1 });
+				await expect(second).resolves.toMatchObject({ [kind]: 2 });
+				expect(server[kind].get('late')?.description).toBe('first');
+			}
+		);
+
+		it.each(kinds)(
+			'includes a file written between two calls of one tick for $kind',
+			async ({ kind, extension, document }) => {
+				// Given
+				const { server, directory } = await createDiscoveryServer(kind);
+
+				// When
+				const first = server.refreshDiscovery();
+				writeFileSync(join(directory, `late${extension}`), document('late', 'first'));
+				const second = server.refreshDiscovery();
+
+				// Then
+				expect(second).toBe(first);
+				await expect(second).resolves.toMatchObject({ [kind]: 1 });
+				expect(listingsOf(directory)).toBe(1);
+			}
+		);
+
+		it.each(kinds)(
+			'runs at most one waiting scan and does not starve earlier callers of $kind',
+			async ({ kind, extension, document }) => {
+				// Given
+				const { server, directory } = await createDiscoveryServer(kind);
+				await writeFile(join(directory, `early${extension}`), document('early', 'first'));
+				const firstRead = holdNextRead();
+				const first = server.refreshDiscovery();
+				await firstRead.started;
+
+				// When: calls keep coming while the first scan runs
+				const second = server.refreshDiscovery();
+				for (let call = 0; call < 20; call++) {
+					expect(server.refreshDiscovery()).toBe(second);
+					await Promise.resolve();
+				}
+				const secondRead = holdNextRead();
+				firstRead.release();
+				await first;
+				await secondRead.started;
+
+				// And: while the second one does
+				const third = server.refreshDiscovery();
+				expect(third).not.toBe(second);
+				expect(server.refreshDiscovery()).toBe(third);
+				const thirdRead = holdNextRead();
+				secondRead.release();
+				await withDeadline(second, 'caller of the second scan');
+				await thirdRead.started;
+
+				// Then
+				expect(listingsOf(directory)).toBe(3);
+				thirdRead.release();
+				await third;
+				expect(listingsOf(directory)).toBe(3);
+			}
+		);
 	});
 });

@@ -28,7 +28,7 @@ src/
 | ------------------------------ | -------------------------------------------------------------------------------------- |
 | Public API / DI graph          | `lib.ts` (`_createContainerCore`)                                                      |
 | HTTP library surface           | `lib.ts` imports then exports `HttpTransport` / `createHttpTransport` + typed errors   |
-| Discovery rescan               | `lib.ts` `refreshDiscovery()` — coalesced; rejects after shutdown                      |
+| Discovery rescan               | `lib.ts` `refreshDiscovery()` — one running, one waiting scan; rejects after shutdown  |
 | Add a service                  | `di/ServiceRegistry.ts` + `lib.ts`                                                     |
 | Add a feature flag             | `contracts/features.ts` + `ServerConfig.ts` + `TRACELATTICE_FEATURES_*`                |
 | Add an error                   | `errors.ts` (`ERROR_CODES` 42) or module `*Errors.ts`                                  |

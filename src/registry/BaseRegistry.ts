@@ -384,6 +384,8 @@ export abstract class BaseRegistry<T extends { name: string }> {
 	 * @returns A Promise resolving to the number of items discovered
 	 */
 	protected async _performDiscovery(epoch = this._replacementEpoch): Promise<number> {
+		// Read nothing in the caller's own tick, so that the scan covers every file written in it.
+		await Promise.resolve();
 		const scan: DiscoveryScan<T> = {
 			itemsByPath: new Map(),
 			claimedNames: new Set(),

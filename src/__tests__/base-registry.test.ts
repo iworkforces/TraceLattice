@@ -1,5 +1,5 @@
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { BaseRegistry } from '../registry/BaseRegistry.js';
 import type { BaseRegistryOptions } from '../registry/BaseRegistry.js';
@@ -479,6 +479,37 @@ describe('BaseRegistry', () => {
 			// Then
 			expect(mockReaddir).toHaveBeenCalledTimes(3);
 			expect(registry.size()).toBe(1);
+		});
+
+		it('covers a file that appears after the directory was listed with one waiting pass', async () => {
+			// Given
+			registry = createRegistry({ searchDirs: ['/test/dir'] });
+			registry.setParseFrontmatter((content) => ({ name: content, value: 1 }));
+			const list = (...names: string[]): never =>
+				names.map((name) => ({ name: `${name}.test.md`, isFile: () => true })) as never;
+			const reading = deferred<void>();
+			const release = deferred<void>();
+			mockReaddir.mockResolvedValueOnce(list('early')).mockResolvedValue(list('early', 'late'));
+			mockReadFile
+				.mockImplementationOnce((async () => {
+					reading.resolve();
+					await release.promise;
+					return 'early';
+				}) as never)
+				.mockImplementation(((path: string) =>
+					Promise.resolve(basename(path, '.test.md'))) as never);
+			const first = registry.refreshAsync();
+			await reading.promise;
+
+			// When
+			const late = [registry.refreshAsync(), registry.refreshAsync(), registry.refreshAsync()];
+			release.resolve();
+
+			// Then
+			expect(await Promise.all(late)).toEqual([2, 2, 2]);
+			expect(registry.getNames()).toEqual(['early', 'late']);
+			await first;
+			expect(mockReaddir).toHaveBeenCalledTimes(2);
 		});
 
 		it('overlays a manual add made while its filesystem read is pending', async () => {

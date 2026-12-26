@@ -506,6 +506,57 @@ describe('watcher cleanup ownership', () => {
 		}
 	});
 
+	it.each(['stop', 'dispose'] as const)(
+		'%s waits for the running scan and its queued follow-up and reports both failures',
+		async (shutdown) => {
+			// Given
+			const failures = [new Error('injected first failure'), new Error('injected second failure')];
+			const scans = [Promise.withResolvers<number>(), Promise.withResolvers<number>()] as const;
+			const server = await createServer({
+				config: new ServerConfig({
+					skillDirs: [],
+					toolDirs: [],
+					features: { toolInterleave: false },
+				}),
+				enableWatcher: false,
+				autoDiscover: false,
+				loadFromPersistence: false,
+			});
+			const followUpStarted = Promise.withResolvers<void>();
+			const refreshTools = vi
+				.spyOn(server.tools, 'refreshAsync')
+				.mockReturnValueOnce(scans[0].promise)
+				.mockImplementationOnce(() => {
+					followUpStarted.resolve();
+					return scans[1].promise;
+				});
+			vi.spyOn(server.skills, 'refreshAsync').mockResolvedValue(0);
+			const running = server.refreshDiscovery();
+			await Promise.resolve();
+			const queued = server.refreshDiscovery();
+			let settled = false;
+
+			// When
+			const stopping = server[shutdown]().finally(() => {
+				settled = true;
+			});
+			const outcome = expect(stopping).rejects.toThrow(AggregateError);
+			const refused = server.refreshDiscovery();
+
+			// Then
+			await expect(refused).rejects.toBeInstanceOf(SessionLifecycleClosedError);
+			scans[0].reject(failures[0]);
+			await expect(running).rejects.toBe(failures[0]);
+			await followUpStarted.promise;
+			expect(settled).toBe(false);
+			scans[1].reject(failures[1]);
+			await expect(queued).rejects.toBe(failures[1]);
+			await outcome;
+			await expect(server.stop()).rejects.toMatchObject({ errors: failures });
+			expect(refreshTools).toHaveBeenCalledTimes(2);
+		}
+	);
+
 	it('starts and stops with explicitly empty watcher roots', async () => {
 		const skillReady = vi.spyOn(SkillWatcher.prototype, 'ready');
 		const toolReady = vi.spyOn(ToolWatcher.prototype, 'ready');

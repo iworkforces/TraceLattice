@@ -409,6 +409,31 @@ describe('ToolAwareSequentialThinkingServer', () => {
 			}
 			expect(outcome.error.errors).toEqual([toolFailure, skillFailure]);
 		});
+
+		it('runs the follow-up scan of a later caller after the running scan failed', async () => {
+			// Given
+			const toolFailure = new Error('injected tool refresh failure');
+			const skillFailure = new Error('injected skill refresh failure');
+			const toolRefresh = Promise.withResolvers<number>();
+			mocks.mockToolRegistry.refreshAsync
+				.mockReturnValueOnce(toolRefresh.promise)
+				.mockResolvedValueOnce(2);
+			mocks.mockSkillRegistry.refreshAsync
+				.mockRejectedValueOnce(skillFailure)
+				.mockResolvedValueOnce(3);
+			const first = server.refreshDiscovery();
+			await Promise.resolve();
+
+			// When
+			const second = server.refreshDiscovery();
+			toolRefresh.reject(toolFailure);
+
+			// Then
+			await expect(first).rejects.toMatchObject({ errors: [toolFailure, skillFailure] });
+			await expect(second).resolves.toEqual({ tools: 2, skills: 3 });
+			expect(mocks.mockToolRegistry.refreshAsync).toHaveBeenCalledTimes(2);
+			expect(mocks.mockSkillRegistry.refreshAsync).toHaveBeenCalledTimes(2);
+		});
 	});
 
 	describe('resetAll', () => {
