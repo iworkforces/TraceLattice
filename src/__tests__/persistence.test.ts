@@ -1,11 +1,23 @@
 import { describe, it, expect, beforeEach, afterEach, onTestFinished, vi } from 'vitest';
-import { existsSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
+import {
+	existsSync,
+	readFileSync,
+	readdirSync,
+	realpathSync,
+	renameSync,
+	rmSync,
+	statSync,
+	utimesSync,
+	writeFileSync,
+} from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { join, relative } from 'node:path';
 import {
 	cleanServerOptions,
 	createTestDirectory,
 	createTestThought as createBaseTestThought,
+	seededPick,
+	type SeededPick,
 } from './helpers/factories.js';
 import { asBranchId } from '../contracts/ids.js';
 import { MemoryPersistence } from '../persistence/MemoryPersistence.js';
@@ -16,6 +28,7 @@ import type { PersistenceConfig } from '../contracts/PersistenceBackend.js';
 import type { IMetrics } from '../contracts/interfaces.js';
 import type { Summary } from '../core/compression/Summary.js';
 import type { Edge } from '../core/graph/Edge.js';
+import type { ThoughtData } from '../core/thought.js';
 import { createServer } from '../lib.js';
 import { NullLogger } from '../logger/NullLogger.js';
 import { StructuredLogger } from '../logger/StructuredLogger.js';
@@ -26,7 +39,11 @@ import {
 	type EdgeId,
 	type SessionId,
 } from '../contracts/ids.js';
-import { PersistenceCompatibilityError, PersistenceCorruptionError } from '../errors.js';
+import {
+	PersistenceCompatibilityError,
+	PersistenceCorruptionError,
+	PersistencePublicationError,
+} from '../errors.js';
 import { parseFileSnapshotV2 } from '../persistence/FileSnapshotV2.js';
 import type * as FileSnapshotModule from '../persistence/FileSnapshotV2.js';
 
@@ -632,6 +649,8 @@ describe('FilePersistence', () => {
 
 		it('reads, parses and validates the snapshot once however many sessions and branches it holds', async () => {
 			await seedRestoreNamespaces(backend);
+			await backend.close();
+			backend = new FilePersistence({ dataDir: testDir });
 			vi.mocked(parseFileSnapshotV2).mockClear();
 
 			const read = await backend.loadAllSessionsForRestore();
@@ -1321,5 +1340,560 @@ describe('FilePersistence — edge persistence roundtrip', () => {
 		expect(loaded).toHaveLength(1);
 		expect(loaded[0]).toMatchObject({ id: 'd1', kind: 'verifies' });
 		await backendB.close();
+	});
+});
+
+describe('FilePersistence kept snapshot', () => {
+	let dataDir: string;
+	let snapshotPath: string;
+
+	beforeEach(() => {
+		dataDir = createTestDirectory('kept-snapshot-');
+		snapshotPath = join(dataDir, 'snapshot.json');
+	});
+
+	async function open(operations: Partial<FileWriterOperations> = {}): Promise<FilePersistence> {
+		const backend = await FilePersistence.create({
+			dataDir,
+			writerOperations: { ...nodeFileWriterOperations, ...operations },
+		});
+		onTestFinished(async () => await backend.close());
+		return backend;
+	}
+
+	async function save(backend: FilePersistence, text: string): Promise<void> {
+		await backend.saveThoughtForSession(
+			TEST_SESSION_ID,
+			createTestThought({ id: `id-${text}`, thought: text })
+		);
+	}
+
+	async function texts(backend: FilePersistence): Promise<string[]> {
+		return (await backend.loadHistoryForSession(TEST_SESSION_ID)).map(({ thought }) => thought);
+	}
+
+	async function seed(...thoughts: string[]): Promise<void> {
+		const backend = await FilePersistence.create({ dataDir });
+		for (const text of thoughts) await save(backend, text);
+		await backend.close();
+		vi.mocked(parseFileSnapshotV2).mockClear();
+	}
+
+	/** An outside edit that keeps the size, with a file time no fast machine can repeat. */
+	function editInPlace(from: string, to: string): void {
+		const edited = readFileSync(snapshotPath, 'utf-8').replaceAll(from, to);
+		const { mtimeMs, size } = statSync(snapshotPath);
+		writeFileSync(snapshotPath, edited, 'utf-8');
+		expect(statSync(snapshotPath).size).toBe(size);
+		utimesSync(snapshotPath, new Date(), new Date(mtimeMs + 1000));
+	}
+
+	/** An outside edit that installs a new file of the same size and time. */
+	function replaceFile(from: string, to: string): void {
+		const { atime, mtime } = statSync(snapshotPath);
+		const copy = join(createTestDirectory('kept-snapshot-copy-'), 'snapshot.json');
+		writeFileSync(copy, readFileSync(snapshotPath, 'utf-8').replaceAll(from, to), 'utf-8');
+		utimesSync(copy, atime, mtime);
+		renameSync(copy, snapshotPath);
+	}
+
+	it('parses an existing file once for startup, probes, loads and saves', async () => {
+		await seed('first');
+
+		const backend = await open();
+		expect(await backend.healthy()).toBe(true);
+		await backend.loadAllSessionsForRestore();
+		for (const text of ['second', 'third']) {
+			await save(backend, text);
+			expect(await backend.healthy()).toBe(true);
+			expect(await backend.listSessions()).toEqual([TEST_SESSION_ID]);
+		}
+
+		expect(await texts(backend)).toEqual(['first', 'second', 'third']);
+		expect(parseFileSnapshotV2).toHaveBeenCalledTimes(1);
+	});
+
+	it('parses nothing for a store it wrote itself', async () => {
+		vi.mocked(parseFileSnapshotV2).mockClear();
+		const backend = await open();
+
+		await save(backend, 'first');
+		await backend.saveBranchForSession(TEST_SESSION_ID, asBranchId('side'), [createTestThought()]);
+		await backend.clearSession(TEST_SESSION_ID);
+		await save(backend, 'second');
+
+		expect(await texts(backend)).toEqual(['second']);
+		expect(parseFileSnapshotV2).not.toHaveBeenCalled();
+	});
+
+	it.each(['dev', 'ino', 'size', 'mtimeNs', 'ctimeNs'] as const)(
+		'reads the file again when only its %s differs',
+		async (field) => {
+			await seed('first');
+			let offset = 0n;
+			const backend = await open({
+				identify: async (path) => {
+					const identity = await nodeFileWriterOperations.identify(path);
+					return { ...identity, [field]: identity[field] + offset };
+				},
+			});
+			expect(parseFileSnapshotV2).toHaveBeenCalledTimes(1);
+
+			offset = 1n;
+
+			expect(await texts(backend)).toEqual(['first']);
+			expect(await backend.healthy()).toBe(true);
+			expect(parseFileSnapshotV2).toHaveBeenCalledTimes(2);
+		}
+	);
+
+	it('checks the directory layout before it reuses the snapshot', async () => {
+		await seed('first');
+		const backend = await open();
+		const foreign = join(dataDir, 'notes.txt');
+
+		writeFileSync(foreign, 'foreign');
+		await expect(backend.listSessions()).rejects.toBeInstanceOf(PersistenceCompatibilityError);
+		await expect(save(backend, 'second')).rejects.toBeInstanceOf(PersistenceCompatibilityError);
+		rmSync(foreign);
+		expect(await texts(backend)).toEqual(['first']);
+
+		rmSync(snapshotPath);
+		expect(await texts(backend)).toEqual([]);
+	});
+
+	describe.each([
+		['edited in place', editInPlace],
+		['replaced', replaceFile],
+	])('when the file is %s with the same size', (_label, change) => {
+		it('returns the new content', async () => {
+			await seed('before');
+			const backend = await open();
+
+			change('before', 'behind');
+
+			expect(await texts(backend)).toEqual(['behind']);
+			await save(backend, 'next');
+			expect(await texts(backend)).toEqual(['behind', 'next']);
+			expect(parseFileSnapshotV2).toHaveBeenCalledTimes(2);
+		});
+
+		it.each([
+			['malformed JSON', '"version": 2', '"version"; 2', PersistenceCorruptionError],
+			['another version', '"version": 2', '"version": 3', PersistenceCompatibilityError],
+			['a wrong shape', '"thoughts"', '"thinking"', PersistenceCompatibilityError],
+		])('refuses %s on every call', async (_kind, from, to, expected) => {
+			await seed('before');
+			const backend = await open();
+
+			change(from, to);
+
+			await expect(backend.loadHistoryForSession(TEST_SESSION_ID)).rejects.toBeInstanceOf(expected);
+			await expect(save(backend, 'next')).rejects.toBeInstanceOf(expected);
+			expect(await backend.healthy()).toBe(false);
+			change(to, from);
+			expect(await texts(backend)).toEqual(['before']);
+		});
+	});
+
+	it.each([1, 2, 3].flatMap((call) => [[call, 'before'] as const, [call, 'after'] as const]))(
+		'returns what is on disk after an edit around identity read %i of a save, %s it',
+		async (editedCall, moment) => {
+			await seed('before');
+			let calls = Number.NEGATIVE_INFINITY;
+			const backend = await open({
+				identify: async (path) => {
+					calls += 1;
+					if (calls === editedCall && moment === 'before') editInPlace('before', 'behind');
+					const identity = await nodeFileWriterOperations.identify(path);
+					if (calls === editedCall && moment === 'after') editInPlace('before', 'behind');
+					return identity;
+				},
+			});
+
+			calls = 0;
+			await save(backend, 'second');
+			expect(calls).toBe(3);
+
+			const stored = JSON.parse(await readFile(snapshotPath, 'utf-8'));
+			expect(await backend.loadHistoryForSession(TEST_SESSION_ID)).toEqual(
+				stored.thoughts[0].thoughts
+			);
+		}
+	);
+
+	it.each(['before', 'after'] as const)(
+		'returns what is on disk after an edit %s the identity read of a load',
+		async (moment) => {
+			await seed('before');
+			let pending = true;
+			const editOnce = (now: string) => {
+				if (!pending || now !== moment) return;
+				pending = false;
+				editInPlace('before', 'behind');
+			};
+			const backend = await open({
+				identify: async (path) => {
+					editOnce('before');
+					const identity = await nodeFileWriterOperations.identify(path);
+					editOnce('after');
+					return identity;
+				},
+			});
+
+			expect(await texts(backend)).toEqual(['behind']);
+		}
+	);
+
+	it.each(['syncFile', 'rename'] as const)(
+		'discards the snapshot when %s fails and reads the old file again',
+		async (operation) => {
+			await seed('first');
+			let failing = false;
+			const backend = await open({
+				[operation]: async (source: string, destination: string) => {
+					if (failing) throw new Error('injected');
+					await nodeFileWriterOperations[operation](source, destination);
+				},
+			});
+
+			failing = true;
+			await expect(save(backend, 'second')).rejects.toBeInstanceOf(PersistencePublicationError);
+			expect(await texts(backend)).toEqual(['first']);
+			expect(parseFileSnapshotV2).toHaveBeenCalledTimes(2);
+
+			failing = false;
+			await save(backend, 'second');
+			expect(await texts(backend)).toEqual(['first', 'second']);
+			expect(parseFileSnapshotV2).toHaveBeenCalledTimes(2);
+		}
+	);
+
+	it('keeps the new snapshot when only the directory sync fails', async () => {
+		await seed('first');
+		const backend = await open({
+			syncDirectory: async () => {
+				throw new Error('injected');
+			},
+		});
+
+		await save(backend, 'second');
+
+		expect(await texts(backend)).toEqual(['first', 'second']);
+		expect(parseFileSnapshotV2).toHaveBeenCalledTimes(1);
+	});
+
+	it('saves, and reads the file again, when its new identity cannot be read', async () => {
+		await seed('first');
+		let failing = false;
+		const backend = await open({
+			identify: async (path) => {
+				if (failing && path.endsWith('snapshot.json')) throw new Error('injected');
+				return await nodeFileWriterOperations.identify(path);
+			},
+			rename: async (source, destination) => {
+				await nodeFileWriterOperations.rename(source, destination);
+				failing = true;
+			},
+		});
+
+		await save(backend, 'second');
+		failing = false;
+
+		expect(await texts(backend)).toEqual(['first', 'second']);
+		expect(parseFileSnapshotV2).toHaveBeenCalledTimes(2);
+	});
+
+	describe('and its callers', () => {
+		const branchId = asBranchId('side');
+		const edge: Edge = {
+			id: asEdgeId('kept-edge'),
+			from: asThoughtId('a'),
+			to: asThoughtId('b'),
+			kind: 'sequence',
+			sessionId: TEST_SESSION_ID,
+			createdAt: 1,
+			metadata: { nested: { list: [1] } },
+		};
+		const summary: Summary = {
+			id: 'kept-summary',
+			sessionId: TEST_SESSION_ID,
+			rootThoughtId: asThoughtId('a'),
+			coveredIds: [asThoughtId('a')],
+			coveredRange: [1, 1],
+			topics: ['kept'],
+			aggregateConfidence: 0.5,
+			createdAt: 1,
+			meta: { nested: { list: [1] } },
+		};
+
+		/** Overwrites everything that can be reached from `value`. */
+		function scramble(value: unknown): void {
+			if (typeof value !== 'object' || value === null) return;
+			for (const nested of Object.values(value)) scramble(nested);
+			if (Array.isArray(value)) value.length = 0;
+			else for (const key of Object.keys(value)) Reflect.set(value, key, 'scrambled');
+		}
+
+		function nestedThought(id: string): ThoughtData {
+			return createTestThought({ id, tool_result: { nested: { list: [1] } } });
+		}
+
+		it('keeps nothing that a caller can still change', async () => {
+			const backend = await open();
+			const saved = {
+				thought: nestedThought('main'),
+				branch: [nestedThought('branch')],
+				edges: [structuredClone(edge)],
+				summaries: [structuredClone(summary)],
+			};
+			await backend.saveThoughtForSession(TEST_SESSION_ID, saved.thought);
+			await backend.saveBranchForSession(TEST_SESSION_ID, branchId, saved.branch);
+			await backend.saveEdges(TEST_SESSION_ID, saved.edges);
+			await backend.saveSummaries(TEST_SESSION_ID, saved.summaries);
+			const stored = structuredClone(await backend.loadAllSessionsForRestore());
+			vi.mocked(parseFileSnapshotV2).mockClear();
+
+			scramble(saved);
+			scramble(await backend.loadHistoryForSession(TEST_SESSION_ID));
+			scramble(await backend.loadBranchForSession(TEST_SESSION_ID, branchId));
+			scramble(await backend.listBranchesForSession(TEST_SESSION_ID));
+			scramble(await backend.loadEdges(TEST_SESSION_ID));
+			scramble(await backend.loadSummaries(TEST_SESSION_ID));
+			scramble(await backend.listSessions());
+			scramble(await backend.loadAllSessionsForRestore());
+
+			expect(await backend.loadAllSessionsForRestore()).toEqual(stored);
+			expect(parseFileSnapshotV2).not.toHaveBeenCalled();
+		});
+
+		it('keeps what it wrote when the caller changes a thought during the save', async () => {
+			const thought = nestedThought('main');
+			const stored = structuredClone(thought);
+			const backend = await open({
+				syncFile: async () => {
+					thought.thought = 'changed by the caller';
+				},
+			});
+
+			await backend.saveThoughtForSession(TEST_SESSION_ID, thought);
+
+			expect(await backend.loadHistoryForSession(TEST_SESSION_ID)).toEqual([stored]);
+		});
+
+		it('does not report a thought saved with undefined fields as conflicting', async () => {
+			const backend = await open();
+			const thought = nestedThought('main');
+
+			await backend.saveThoughtForSession(
+				TEST_SESSION_ID,
+				Object.assign({ confidence: undefined }, thought)
+			);
+			await backend.saveBranchForSession(TEST_SESSION_ID, branchId, [thought]);
+
+			expect(await backend.loadHistoryForSession(TEST_SESSION_ID)).toStrictEqual([thought]);
+		});
+
+		it('refuses a file it wrote itself when the content is invalid', async () => {
+			const backend = await open();
+
+			await backend.saveThoughtForSession(
+				TEST_SESSION_ID,
+				createTestThought({ id: 'main', confidence: 7 })
+			);
+
+			expect(await backend.healthy()).toBe(false);
+			await expect(texts(backend)).rejects.toBeInstanceOf(PersistenceCompatibilityError);
+		});
+
+		it('loads values nested as deep as the file can hold', async () => {
+			let nested: unknown = 'innermost';
+			for (let depth = 0; depth < 4000; depth++) nested = [nested];
+			await seed('first');
+			const [before = '', after = ''] = readFileSync(snapshotPath, 'utf-8').split(
+				'"id": "id-first"'
+			);
+			writeFileSync(
+				snapshotPath,
+				`${before}"id": "id-first", "tool_result": ${JSON.stringify(nested)}${after}`
+			);
+
+			const [thought] = await (await open()).loadHistoryForSession(TEST_SESSION_ID);
+
+			expect(JSON.stringify(thought?.tool_result)).toBe(JSON.stringify(nested));
+		});
+	});
+});
+
+describe('FilePersistence kept snapshot against a new backend per operation', () => {
+	const SESSIONS = [asSessionId('model-A'), asSessionId('model-B')];
+	const BRANCHES = ['one', 'two'].map(asBranchId);
+	type Operation = (backend: FilePersistence) => Promise<unknown>;
+	type Options = Pick<
+		NonNullable<PersistenceConfig['options']>,
+		'maxHistorySize' | 'persistBranches'
+	>;
+
+	/** Thoughts that share ids; some do not survive JSON unchanged, one kind makes a file invalid. */
+	function randomThought(pick: SeededPick, sessionId: SessionId): ThoughtData {
+		const thought = createTestThought({
+			id: `shared-${pick([1, 2, 3, 4, 5, 6, 7, 8])}`,
+			session_id: sessionId,
+			thought: pick(['same', 'same', 'same', 'other']),
+		});
+		const oddity = pick<object>([
+			{},
+			{},
+			{},
+			{},
+			{ rationale: undefined },
+			{ confidence: undefined, unknown_key: 'dropped by the parser' },
+			{ tool_result: { list: [undefined, Number.NaN, -0], when: new Date(0) } },
+			{ confidence: pick([0.5, 0.5, 0.5, 7]) },
+		]);
+		return pick([true, false]) ? Object.assign(oddity, thought) : Object.assign(thought, oddity);
+	}
+
+	function randomEdge(pick: SeededPick, sessionId: SessionId): Edge {
+		return {
+			createdAt: pick([1, 2, 3]),
+			id: asEdgeId(`edge-${pick([1, 2, 3])}`),
+			from: asThoughtId('a'),
+			to: asThoughtId('b'),
+			kind: pick(['sequence', 'verifies']),
+			sessionId,
+			...pick([{}, { metadata: { skipped: undefined, weight: 1 } }]),
+		};
+	}
+
+	function randomSummary(pick: SeededPick, sessionId: SessionId): Summary {
+		return {
+			createdAt: pick([1, 2, 3]),
+			id: `summary-${pick([1, 2, 3])}`,
+			sessionId,
+			rootThoughtId: asThoughtId('a'),
+			coveredIds: [asThoughtId('a')],
+			coveredRange: [1, 1],
+			topics: [],
+			aggregateConfidence: 0.5,
+			...pick([{}, { branchId: pick(BRANCHES) }]),
+		};
+	}
+
+	function randomOperation(pick: SeededPick): Operation {
+		const sessionId = pick(SESSIONS);
+		const branchId = pick(BRANCHES);
+		const thought = randomThought(pick, sessionId);
+		const some = <Item>(create: (pick: SeededPick, sessionId: SessionId) => Item): Item[] =>
+			Array.from({ length: pick([0, 1, 2, 3]) }, () => create(pick, sessionId));
+		const [thoughts, edges, summaries] = [
+			some(randomThought),
+			some(randomEdge),
+			some(randomSummary),
+		];
+		const target = asThoughtId(`shared-${pick([1, 2, 3])}`);
+		const backtrack: ThoughtData = { ...thought, thought_type: 'backtrack', backtrack_target: 1 };
+		const saveThought: Operation = (backend) => backend.saveThoughtForSession(sessionId, thought);
+		return pick<Operation>([
+			saveThought,
+			saveThought,
+			saveThought,
+			(backend) => backend.saveBranchForSession(sessionId, branchId, thoughts),
+			(backend) => backend.saveBacktrackForSession(sessionId, backtrack, target),
+			(backend) => backend.saveEdges(sessionId, edges),
+			(backend) => backend.saveSummaries(sessionId, summaries),
+			(backend) => backend.deleteBranchForSession(sessionId, branchId),
+			(backend) => backend.clearSession(sessionId),
+			(backend) => backend.clearAll(),
+		]);
+	}
+
+	/** One data directory, reached by one backend for the whole run or by a new one per call. */
+	function openStore(options: Options, lifetime: 'kept' | 'per call') {
+		const dataDir = realpathSync(createTestDirectory('snapshot-model-'));
+		const snapshotPath = join(dataDir, 'snapshot.json');
+		const faults = { rename: false };
+		const create = () =>
+			new FilePersistence({
+				...options,
+				dataDir,
+				writerOperations: {
+					...nodeFileWriterOperations,
+					syncFile: async () => {},
+					syncDirectory: async () => {},
+					rename: async (source, destination) => {
+						if (faults.rename) throw new Error('injected');
+						await nodeFileWriterOperations.rename(source, destination);
+					},
+				},
+			});
+		const kept = lifetime === 'kept' ? create() : undefined;
+		if (kept !== undefined) onTestFinished(async () => await kept.close());
+		return {
+			faults,
+			content: () => (existsSync(snapshotPath) ? readFileSync(snapshotPath, 'utf-8') : 'none'),
+			/** Replaces the file the way another program would. */
+			install: (content: string) => {
+				const copy = join(createTestDirectory('snapshot-model-copy-'), 'snapshot.json');
+				writeFileSync(copy, content);
+				renameSync(copy, snapshotPath);
+			},
+			/** The result of the operation, or its error without the name of the directory. */
+			run: async (operation: Operation): Promise<unknown> => {
+				const backend = kept ?? create();
+				try {
+					return (await operation(backend)) ?? 'stored';
+				} catch (error) {
+					return String(error).replaceAll(dataDir, '<dataDir>');
+				} finally {
+					if (kept === undefined) await backend.close();
+				}
+			},
+		};
+	}
+
+	async function runModel(seed: number, options: Options): Promise<string> {
+		const pick = seededPick(seed);
+		const kept = openStore(options, 'kept');
+		const reference = openStore(options, 'per call');
+		const outcomes: unknown[] = [];
+		const contents = ['{"version":2'];
+		for (let step = 0; step < 80; step++) {
+			const operation = randomOperation(pick);
+			const event = pick(['none', 'none', 'none', 'none', 'none', 'none', 'foreign', 'failing']);
+			const foreign = pick(contents).replaceAll('same', pick(['same', 'edit']));
+			for (const store of [kept, reference]) {
+				if (event === 'foreign') store.install(foreign);
+				store.faults.rename = event === 'failing';
+			}
+			const outcome = await kept.run(operation);
+			expect(outcome).toEqual(await reference.run(operation));
+			expect(kept.content()).toBe(reference.content());
+			const load: Operation = (backend) => backend.loadAllSessionsForRestore();
+			const loaded = await kept.run(load);
+			expect(loaded).toStrictEqual(await reference.run(load));
+			outcomes.push(outcome, loaded);
+			if (typeof loaded !== 'string' && kept.content() !== 'none') contents.push(kept.content());
+		}
+		return outcomes.filter((outcome) => typeof outcome === 'string').join('\n');
+	}
+
+	it.each<Options>([
+		{ maxHistorySize: 4, persistBranches: true },
+		{ maxHistorySize: 0, persistBranches: true },
+		{ maxHistorySize: 4, persistBranches: false },
+	])('writes and returns the same with %j', async (options) => {
+		const outcomes: string[] = [];
+		for (const seed of [1, 2, 3]) outcomes.push(await runModel(seed, options));
+		for (const kind of [
+			'stored',
+			'duplicate',
+			'conflicting',
+			'Corruption',
+			'File v2',
+			'replacement',
+		]) {
+			expect(outcomes.join('\n')).toContain(kind);
+		}
 	});
 });

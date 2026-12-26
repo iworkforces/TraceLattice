@@ -148,6 +148,21 @@ export function createTestSuspensionToken(value = 'test-token'): SuspensionToken
 	return asSuspensionToken(value);
 }
 
+// === Seeded Randomness ===
+
+export type SeededPick = <Item>(items: readonly Item[]) => Item;
+
+/** Picks items at random, in the same order for the same seed. */
+export function seededPick(seed: number): SeededPick {
+	let state = seed;
+	return (items) => {
+		state = (Math.imul(state, 1_664_525) + 1_013_904_223) >>> 0;
+		const item = items[Math.floor((state / 2 ** 32) * items.length)];
+		if (item === undefined) throw new TypeError('nothing to pick from');
+		return item;
+	};
+}
+
 // === Data Factories ===
 
 // Loose overrides type allows tests to pass plain strings for branded ID fields.

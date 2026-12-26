@@ -42,6 +42,15 @@ export interface ProcessClock {
 	readonly uptime: number;
 }
 
+/** What tells one version of a file from another. Times are in nanoseconds since the epoch. */
+export interface FileIdentity {
+	readonly dev: bigint;
+	readonly ino: bigint;
+	readonly size: bigint;
+	readonly mtimeNs: bigint;
+	readonly ctimeNs: bigint;
+}
+
 export interface FileWriterOperations {
 	readonly mkdir: (path: string) => Promise<void>;
 	readonly mkdirExclusive: (path: string) => Promise<void>;
@@ -59,6 +68,7 @@ export interface FileWriterOperations {
 	readonly hostname: () => string;
 	/** Throws when signal 0 cannot reach `pid`; only the thrown error's `code` is consulted. */
 	readonly probeProcess: (pid: number) => void;
+	readonly identify: (path: string) => Promise<FileIdentity>;
 	/** Milliseconds since the epoch, by the clock of the file system. */
 	readonly modifiedAt: (path: string) => Promise<number>;
 	/** `undefined` in a thread that cannot tell when its process started. */
@@ -95,6 +105,10 @@ export const nodeFileWriterOperations: FileWriterOperations = {
 	probeProcess: (pid) => {
 		process.kill(pid, 0);
 	},
+	identify: async (path) => {
+		const { dev, ino, size, mtimeNs, ctimeNs } = await stat(path, { bigint: true });
+		return { dev, ino, size, mtimeNs, ctimeNs };
+	},
 	modifiedAt: async (path) => (await stat(path)).mtimeMs,
 	processClock: () => {
 		// A Bun worker thread only knows when the thread itself started. Node reports the process.
@@ -106,6 +120,20 @@ export const nodeFileWriterOperations: FileWriterOperations = {
 		};
 	},
 };
+
+/** Ignores the change time, the only one of these values that a rename sets. */
+function isSameRenamedFile(left: FileIdentity, right: FileIdentity): boolean {
+	return (
+		left.dev === right.dev &&
+		left.ino === right.ino &&
+		left.size === right.size &&
+		left.mtimeNs === right.mtimeNs
+	);
+}
+
+export function isSameFileVersion(left: FileIdentity, right: FileIdentity): boolean {
+	return isSameRenamedFile(left, right) && left.ctimeNs === right.ctimeNs;
+}
 
 function errorCode(error: unknown): unknown {
 	return typeof error === 'object' && error !== null && 'code' in error ? error.code : undefined;
@@ -329,17 +357,22 @@ export class FileWriter {
 	/**
 	 * Replaces `targetPath` with `content` and resolves once both the content and the rename are
 	 * on disk. A failure up to the rename rejects and leaves the previous file in place.
+	 *
+	 * @returns The identity of the new file, or `undefined` when it cannot be read or something else
+	 * has changed the file since.
 	 */
-	public async publish(targetPath: string, content: string): Promise<void> {
+	public async publish(targetPath: string, content: string): Promise<FileIdentity | undefined> {
 		const temporaryPath = join(
 			dirname(targetPath),
 			`.${basename(targetPath)}.${process.pid}.${randomUUID()}.tmp`
 		);
 		let stage: 'temporary-write' | 'atomic-replacement' = 'temporary-write';
+		let written: FileIdentity | undefined;
 
 		try {
 			await this._operations.writeExclusiveUtf8(temporaryPath, content);
 			await this._operations.syncFile(temporaryPath);
+			written = await this._tryIdentify(temporaryPath);
 			stage = 'atomic-replacement';
 			await this._operations.rename(temporaryPath, targetPath);
 		} catch (error) {
@@ -357,7 +390,20 @@ export class FileWriter {
 			}
 			throw publicationError;
 		}
+		const published = await this._tryIdentify(targetPath);
 		await this._syncPublishedDirectory(dirname(targetPath));
+		return written !== undefined && published !== undefined && isSameRenamedFile(written, published)
+			? published
+			: undefined;
+	}
+
+	/** A save does not need the identity, so it must not fail with it. */
+	private async _tryIdentify(path: string): Promise<FileIdentity | undefined> {
+		try {
+			return await this._operations.identify(path);
+		} catch {
+			return undefined;
+		}
 	}
 
 	/**

@@ -15,13 +15,21 @@ import { PersistenceCompatibilityError } from '../errors.js';
 import {
 	EMPTY_FILE_SNAPSHOT_V2,
 	parseFileSnapshotV2,
+	reparseFileSnapshotV2,
 	restoreRecordsInSnapshot,
 	serializeFileSnapshotV2,
 	sessionsInSnapshot,
 } from './FileSnapshotV2.js';
 import type { FileSnapshotV2 } from './FileSnapshotTypes.js';
 import { stageBacktrackPersistence } from './BacktrackPersistence.js';
-import { FILE_WRITER_LOCK_NAME, FileWriter, type FileWriterOperations } from './FileWriter.js';
+import {
+	FILE_WRITER_LOCK_NAME,
+	FileWriter,
+	isSameFileVersion,
+	nodeFileWriterOperations,
+	type FileIdentity,
+	type FileWriterOperations,
+} from './FileWriter.js';
 import {
 	PersistenceTimer,
 	type PersistenceBackendServices,
@@ -48,7 +56,10 @@ export class FilePersistence implements PersistenceBackend {
 	private readonly _maxHistorySize: number;
 	private readonly _persistBranches: boolean;
 	private readonly _timer: PersistenceTimer;
+	private readonly _operations: FileWriterOperations;
 	private readonly _writer: FileWriter;
+	/** The last snapshot that was read or published, and the file it stands for. */
+	private _kept: { readonly identity: FileIdentity; readonly snapshot: FileSnapshotV2 } | undefined;
 
 	constructor(options?: FilePersistenceOptions) {
 		const defaultDataDir = existsSync('.claude/data')
@@ -58,12 +69,8 @@ export class FilePersistence implements PersistenceBackend {
 		this._maxHistorySize = options?.maxHistorySize ?? 10000;
 		this._persistBranches = options?.persistBranches ?? true;
 		this._timer = new PersistenceTimer(options);
-		this._writer = new FileWriter(
-			this._dataDir,
-			options?.writerOperations,
-			SNAPSHOT_NAME,
-			options?.logger
-		);
+		this._operations = options?.writerOperations ?? nodeFileWriterOperations;
+		this._writer = new FileWriter(this._dataDir, this._operations, SNAPSHOT_NAME, options?.logger);
 	}
 
 	public static async create(options?: FilePersistenceOptions): Promise<FilePersistence> {
@@ -325,6 +332,7 @@ export class FilePersistence implements PersistenceBackend {
 		await this._writer.close();
 	}
 
+	/** Resolves with a copy of what `select` picks, so callers cannot change the kept snapshot. */
 	private async _read<T>(
 		operation: PersistenceOperation,
 		select: (snapshot: FileSnapshotV2) => T
@@ -332,7 +340,11 @@ export class FilePersistence implements PersistenceBackend {
 		return await this._timer.time(
 			operation,
 			async () =>
-				await this._writer.run(async (dataDir) => select(await this._loadSnapshot(dataDir)))
+				await this._writer.run(async (dataDir) => {
+					const selected = select(await this._loadSnapshot(dataDir));
+					// structuredClone would fail in Node on values nested as deep as a snapshot can hold.
+					return selected === undefined ? selected : JSON.parse(JSON.stringify(selected));
+				})
 		);
 	}
 
@@ -343,8 +355,14 @@ export class FilePersistence implements PersistenceBackend {
 		await this._timer.time(operation, async () => {
 			await this._writer.run(async (dataDir) => {
 				const snapshotPath = join(dataDir, SNAPSHOT_NAME);
-				const updated = mutate(await this._loadSnapshot(dataDir));
-				await this._writer.publish(snapshotPath, serializeFileSnapshotV2(updated, snapshotPath));
+				const previous = await this._loadSnapshot(dataDir);
+				const updated = mutate(previous);
+				const content = serializeFileSnapshotV2(updated, snapshotPath);
+				// Before the publish, because the caller can change its thoughts once that waits.
+				const snapshot = reparseFileSnapshotV2(updated, previous, snapshotPath);
+				this._kept = undefined;
+				const identity = await this._writer.publish(snapshotPath, content);
+				if (identity !== undefined && snapshot !== undefined) this._kept = { identity, snapshot };
 			});
 		});
 	}
@@ -358,6 +376,14 @@ export class FilePersistence implements PersistenceBackend {
 		if (layoutEntries.length !== 1 || layoutEntries[0] !== SNAPSHOT_NAME) {
 			throw new PersistenceCompatibilityError(dataDir, 'directory does not match File v2 layout');
 		}
-		return parseFileSnapshotV2(await readFile(snapshotPath, 'utf-8'), snapshotPath);
+		// Read before the content: a change in between then shows as another version of the file.
+		const identity = await this._operations.identify(snapshotPath);
+		if (this._kept !== undefined && isSameFileVersion(this._kept.identity, identity)) {
+			return this._kept.snapshot;
+		}
+		this._kept = undefined;
+		const snapshot = parseFileSnapshotV2(await readFile(snapshotPath, 'utf-8'), snapshotPath);
+		this._kept = { identity, snapshot };
+		return snapshot;
 	}
 }

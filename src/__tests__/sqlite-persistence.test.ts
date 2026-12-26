@@ -32,7 +32,7 @@ import {
 	SQLITE_V2_VERSION_INSERT,
 	validateSqliteV2Schema,
 } from '../persistence/SqliteSchemaV2.js';
-import { createTestThought } from './helpers/factories.js';
+import { createTestThought, seededPick, type SeededPick } from './helpers/factories.js';
 import {
 	STATEFUL_SQLITE_SQL,
 	STATEFUL_SQLITE_SUPPORTED_SQL,
@@ -2074,19 +2074,7 @@ describe('SqlitePersistence kept state against a new backend per write', () => {
 	const SESSIONS = [asSessionId('model-A'), asSessionId('model-B')];
 	const BRANCHES = ['one', 'two', 'three'].map(asBranchId);
 	type Write = (persistence: SqlitePersistence) => Promise<void>;
-	type Pick = <Item>(items: readonly Item[]) => Item;
-
-	function seededPick(seed: number): Pick {
-		let state = seed;
-		return (items) => {
-			state = (Math.imul(state, 1_664_525) + 1_013_904_223) >>> 0;
-			const item = items[Math.floor((state / 2 ** 32) * items.length)];
-			if (item === undefined) throw new TypeError('nothing to pick from');
-			return item;
-		};
-	}
-
-	function randomThought(pick: Pick, sessionId: SessionId): ThoughtData {
+	function randomThought(pick: SeededPick, sessionId: SessionId): ThoughtData {
 		return createTestThought({
 			id: `shared-${pick([1, 2, 3, 4, 5, 6, 7, 8])}`,
 			session_id: sessionId,
@@ -2094,11 +2082,11 @@ describe('SqlitePersistence kept state against a new backend per write', () => {
 		});
 	}
 
-	function randomThoughts(pick: Pick, sessionId: SessionId): ThoughtData[] {
+	function randomThoughts(pick: SeededPick, sessionId: SessionId): ThoughtData[] {
 		return Array.from({ length: pick([0, 1, 2, 3]) }, () => randomThought(pick, sessionId));
 	}
 
-	function randomWrite(pick: Pick): Write {
+	function randomWrite(pick: SeededPick): Write {
 		const sessionId = pick(SESSIONS);
 		const branchId = pick(BRANCHES);
 		const thought = randomThought(pick, sessionId);
@@ -2126,7 +2114,7 @@ describe('SqlitePersistence kept state against a new backend per write', () => {
 	}
 
 	/** What another connection commits: valid, conflicting or corrupt rows, or a deletion. */
-	function randomForeignCommit(pick: Pick): (database: StatefulSqliteDatabase) => void {
+	function randomForeignCommit(pick: SeededPick): (database: StatefulSqliteDatabase) => void {
 		const sessionId = pick(SESSIONS);
 		const branchId = pick(BRANCHES);
 		const thought = JSON.stringify(randomThought(pick, sessionId));
