@@ -27,9 +27,9 @@ const OTHER_CONTENT =
 	'SELECT (SELECT group_concat(name) FROM sqlite_master) AS objects, value FROM notes';
 
 /** Starts the backend and shows `intercept` each command first, so a rival can act at that point. */
-async function startIntercepted(
+export async function startIntercepted(
 	Database: SqliteDatabaseConstructor,
-	dbPath: string,
+	options: { readonly dbPath: string; readonly enableWAL?: boolean },
 	intercept: Intercept
 ): Promise<SqlitePersistence> {
 	class InterceptedDatabase implements SqliteDatabase {
@@ -44,7 +44,7 @@ async function startIntercepted(
 			this._inner.exec(intercept(sql));
 		}
 		prepare(sql: string) {
-			return this._inner.prepare(sql);
+			return this._inner.prepare(intercept(sql));
 		}
 		pragma(source: string) {
 			return this._inner.pragma(intercept(source));
@@ -53,14 +53,11 @@ async function startIntercepted(
 			this._inner.close();
 		}
 	}
-	return SqlitePersistence.create(
-		{ dbPath },
-		{
-			isBun: () => false,
-			importBunSqlite: () => Promise.reject(new TypeError('the wrapped driver is used instead')),
-			importBetterSqlite3: async () => ({ default: InterceptedDatabase }),
-		}
-	);
+	return SqlitePersistence.create(options, {
+		isBun: () => false,
+		importBunSqlite: () => Promise.reject(new TypeError('the wrapped driver is used instead')),
+		importBetterSqlite3: async () => ({ default: InterceptedDatabase }),
+	});
 }
 
 async function saveAndLoad(backend: SqlitePersistence): Promise<unknown> {
@@ -99,7 +96,7 @@ async function loseSchemaRace(
 	const dbPath = join(root, 'history.db');
 	const Database = await loadSqliteDatabaseConstructor(dbPath);
 	const commands: string[] = [];
-	const start = startIntercepted(Database, dbPath, (sql) => {
+	const start = startIntercepted(Database, { dbPath }, (sql) => {
 		if (sql === 'BEGIN IMMEDIATE' && !commands.includes(sql)) {
 			const rival = new Database(dbPath);
 			rivalWork(rival, dbPath);
@@ -120,7 +117,7 @@ async function startWhileLocked(root: string, lock: readonly string[], releaseAt
 	const release = () => {
 		if (rival.inTransaction) rival.exec('COMMIT');
 	};
-	const start = startIntercepted(Database, dbPath, (sql) => {
+	const start = startIntercepted(Database, { dbPath }, (sql) => {
 		if (sql === releaseAt) release();
 		if (sql === 'journal_mode = WAL' && ++switches === 1) {
 			for (const statement of lock) rival.exec(statement);

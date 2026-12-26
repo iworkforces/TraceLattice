@@ -26,6 +26,7 @@ import {
 	EVERY_START_SUCCEEDED,
 	startTogether,
 } from './SqliteProcessHarness.js';
+import { EXPECTED_HISTORY_READS, reportHistoryReads } from './SqliteSaveScenario.js';
 import { STARTUP_SCENARIOS } from './SqliteStartupScenarios.js';
 
 type NamespaceState = {
@@ -412,9 +413,9 @@ describe('native SQLite conformance', () => {
 	});
 });
 
-describe('native SQLite startup', () => {
+describe('native SQLite driver behavior', () => {
 	beforeEach(async () => {
-		root = await mkdtemp(join(tmpdir(), 'tracelattice-native-startup-'));
+		root = await mkdtemp(join(tmpdir(), 'tracelattice-native-driver-'));
 	});
 
 	afterEach(async () => {
@@ -424,6 +425,13 @@ describe('native SQLite startup', () => {
 	it.each(Object.entries(STARTUP_SCENARIOS))('%s', async (_name, { run, expected }) => {
 		expect(await run(root)).toEqual(expected);
 	});
+
+	it.each([true, false])(
+		'reads the history again only after a commit of another connection with WAL %s',
+		async (enableWAL) => {
+			expect(await reportHistoryReads(root, enableWAL)).toEqual(EXPECTED_HISTORY_READS);
+		}
+	);
 
 	it('brings up 12 processes that start together on a missing path, 20 times with and 20 times without WAL', async () => {
 		// Given

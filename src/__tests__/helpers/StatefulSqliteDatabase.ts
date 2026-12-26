@@ -116,6 +116,7 @@ type DatabaseState = {
 	edges: Map<string, Map<string, EdgeRow>>;
 	summaries: Map<string, Map<string, SummaryRow>>;
 	nextThoughtId: number;
+	dataVersion: number;
 };
 
 type StatementMethod = 'run' | 'get' | 'all';
@@ -193,6 +194,7 @@ function cloneState(state: DatabaseState): DatabaseState {
 		edges: cloneNestedRows(state.edges),
 		summaries: cloneNestedRows(state.summaries),
 		nextThoughtId: state.nextThoughtId,
+		dataVersion: state.dataVersion,
 	};
 }
 
@@ -237,12 +239,15 @@ function emptyState(): DatabaseState {
 		edges: new Map(),
 		summaries: new Map(),
 		nextThoughtId: 1,
+		dataVersion: 1,
 	};
 }
 
 export class StatefulSqliteDatabase implements SqliteDatabase {
 	public readonly execLog: string[] = [];
 	public readonly statementLog: StatementObservation[] = [];
+	/** Thought and branch payload rows handed to the backend, which has to decode each of them. */
+	public payloadRowsRead = 0;
 	private _state = emptyState();
 	private _transactionSnapshot: DatabaseState | undefined;
 	// A plain BEGIN reads from this frozen view; seeders and overwrites below keep acting on the
@@ -336,8 +341,11 @@ export class StatefulSqliteDatabase implements SqliteDatabase {
 		this._closed = true;
 	}
 
+	/** Like SQLite, `data_version` changes only for commits of another connection. */
 	public pragma(pragma: string): unknown {
-		throw new UnsupportedStructuralSqlError('pragma', pragma);
+		this._assertOpen();
+		if (pragma !== 'data_version') throw new UnsupportedStructuralSqlError('pragma', pragma);
+		return [{ data_version: this._visibleState().dataVersion }];
 	}
 
 	public failNextStatement(sql: string): void {
@@ -368,7 +376,9 @@ export class StatefulSqliteDatabase implements SqliteDatabase {
 		this._afterNextStatement = { sql, callback };
 	}
 
+	// The methods below write behind the backend's back, as a commit of another connection does.
 	public removeBranchData(sessionId: string, branchId: string): void {
+		this._state.dataVersion++;
 		const branches = this._state.branches.get(sessionId);
 		branches?.delete(branchId);
 		if (branches?.size === 0) this._state.branches.delete(sessionId);
@@ -379,6 +389,7 @@ export class StatefulSqliteDatabase implements SqliteDatabase {
 	}
 
 	public seedBranchData(sessionId: string, branchId: string, data: string): void {
+		this._state.dataVersion++;
 		this._rowsFor(this._state.branches, sessionId).set(branchId, {
 			session_id: sessionId,
 			branch_id: branchId,
@@ -387,30 +398,35 @@ export class StatefulSqliteDatabase implements SqliteDatabase {
 	}
 
 	public seedThoughtData(sessionId: string, data: string): void {
+		this._state.dataVersion++;
 		const id = this._state.nextThoughtId;
 		this._state.nextThoughtId++;
 		this._state.thoughts.push({ id, session_id: sessionId, data });
 	}
 
 	public overwriteThoughtData(sessionId: string, data: string): void {
+		this._state.dataVersion++;
 		const row = this._state.thoughts.find((thought) => thought.session_id === sessionId);
 		if (row === undefined) throw new StructuralSqliteFailure('missing thought row');
 		row.data = data;
 	}
 
 	public overwriteBranchData(sessionId: string, branchId: string, data: string): void {
+		this._state.dataVersion++;
 		const row = this._state.branches.get(sessionId)?.get(branchId);
 		if (row === undefined) throw new StructuralSqliteFailure('missing branch row');
 		row.data = data;
 	}
 
 	public overwriteEdgeMetadata(sessionId: string, edgeId: string, metadata: string): void {
+		this._state.dataVersion++;
 		const row = this._state.edges.get(sessionId)?.get(edgeId);
 		if (row === undefined) throw new StructuralSqliteFailure('missing edge row');
 		row.metadata = metadata;
 	}
 
 	public overwriteSummaryTopics(sessionId: string, summaryId: string, topics: string): void {
+		this._state.dataVersion++;
 		const row = this._state.summaries.get(sessionId)?.get(summaryId);
 		if (row === undefined) throw new StructuralSqliteFailure('missing summary row');
 		row.topics = topics;
@@ -519,10 +535,12 @@ export class StatefulSqliteDatabase implements SqliteDatabase {
 			case SQL.versionRows:
 				return structuredClone(state.versionRows);
 			case SQL.selectHistory:
-				return state.thoughts
-					.filter((row) => row.session_id === stringParameter(params, 0, sql))
-					.sort((left, right) => left.id - right.id)
-					.map((row) => ({ data: row.data }));
+				return this._countPayloads(
+					state.thoughts
+						.filter((row) => row.session_id === stringParameter(params, 0, sql))
+						.sort((left, right) => left.id - right.id)
+						.map((row) => ({ data: row.data }))
+				);
 			case SQL.listBranches:
 				return [...(state.branches.get(stringParameter(params, 0, sql))?.values() ?? [])]
 					.sort((left, right) => compareCodePoint(left.branch_id, right.branch_id))
@@ -549,12 +567,19 @@ export class StatefulSqliteDatabase implements SqliteDatabase {
 					)
 					.map((row) => ({ ...row }));
 			case SQL.selectBranchPayloads:
-				return [...(state.branches.get(stringParameter(params, 0, sql))?.values() ?? [])].map(
-					({ branch_id, data }) => ({ branch_id, data })
+				return this._countPayloads(
+					[...(state.branches.get(stringParameter(params, 0, sql))?.values() ?? [])].map(
+						({ branch_id, data }) => ({ branch_id, data })
+					)
 				);
 			default:
 				throw this._wrongMethod('all', sql);
 		}
+	}
+
+	private _countPayloads(rows: unknown[]): unknown[] {
+		this.payloadRowsRead += rows.length;
+		return rows;
 	}
 
 	private _insertThought(params: readonly unknown[]): SqliteRunResult {

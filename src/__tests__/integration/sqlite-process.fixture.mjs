@@ -6,6 +6,7 @@ import { runSqliteReadTransaction } from '../../persistence/SqliteDriver.js';
 import { loadSqliteDatabaseConstructor } from '../../persistence/SqliteDriverLoader.js';
 import { SqlitePersistence } from '../../persistence/SqlitePersistence.js';
 import { createTestThought } from '../helpers/factories.js';
+import { reportHistoryReads } from './SqliteSaveScenario.js';
 import { STARTUP_SCENARIOS } from './SqliteStartupScenarios.js';
 
 // Runs SqlitePersistence from source in a process of its own, on the driver of that runtime.
@@ -122,6 +123,9 @@ const modes = {
 			process.stdout.write(`${JSON.stringify(report)}\n`);
 		}
 		return 'done';
+	},
+	async 'history-reads'({ root, enableWAL }) {
+		return reportHistoryReads(root, enableWAL);
 	},
 	async startup({ scenario, root }) {
 		return STARTUP_SCENARIOS[scenario].run(root);

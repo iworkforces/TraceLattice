@@ -14,6 +14,7 @@ import {
 	runBunSqliteProcess,
 	startTogether,
 } from './SqliteProcessHarness.js';
+import { EXPECTED_HISTORY_READS } from './SqliteSaveScenario.js';
 import { STARTUP_SCENARIOS } from './SqliteStartupScenarios.js';
 
 // Optional native dependency: import('better-sqlite3') probe controls local skipIf.
@@ -338,5 +339,14 @@ it.skipIf(!BUN_AVAILABLE)(
 	'brings up 12 Bun processes that start together on a missing path, 20 times with and 20 times without WAL',
 	async () => {
 		expect(await startTogether('bun', root, concurrentStarts(root))).toEqual(EVERY_START_SUCCEEDED);
+	}
+);
+
+it.skipIf(!BUN_AVAILABLE).each([true, false])(
+	'reads the history again only after a commit of another connection under real Bun with WAL %s',
+	async (enableWAL) => {
+		expect(await runBunSqliteProcess('history-reads', { root, enableWAL })).toEqual(
+			EXPECTED_HISTORY_READS
+		);
 	}
 );

@@ -32,16 +32,16 @@ import {
 	assertThoughtScope,
 	compareCodePoint,
 	parsePersistenceBranchId,
-	type PersistedThoughtCollection,
 } from './PersistenceScope.js';
 import { initializeOrValidateSqliteV2 } from './SqliteSchemaV2.js';
+import { SqliteThoughtState } from './SqliteThoughtState.js';
 import { stageBacktrackPersistence } from './BacktrackPersistence.js';
 
 type SqliteOptions = PersistenceConfig['options'];
 
-type ValidatedThoughtState = {
+type ThoughtRows = {
 	readonly history: ThoughtData[];
-	readonly branches: ReadonlyMap<BranchId, ThoughtData[]>;
+	readonly branches: Map<BranchId, ThoughtData[]>;
 };
 
 /** SQLite creates a missing file but not its directory. A `file:` URI is left to the driver. */
@@ -61,6 +61,10 @@ function closeFailedStart(database: SqliteDatabase): unknown[] {
 }
 
 export class SqlitePersistence implements PersistenceBackend {
+	// Valid while `data_version` still has this value, so while no other connection has committed.
+	private readonly _keptStates = new Map<SessionId, SqliteThoughtState>();
+	private _keptVersion: number | undefined;
+
 	private constructor(
 		private readonly _db: SqliteDatabase,
 		private readonly _sourcePath: string,
@@ -68,6 +72,10 @@ export class SqlitePersistence implements PersistenceBackend {
 		private readonly _persistBranches: boolean
 	) {}
 
+	/**
+	 * Opens the backend on a connection of the caller. Only the backend may write through it: SQLite
+	 * reports commits of other connections, but not those of the same one.
+	 */
 	public static createWithDatabase(
 		database: SqliteDatabase,
 		options: SqliteOptions = {},
@@ -126,12 +134,11 @@ export class SqlitePersistence implements PersistenceBackend {
 		targetThoughtId: ThoughtId
 	): Promise<void> {
 		const validatedSessionId = asSessionId(sessionId);
-		runSqliteTransaction(this._db, () => {
-			const current = this._loadValidatedThoughtState(validatedSessionId);
+		this._saveThoughts(runSqliteTransaction, validatedSessionId, (state) => {
 			const staged = stageBacktrackPersistence(
 				validatedSessionId,
-				current.history,
-				[...current.branches].map(([branchId, thoughts]) => ({ branchId, thoughts })),
+				state.history,
+				[...state.branches].map(([branchId, thoughts]) => ({ branchId, thoughts })),
 				thought,
 				targetThoughtId,
 				this._maxHistorySize
@@ -149,38 +156,51 @@ export class SqlitePersistence implements PersistenceBackend {
 			for (const branch of staged.branches) {
 				replaceBranch.run(validatedSessionId, branch.branchId, JSON.stringify(branch.thoughts));
 			}
+			const next = state.rewritten(staged);
+			return () => next;
 		});
 	}
 
 	private _saveThought(sessionId: SessionId, thought: ThoughtData): void {
-		runSqliteTransaction(this._db, () => {
-			this._loadValidatedThoughtState(sessionId, [thought]);
+		this._saveThoughts(runSqliteTransaction, sessionId, (state) => {
+			assertPersistableThoughtCollections(
+				[
+					{ sessionId, thoughts: [...state.historySharingId(thought), thought] },
+					{ sessionId, thoughts: state.sharingIds([thought]) },
+				],
+				this._sourcePath
+			);
 			this._db
 				.prepare('INSERT INTO thoughts (session_id, data) VALUES (?, ?)')
 				.run(sessionId, JSON.stringify(thought));
-			if (this._maxHistorySize > 0) {
-				const countRow = this._db
-					.prepare('SELECT COUNT(*) AS count FROM thoughts WHERE session_id = ?')
-					.get(sessionId);
-				const excess =
-					numberField(countRow, 'count', `${this._sourcePath}:thought-count`) -
-					this._maxHistorySize;
-				if (excess > 0) {
-					this._db
-						.prepare(
-							'DELETE FROM thoughts WHERE id IN (SELECT id FROM thoughts WHERE session_id = ? ORDER BY id ASC LIMIT ?)'
-						)
-						.run(sessionId, excess);
-				}
-			}
+			const dropped = this._trimHistory(sessionId);
+			const stored = state.readBack([thought]);
+			return () => stored && state.appendHistory(stored, dropped);
 		});
+	}
+
+	/** Deletes the oldest thoughts beyond the history limit and returns how many there were. */
+	private _trimHistory(sessionId: SessionId): number {
+		if (this._maxHistorySize <= 0) return 0;
+		const countRow = this._db
+			.prepare('SELECT COUNT(*) AS count FROM thoughts WHERE session_id = ?')
+			.get(sessionId);
+		const excess =
+			numberField(countRow, 'count', `${this._sourcePath}:thought-count`) - this._maxHistorySize;
+		if (excess <= 0) return 0;
+		this._db
+			.prepare(
+				'DELETE FROM thoughts WHERE id IN (SELECT id FROM thoughts WHERE session_id = ? ORDER BY id ASC LIMIT ?)'
+			)
+			.run(sessionId, excess);
+		return excess;
 	}
 
 	public async loadHistoryForSession(sessionId: SessionId): Promise<ThoughtData[]> {
 		const validatedSessionId = asSessionId(sessionId);
 		return runSqliteReadTransaction(
 			this._db,
-			() => this._loadValidatedThoughtState(validatedSessionId).history
+			() => this._loadThoughtRows(validatedSessionId).history
 		);
 	}
 
@@ -201,18 +221,30 @@ export class SqlitePersistence implements PersistenceBackend {
 		thoughts: readonly ThoughtData[]
 	): void {
 		assertPersistableThoughts(thoughts, `${this._sourcePath}:branch:${branchId}`);
-		if (!this._persistBranches) {
-			runSqliteReadTransaction(this._db, () =>
-				this._loadValidatedThoughtState(sessionId, thoughts, branchId)
+		const assertCompatible = (state: SqliteThoughtState) =>
+			assertPersistableThoughtCollections(
+				[
+					{ sessionId, thoughts: state.sharingIds(thoughts, branchId) },
+					{ sessionId, thoughts },
+				],
+				this._sourcePath
 			);
+		if (!this._persistBranches) {
+			this._saveThoughts(runSqliteReadTransaction, sessionId, (state) => {
+				assertCompatible(state);
+				return () => state;
+			});
 			return;
 		}
-		runSqliteTransaction(this._db, () => {
-			this._loadValidatedThoughtState(sessionId, thoughts, branchId);
+		const save = (state: SqliteThoughtState) => {
+			assertCompatible(state);
 			this._db
 				.prepare('INSERT OR REPLACE INTO branches (session_id, branch_id, data) VALUES (?, ?, ?)')
 				.run(sessionId, branchId, JSON.stringify(thoughts));
-		});
+			const stored = state.readBack(thoughts);
+			return () => stored && state.replaceBranch(branchId, stored);
+		};
+		this._saveThoughts(runSqliteTransaction, sessionId, save, branchId);
 	}
 
 	public async deleteBranchForSession(sessionId: SessionId, branchId: BranchId): Promise<void> {
@@ -224,6 +256,8 @@ export class SqlitePersistence implements PersistenceBackend {
 				.prepare('DELETE FROM branches WHERE session_id = ? AND branch_id = ?')
 				.run(validatedSessionId, validatedBranchId);
 		});
+		const kept = this._keptStates.get(validatedSessionId);
+		this._keepState(validatedSessionId, kept?.removeBranch(validatedBranchId));
 	}
 
 	public async loadBranchForSession(
@@ -234,7 +268,7 @@ export class SqlitePersistence implements PersistenceBackend {
 		const validatedSessionId = asSessionId(sessionId);
 		const validatedBranchId = parsePersistenceBranchId(branchId, `${this._sourcePath}:branches`);
 		return runSqliteReadTransaction(this._db, () =>
-			this._loadValidatedThoughtState(validatedSessionId).branches.get(validatedBranchId)
+			this._loadThoughtRows(validatedSessionId).branches.get(validatedBranchId)
 		);
 	}
 
@@ -269,12 +303,12 @@ export class SqlitePersistence implements PersistenceBackend {
 	}
 
 	private _restoreRecord(sessionId: SessionId): PersistedSessionRecord {
-		const state = this._loadValidatedThoughtState(sessionId);
+		const rows = this._loadThoughtRows(sessionId);
 		return {
 			sessionId,
-			history: state.history,
+			history: rows.history,
 			branches: this._persistBranches
-				? [...state.branches]
+				? [...rows.branches]
 						.map(([branchId, thoughts]) => ({ branchId, thoughts }))
 						.sort((left, right) => compareCodePoint(left.branchId, right.branchId))
 				: [],
@@ -288,6 +322,7 @@ export class SqlitePersistence implements PersistenceBackend {
 			for (const table of ['thoughts', 'branches', 'edges', 'summaries'])
 				this._db.exec(`DELETE FROM ${table}`);
 		});
+		this._keptStates.clear();
 	}
 
 	public async clearSession(sessionId: SessionId): Promise<void> {
@@ -297,6 +332,7 @@ export class SqlitePersistence implements PersistenceBackend {
 				this._db.prepare(`DELETE FROM ${table} WHERE session_id = ?`).run(validatedSessionId);
 			}
 		});
+		this._keptStates.delete(validatedSessionId);
 	}
 
 	public async saveEdges(sessionId: SessionId, edges: readonly Edge[]): Promise<void> {
@@ -382,6 +418,7 @@ export class SqlitePersistence implements PersistenceBackend {
 	}
 
 	public async close(): Promise<void> {
+		this._keptStates.clear();
 		this._db.close();
 	}
 
@@ -403,21 +440,57 @@ export class SqlitePersistence implements PersistenceBackend {
 		return { thoughtCount, branchCount: this._persistBranches ? branchCount : 0, dbSize: 0 };
 	}
 
-	private _loadValidatedThoughtState(
+	/**
+	 * Runs `save` in a transaction on the validated thoughts of its session. `save` returns a
+	 * function that gives the stored thoughts after the commit, or undefined when the next save has
+	 * to read them. It runs only once the transaction is committed, so a failure changes nothing.
+	 */
+	private _saveThoughts(
+		transaction: typeof runSqliteTransaction,
 		sessionId: SessionId,
-		candidates: readonly ThoughtData[] = [],
-		replacingBranch?: BranchId
-	): ValidatedThoughtState {
+		save: (state: SqliteThoughtState) => () => SqliteThoughtState | undefined,
+		replacedBranch?: BranchId
+	): void {
+		const committedState = transaction(this._db, () =>
+			save(this._keptState(sessionId) ?? this._loadState(sessionId, replacedBranch))
+		);
+		this._keepState(sessionId, committedState());
+	}
+
+	/**
+	 * The state kept from an earlier save, unless another connection has committed since. The
+	 * version is read inside the transaction, because a commit could slip in before it otherwise.
+	 */
+	private _keptState(sessionId: SessionId): SqliteThoughtState | undefined {
+		const rows = this._db.pragma('data_version');
+		const version = numberField(
+			Array.isArray(rows) ? rows[0] : undefined,
+			'data_version',
+			this._sourcePath
+		);
+		if (version !== this._keptVersion) {
+			this._keptStates.clear();
+			this._keptVersion = version;
+		}
+		return this._keptStates.get(sessionId);
+	}
+
+	private _keepState(sessionId: SessionId, state: SqliteThoughtState | undefined): void {
+		if (state === undefined || state.isEmpty) this._keptStates.delete(sessionId);
+		else this._keptStates.set(sessionId, state);
+	}
+
+	private _loadState(sessionId: SessionId, replacedBranch?: BranchId): SqliteThoughtState {
+		const { history, branches } = this._loadThoughtRows(sessionId, replacedBranch);
+		return new SqliteThoughtState(history, branches);
+	}
+
+	/** Reads and validates a session. The row of `replacedBranch` has to decode, but is left out. */
+	private _loadThoughtRows(sessionId: SessionId, replacedBranch?: BranchId): ThoughtRows {
 		const history = this.loadHistoryRows(sessionId);
 		for (const thought of history) {
 			assertThoughtScope('saveThoughtForSession', sessionId, thought);
 		}
-		const collections: PersistedThoughtCollection[] = [
-			{
-				sessionId,
-				thoughts: replacingBranch === undefined ? [...history, ...candidates] : history,
-			},
-		];
 		const branches = new Map<BranchId, ThoughtData[]>();
 		for (const row of this._db
 			.prepare('SELECT branch_id, data FROM branches WHERE session_id = ?')
@@ -445,13 +518,12 @@ export class SqlitePersistence implements PersistenceBackend {
 				)
 			);
 			assertBranchScope('saveBranchForSession', sessionId, branchId, thoughts);
-			branches.set(branchId, thoughts);
-			if (branchId !== replacingBranch) collections.push({ sessionId, thoughts });
+			if (branchId !== replacedBranch) branches.set(branchId, thoughts);
 		}
-		if (replacingBranch !== undefined) {
-			collections.push({ sessionId, thoughts: candidates });
-		}
-		assertPersistableThoughtCollections(collections, this._sourcePath);
+		assertPersistableThoughtCollections(
+			[history, ...branches.values()].map((thoughts) => ({ sessionId, thoughts })),
+			this._sourcePath
+		);
 		return { history, branches };
 	}
 

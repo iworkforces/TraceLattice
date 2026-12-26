@@ -15,6 +15,7 @@ persistence/
 ├── MemoryPersistence.ts
 ├── FilePersistence.ts + FileWriter + FileSnapshotV2 + types/validation
 ├── SqlitePersistence.ts + SqliteDriver + SqliteSchemaV2 + SqliteSnapshotWriter
+├── SqliteThoughtState.ts     # validated thoughts of one session, kept between SQLite saves
 ├── BunSqliteDriver.ts        # Bun adapter for the shared SQLite driver contract
 ├── SqliteDriverLoader.ts     # runtime selection; no driver fallback
 ├── bun-sqlite.d.ts           # local ambient declaration, no Bun globals required
@@ -41,6 +42,7 @@ All three implement the indivisible, session-scoped `PersistenceBackend`. Every 
 - `listSessions()` and `clearAll()` are explicit all-session administration. They do not imply that a scoped operation may omit its session.
 - A failed SQLite transaction rethrows the driver error itself. `SqliteDriver.ts` sends `ROLLBACK` only while `inTransaction` is true, because SQLite rolls back by itself on errors such as a full disk.
 - `SqlitePersistence.create()` order is fixed: directory, busy timeout, schema, WAL, other pragmas. `initializeOrValidateSqliteV2` repeats the empty check inside `BEGIN IMMEDIATE`, because another process may win the race. Nothing may write before validation passes. `enableSqliteWal` takes `BEGIN EXCLUSIVE` before each retry, because the WAL switch itself can fail at once whatever the busy timeout is.
+- Every SQLite write that touches thought or branch rows goes through `_saveThoughts`, or drops the kept `SqliteThoughtState` after its commit (`clearSession`, `clearAll`, `deleteBranchForSession`). `data_version` reports commits of other connections only, so a new write path that skips both leaves a stale state. Change the kept state only after the commit, and never let loads use it.
 - `BunSqliteDriver.ts` keeps one statement per SQL text and finalizes each in `close()`; pragma statements are finalized as soon as they are read. Bun keeps the connection and its files open while any statement lives, so never prepare on the raw `bun:sqlite` database elsewhere, and keep SQL texts fixed with bound parameters.
 - Edges/summaries are replace-sets per session. Scope mismatch → `PersistenceScopeMismatchError`.
 - File and SQLite startup validate the exact v2 shape and fail closed on incompatible storage.
