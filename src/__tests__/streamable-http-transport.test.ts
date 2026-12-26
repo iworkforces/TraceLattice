@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { request } from 'node:http';
 import { McpServer } from 'tmcp';
 import { ValibotJsonSchemaAdapter } from '@tmcp/adapter-valibot';
+import { NullLogger } from '../logger/NullLogger.js';
 import { Metrics } from '../metrics/metrics.impl.js';
 import {
 	StreamableHttpTransport,
@@ -746,6 +747,21 @@ describe('StreamableHttpTransport', () => {
 			expect(second.headers['retry-after']).toBe('60');
 		});
 
+		it('GET /metrics needs a valid host and spends the budget of the client', async () => {
+			await startTransport({
+				enableRateLimit: true,
+				maxRequestsPerMinute: 1,
+				metricsProvider: () => 'served 1',
+			});
+			const get = (path: string, headers: Record<string, string> = {}) =>
+				httpRequest({ port, method: 'GET', path, headers });
+
+			expect((await get('/metrics', { host: 'evil.example' })).statusCode).toBe(403);
+			expect(await get('/metrics')).toMatchObject({ statusCode: 200, body: 'served 1' });
+			expect((await get('/metrics')).statusCode).toBe(429);
+			for (const path of ['/health', '/ready']) expect((await get(path)).statusCode).toBe(200);
+		});
+
 		it('CORS headers are present when enabled', async () => {
 			await startTransport({ enableCors: true, corsOrigin: '*' });
 			const res = await httpRequest({
@@ -844,6 +860,105 @@ describe('StreamableHttpTransport', () => {
 	});
 
 	// ═══════════════════════════════════════════════════════════════════
+	// Log
+	// ═══════════════════════════════════════════════════════════════════
+	describe('log', () => {
+		const SESSION_OPENED = 'Transport session opened';
+
+		function recordingLogger() {
+			const logger = new NullLogger();
+			const lines: { level: string; message: string; meta?: Record<string, unknown> }[] = [];
+			for (const level of ['debug', 'info', 'warn', 'error'] as const) {
+				vi.spyOn(logger, level).mockImplementation((message, meta) => {
+					lines.push({ level, message, ...(meta ? { meta } : {}) });
+				});
+			}
+			return { logger, lines };
+		}
+
+		function post(body: string, session?: string) {
+			return httpRequest({
+				port,
+				headers: {
+					'content-type': 'application/json',
+					...(session === undefined ? {} : { 'mcp-session-id': session }),
+				},
+				body,
+			});
+		}
+
+		it.each([
+			{ kind: 'generated', generator: {} },
+			{ kind: 'short custom', generator: { sessionIdGenerator: () => 'zq' } },
+		])('names a $kind session in a form that opens nothing', async ({ generator }) => {
+			const { logger, lines } = recordingLogger();
+			await startTransport({ stateful: true, logger, ...generator });
+
+			const opened = await post(initializeBody(1));
+			const id = String(opened.headers['mcp-session-id']);
+			await transport.stop(1000);
+
+			const line = lines.find(({ message }) => message === SESSION_OPENED);
+			expect(line).toEqual({
+				level: 'debug',
+				message: SESSION_OPENED,
+				meta: { session: expect.stringMatching(/^sha256:[0-9a-f]{12}$/) },
+			});
+			expect(line?.meta?.['session']).not.toContain(id);
+			expect(lines.filter((entry) => JSON.stringify(entry).includes(id))).toEqual([]);
+		});
+
+		it('refuses the logged name of a session as a session header', async () => {
+			const { logger, lines } = recordingLogger();
+			await startTransport({ stateful: true, logger });
+			await post(initializeBody(1));
+
+			const name = String(
+				lines.find(({ message }) => message === SESSION_OPENED)?.meta?.['session']
+			);
+			const refused = await post(jsonRpcBody(2, 'tools/list'), name);
+
+			expect(refused.statusCode).toBe(400);
+			expect(JSON.parse(refused.body).error.message).toBe('Invalid Mcp-Session-Id format');
+		});
+
+		it('gives two sessions two names', async () => {
+			const { logger, lines } = recordingLogger();
+			await startTransport({ stateful: true, logger });
+			await post(initializeBody(1));
+			await post(initializeBody(2));
+
+			const names = lines
+				.filter(({ message }) => message === SESSION_OPENED)
+				.map(({ meta }) => meta?.['session']);
+			expect(new Set(names).size).toBe(2);
+		});
+
+		it('warns when it closes connections by force', async () => {
+			const { logger, lines } = recordingLogger();
+			const started = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			await startTransport({ stateful: false, logger });
+			vi.spyOn(McpServer.prototype, 'receive').mockImplementationOnce(async () => {
+				started.resolve();
+				await release.promise;
+				return null;
+			});
+			const answer = post(jsonRpcBody(1, 'tools/list')).catch(() => undefined);
+			await started.promise;
+
+			await expect(transport.stop(20)).rejects.toMatchObject({ code: 'TRANSPORT_STOP_TIMEOUT' });
+			release.resolve();
+			await answer;
+
+			expect(lines).toContainEqual({
+				level: 'warn',
+				message: 'Streamable HTTP transport force-closing after timeout',
+			});
+		});
+	});
+
+	// ═══════════════════════════════════════════════════════════════════
 	// Body size limit
 	// ═══════════════════════════════════════════════════════════════════
 	describe('body size limit', () => {
@@ -897,12 +1012,18 @@ describe('StreamableHttpTransport', () => {
 	// ═══════════════════════════════════════════════════════════════════
 	// Constructor / factory
 	// ═══════════════════════════════════════════════════════════════════
-		describe('constructor and factory', () => {
+	describe('constructor and factory', () => {
 		it.each([
 			[{ maxSessions: 1 }, 'partial retention options'],
 			[{ maxSessions: 0, sessionIdleTimeoutMs: 10, sessionSweepIntervalMs: 10 }, 'zero capacity'],
-			[{ maxSessions: -1, sessionIdleTimeoutMs: 10, sessionSweepIntervalMs: 10 }, 'negative capacity'],
-			[{ maxSessions: 1, sessionIdleTimeoutMs: Number.NaN, sessionSweepIntervalMs: 10 }, 'NaN timeout'],
+			[
+				{ maxSessions: -1, sessionIdleTimeoutMs: 10, sessionSweepIntervalMs: 10 },
+				'negative capacity',
+			],
+			[
+				{ maxSessions: 1, sessionIdleTimeoutMs: Number.NaN, sessionSweepIntervalMs: 10 },
+				'NaN timeout',
+			],
 			[
 				{ maxSessions: 1, sessionIdleTimeoutMs: 1.5, sessionSweepIntervalMs: 10 },
 				'fractional timeout',
@@ -925,9 +1046,9 @@ describe('StreamableHttpTransport', () => {
 							enableRateLimit: true,
 							...retentionOptions,
 						})
-			).toThrow(
-				'maxSessions, sessionIdleTimeoutMs, and sessionSweepIntervalMs must be provided together as positive integers'
-			);
+				).toThrow(
+					'maxSessions, sessionIdleTimeoutMs, and sessionSweepIntervalMs must be provided together as positive integers'
+				);
 				expect(vi.getTimerCount()).toBe(0);
 				vi.useRealTimers();
 			}

@@ -31,6 +31,8 @@ Shared GET: `/health`, `/ready`, `/metrics`.
 
 `StreamableHttpTransport` order: metrics → Host check → shutdown 503 → **`/health` + `/ready`** → rate limit → CORS → `/metrics` → `/mcp`. Probes sit ahead of the limiter so orchestrator polling neither spends nor is rejected by the client budget; they still get CORS validation and headers. The library `HttpTransport` order is unchanged (probes stay behind its limiter).
 
+Never log an `Mcp-Session-Id`: it opens the session. `loggableSession(id)` in `StreamableHttpTransport.ts` gives the form for the log, a digest with a colon that `SESSION_ID_PATTERN` refuses. Lines written per session or per request belong at `debug`, through `this.log(level, message, meta)`. `src/cli.ts` passes the container's `Logger` and `Metrics` to the transport and the `HealthChecker`; never create a second one there.
+
 ## SHARED BASE
 
 - Host allowlist (`TRACELATTICE_ALLOWED_HOSTS`)

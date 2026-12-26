@@ -173,7 +173,8 @@ function validateHttpCheck(httpCheck) {
 		httpCheck.ownerHidden !== true ||
 		httpCheck.ownerHistoryKept !== true ||
 		httpCheck.perOwnerLimit !== true ||
-		httpCheck.statelessChain !== true
+		httpCheck.statelessChain !== true ||
+		httpCheck.thoughtsCounted !== true
 	) {
 		fail('httpCheck failed');
 	}

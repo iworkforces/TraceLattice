@@ -23,6 +23,8 @@ const FILE_POLL_INTERVAL_MS = 50;
 const HTTP_FAILED = 'PACKED_HTTP_FAILED';
 const HTTP_READY = 'running on Streamable HTTP transport';
 const HTTP_OWNED_SESSION = 'packed-http-owned';
+const PROMETHEUS_CONTENT_TYPE = 'text/plain; version=0.0.4; charset=utf-8';
+const THOUGHT_COUNTER = /^sequentialthinking_thought_requests_total\{\} (\d+)$/m;
 const INITIALIZE_PARAMS = {
 	protocolVersion: '2025-03-26',
 	capabilities: {},
@@ -753,6 +755,31 @@ async function verifyForeignClientDenied(owner, other) {
 	requireHttpPayload(second, { thought_history_length: 2 }, 'owner after the refused calls');
 }
 
+/** Reads the thought counter the way a Prometheus server would. */
+async function readThoughtCounter(server) {
+	const response = await fetch(`${server.origin}/metrics`, {
+		signal: AbortSignal.timeout(OPERATION_TIMEOUT_MS),
+	});
+	const text = await response.text();
+	if (response.status !== 200) throw httpError(`GET /metrics answered ${response.status}`);
+	const contentType = response.headers.get('content-type');
+	if (contentType !== PROMETHEUS_CONTENT_TYPE) {
+		throw httpError(`GET /metrics answered with content type ${contentType}`);
+	}
+	return Number(THOUGHT_COUNTER.exec(text)?.[1] ?? 0);
+}
+
+async function verifyThoughtCounter(server) {
+	const before = await readThoughtCounter(server);
+	const counted = { session_id: 'packed-http-metrics', thought_number: 1 };
+	const answer = await sendHttpThought(await openHttpClient(server), counted);
+	requireHttpPayload(answer, { thought_history_length: 1 }, 'counted thought');
+	const after = await readThoughtCounter(server);
+	if (after !== before + 1) {
+		throw httpError(`thought counter went from ${before} to ${after} after one thought`);
+	}
+}
+
 /** Needs a server that allows one thought session per owner. */
 async function verifyPerOwnerLimit(owner, other) {
 	for (const burst of ['packed-http-burst-1', 'packed-http-burst-2', 'packed-http-burst-3']) {
@@ -790,6 +817,7 @@ async function verifyHttpSessions(artifact) {
 		TRACELATTICE_SESSION_MAX_PER_OWNER: '1',
 	};
 	await withHttpCli(artifact, stateful, async (server) => {
+		await verifyThoughtCounter(server);
 		const owner = await openHttpClient(server);
 		const other = await openHttpClient(server);
 		await verifyForeignClientDenied(owner, other);
@@ -804,6 +832,7 @@ async function verifyHttpSessions(artifact) {
 		ownerHistoryKept: true,
 		perOwnerLimit: true,
 		statelessChain: true,
+		thoughtsCounted: true,
 	};
 }
 

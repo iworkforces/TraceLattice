@@ -1,9 +1,10 @@
+import { randomUUID } from 'node:crypto';
 import { writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { HealthCheckResult } from '../../health/HealthChecker.js';
-import { INITIALIZE_PARAMS, postJson } from './ProtocolHarness.js';
+import { INITIALIZE_PARAMS, postJson, postThought } from './ProtocolHarness.js';
 import {
 	cleanupShutdownFixtures,
 	closeServer,
@@ -41,10 +42,12 @@ async function cliEnvironment() {
 	const port = await listenOnEphemeralPort(reservation);
 	await closeServer(reservation);
 	const directory = await createTemporaryDirectory('tracelattice-cli-retention-');
+	const configPath = join(directory, 'config.json');
+	await writeFile(configPath, '{}');
 	return {
 		port,
 		env: {
-			TRACELATTICE_CONFIG: join(directory, 'absent.json'),
+			TRACELATTICE_CONFIG: configPath,
 			TRACELATTICE_TRANSPORT_TYPE: 'streamable-http',
 			TRACELATTICE_STREAMABLE_HTTP_HOST: '127.0.0.1',
 			TRACELATTICE_STREAMABLE_HTTP_PORT: String(port),
@@ -57,7 +60,7 @@ async function cliEnvironment() {
 	};
 }
 
-async function startHttpCli(overrides: Readonly<NodeJS.ProcessEnv>) {
+async function startHttpCli(overrides: Readonly<NodeJS.ProcessEnv> = {}) {
 	const { port, env } = await cliEnvironment();
 	const running = spawnCli({ ...env, ...overrides });
 	await withDeadline(running.waitForStderr('running on Streamable HTTP'), 5000, 'HTTP readiness');
@@ -91,6 +94,29 @@ async function expectCleanExit(running: RunningProcess): Promise<void> {
 		signal: null,
 	});
 	expect(running.stdout()).toBe('');
+}
+
+async function startReadyCli(persistence: 'disabled' | 'file') {
+	const directory = await createTemporaryDirectory('tracelattice-cli-ready-');
+	const dataDir = join(directory, 'data');
+	const configPath = join(directory, 'config.json');
+	await writeFile(
+		configPath,
+		JSON.stringify(
+			persistence === 'file'
+				? { persistence: { enabled: true, backend: 'file', options: { dataDir } } }
+				: {}
+		)
+	);
+	const { running, origin } = await startHttpCli({ TRACELATTICE_CONFIG: configPath });
+	const ready = async () => {
+		const response = await fetch(`${origin}/ready`, {
+			signal: AbortSignal.timeout(5000),
+		});
+		const body: HealthCheckResult = JSON.parse(await response.text());
+		return { status: response.status, body };
+	};
+	return { dataDir, running, ready };
 }
 
 describe('built CLI invalid transport configuration rollback', () => {
@@ -161,29 +187,6 @@ describe('built CLI transport retention', () => {
 });
 
 describe('built CLI readiness probes', () => {
-	async function startReadyCli(persistence: 'disabled' | 'file') {
-		const directory = await createTemporaryDirectory('tracelattice-cli-ready-');
-		const dataDir = join(directory, 'data');
-		const configPath = join(directory, 'config.json');
-		await writeFile(
-			configPath,
-			JSON.stringify(
-				persistence === 'file'
-					? { persistence: { enabled: true, backend: 'file', options: { dataDir } } }
-					: {}
-			)
-		);
-		const { origin } = await startHttpCli({ TRACELATTICE_CONFIG: configPath });
-		const ready = async () => {
-			const response = await fetch(`${origin}/ready`, {
-				signal: AbortSignal.timeout(5000),
-			});
-			const body: HealthCheckResult = JSON.parse(await response.text());
-			return { status: response.status, body };
-		};
-		return { dataDir, ready };
-	}
-
 	it('is ready with no components when persistence is disabled', async () => {
 		const { ready } = await startReadyCli('disabled');
 
@@ -219,5 +222,131 @@ describe('built CLI readiness probes', () => {
 
 		expect(status).toBe(503);
 		expect(body.components['persistence']?.healthy).toBe(false);
+	});
+});
+
+describe('built CLI metrics and log', () => {
+	const THOUGHTS_TOTAL = /^sequentialthinking_thought_requests_total\{\} (\d+)$/m;
+
+	type LogLine = { readonly level: string; readonly message: string };
+
+	async function openMcp(origin: string) {
+		const transportSession = await openSession(origin);
+		return {
+			transportSession,
+			think: (sessionId: string, number: number) =>
+				postThought(`${origin}/mcp`, { sessionId, number }, { 'mcp-session-id': transportSession }),
+		};
+	}
+
+	async function readMetrics(origin: string) {
+		const response = await fetch(`${origin}/metrics`, { signal: AbortSignal.timeout(5000) });
+		return { response, text: await response.text() };
+	}
+
+	async function thoughtTotal(origin: string): Promise<number> {
+		return Number(THOUGHTS_TOTAL.exec((await readMetrics(origin)).text)?.[1] ?? 0);
+	}
+
+	/** Every line written so far. A line without a `level` was not written by the logger. */
+	function logLines(running: RunningProcess): LogLine[] {
+		return running
+			.stderr()
+			.split('\n')
+			.filter((line) => line !== '')
+			.map((line): LogLine => JSON.parse(line));
+	}
+
+	it('serves the numbers of the server that handles the thoughts', async () => {
+		const { running, origin } = await startHttpCli();
+		const client = await openMcp(origin);
+		const before = await thoughtTotal(origin);
+
+		await client.think('counted', 1);
+		await client.think('counted', 2);
+
+		const { response, text } = await readMetrics(origin);
+		expect(response.status).toBe(200);
+		expect(response.headers.get('content-type')).toBe('text/plain; version=0.0.4; charset=utf-8');
+		expect(Number(THOUGHTS_TOTAL.exec(text)?.[1])).toBe(before + 2);
+		expect(text).toMatch(/^sequentialthinking_streamable_http_active_sessions\{\} 1$/m);
+		expect(text).toMatch(/^sequentialthinking_thought_processing_duration_seconds_count 2$/m);
+		expect(text).not.toContain(client.transportSession);
+		await expectCleanExit(running);
+	});
+
+	it('has no metrics endpoint in stdio mode', async () => {
+		const { port, env } = await cliEnvironment();
+		const running = spawnCli({ ...env, TRACELATTICE_TRANSPORT_TYPE: 'stdio' });
+		await withDeadline(running.waitForStderr('running on stdio'), 5000, 'stdio readiness');
+
+		await expect(
+			fetch(`http://127.0.0.1:${port}/metrics`, { signal: AbortSignal.timeout(1000) })
+		).rejects.toThrow();
+		await stopChild(running);
+	});
+
+	it('says why it is not ready', async () => {
+		const { dataDir, running, ready } = await startReadyCli('file');
+		await writeFile(join(dataDir, 'snapshot.json'), '{not json');
+
+		expect((await ready()).status).toBe(503);
+
+		await withDeadline(
+			running.waitForStderr('Readiness check returned non-ok status'),
+			5000,
+			'readiness line'
+		);
+		expect(logLines(running)).toContainEqual(
+			expect.objectContaining({
+				level: 'warn',
+				message: 'Readiness check returned non-ok status',
+				meta: {
+					status: 'degraded',
+					components: expect.objectContaining({
+						persistence: expect.objectContaining({ healthy: false }),
+					}),
+				},
+			})
+		);
+	});
+
+	it('writes no line about a successful request at the default level', async () => {
+		const { running, origin } = await startHttpCli();
+		const started = logLines(running).length;
+		const client = await openMcp(origin);
+		const headers = { 'mcp-session-id': client.transportSession };
+		const list = { jsonrpc: '2.0', id: 2, method: 'tools/list' };
+		expect((await postJson(`${origin}/mcp`, list, headers)).status).toBe(200);
+		for (const path of ['/health', '/ready', '/metrics']) {
+			expect((await fetch(`${origin}${path}`)).status).toBe(200);
+		}
+
+		await expectCleanExit(running);
+
+		// The first line about the stop is the transport's own: it writes to the log of the server.
+		expect(logLines(running)[started]).toMatchObject({
+			level: 'info',
+			message: 'Streamable HTTP transport stopped',
+		});
+	});
+
+	it('never writes a complete Mcp-Session-Id, not even at the debug level', async () => {
+		const { running, origin } = await startHttpCli({ TRACELATTICE_LOG_LEVEL: 'debug' });
+		const owner = await openMcp(origin);
+		const other = await openMcp(origin);
+		const unknown = randomUUID();
+
+		await owner.think('owned', 1);
+		expect(await other.think('owned', 2)).toMatchObject({ code: 'SESSION_ACCESS_DENIED' });
+		const lost = { jsonrpc: '2.0', id: 3, method: 'tools/list' };
+		const refused = await postJson(`${origin}/mcp`, lost, { 'mcp-session-id': unknown });
+		expect(refused.status).toBe(404);
+		await expectCleanExit(running);
+
+		expect(logLines(running).filter((line) => line.level === 'debug')).not.toEqual([]);
+		for (const id of [owner.transportSession, other.transportSession, unknown]) {
+			expect(running.stderr()).not.toContain(id);
+		}
 	});
 });

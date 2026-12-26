@@ -90,7 +90,9 @@ function writeSnapshot() {
 if (snapshotPath && existsSync(snapshotPath)) stored.push(...JSON.parse(readFileSync(snapshotPath, 'utf8')).thoughts.flatMap((record) => record.thoughts));
 const initializeResult = { protocolVersion: '2025-03-26', capabilities: {}, serverInfo: { name: 'tracelattice', version: '1.2.3' } };
 const httpSessions = new Map();
+let httpThoughts = 0;
 function recordHttpThought(owner, input) {
+  httpThoughts += 1;
   const session = httpSessions.get(input.session_id);
   if (session && session.owner !== owner) return { code: 'SESSION_ACCESS_DENIED', error: 'Access denied' };
   if (session?.expired) return { code: 'SESSION_EXPIRED' };
@@ -106,6 +108,11 @@ function serveHttp() {
   const server = createServer(async (request, response) => {
     let body = '';
     for await (const chunk of request) body += chunk;
+    if (request.url === '/metrics') {
+      response.writeHead(200, { 'content-type': 'text/plain; version=0.0.4; charset=utf-8' });
+      response.end('sequentialthinking_thought_requests_total{} ' + httpThoughts + '\\n');
+      return;
+    }
     const message = JSON.parse(body);
     const headers = { 'content-type': 'application/json' };
     let result = initializeResult;
@@ -492,6 +499,24 @@ const cases: readonly FixtureCase[] = [
 					"request.headers['mcp-session-id'] : {}"
 				)
 			),
+	},
+	{
+		label: 'packed CLI serving no metrics over HTTP',
+		code: 'PACKED_HTTP_FAILED: GET /metrics answered 404',
+		mutate: async (root) =>
+			writeFile(
+				join(root, 'dist/cli.js'),
+				cliBody.replace(
+					"response.writeHead(200, { 'content-type': 'text/plain",
+					"response.writeHead(404, { 'content-type': 'text/plain"
+				)
+			),
+	},
+	{
+		label: 'packed CLI serving metrics that miss a thought',
+		code: 'PACKED_HTTP_FAILED: thought counter went from 0 to 0 after one thought',
+		mutate: async (root) =>
+			writeFile(join(root, 'dist/cli.js'), cliBody.replace('httpThoughts += 1;', '')),
 	},
 	{
 		label: 'packed CLI that stops answering when nobody reads its stderr',
@@ -1011,6 +1036,7 @@ describe('packed CLI artifact contract', () => {
 				ownerHistoryKept: true,
 				perOwnerLimit: true,
 				statelessChain: true,
+				thoughtsCounted: true,
 			});
 			expect(receipt).toHaveProperty('stderrCheck', {
 				unreadCalls: 3000,

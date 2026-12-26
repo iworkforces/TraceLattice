@@ -51,7 +51,7 @@ Policy locks live in `src/__tests__/release/` (see that AGENTS.md): pack artifac
 ## NOTES
 
 - `verify:packed` is a hard release gate alongside `verify:library` and `verify:native`.
-- Receipt schemaVersion 1: sourceSha, tarball, packedFiles, version checks, explicit-session protocol checks, shutdown checks, sqliteCheck (write, restoredVerification, missingTargetRejected), fileLockCheck (durableWrite, lockHeld, liveOwnerRejected, killedOwnerReclaimed, restoredThought), and httpCheck (appendDenied, resetDenied, ownerHidden, ownerHistoryKept, perOwnerLimit, statelessChain).
+- Receipt schemaVersion 1: sourceSha, tarball, packedFiles, version checks, explicit-session protocol checks, shutdown checks, sqliteCheck (write, restoredVerification, missingTargetRejected), fileLockCheck (durableWrite, lockHeld, liveOwnerRejected, killedOwnerReclaimed, restoredThought), and httpCheck (appendDenied, resetDenied, ownerHidden, ownerHistoryKept, perOwnerLimit, statelessChain, thoughtsCounted).
 - Installed omit-dev Bun CLI checks SQLite restoration across two processes, with a missing verification target as a negative control.
 - File lock check: poll `snapshot.json` (bounded) until the thought is durable, require the lock, require a competitor to exit 1 naming the lock path and the owner pid, SIGKILL the owner, then restart on the same data dir and prove the restored thought.
 - HTTP check: two clients on one stateful server with `TRACELATTICE_SESSION_MAX_PER_OWNER=1`, then a stateless server. Only the bundle can break ownership, so source tests do not replace it. Reuse `withHttpCli`, `openHttpClient`, `postMcp` and `sendHttpThought` for further HTTP checks.

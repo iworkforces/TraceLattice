@@ -18,7 +18,7 @@
  * ```
  */
 
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { McpServer } from 'tmcp';
 import type { IMetrics } from '../contracts/interfaces.js';
@@ -41,6 +41,14 @@ import {
 	boundStop,
 	type PreDispatchLease,
 } from './HttpRequestLifecycle.js';
+
+/**
+ * Names a session in the log. The id itself opens the session, so it must never be written: this
+ * is a digest, and its colon makes it no valid `Mcp-Session-Id`.
+ */
+function loggableSession(id: SessionId): string {
+	return `sha256:${createHash('sha256').update(id).digest('hex').slice(0, 12)}`;
+}
 
 /**
  * MCP Streamable HTTP transport options extending base TransportOptions.
@@ -731,7 +739,7 @@ export class StreamableHttpTransport extends BaseTransport implements ITransport
 			acceptedPostCount: 0,
 		};
 		this._sessions.set(newSessionId, sessionState);
-		this.log('info', `New session created: ${newSessionId}`);
+		this.log('debug', 'Transport session opened', { session: loggableSession(newSessionId) });
 		this._updateSessionMetrics();
 
 		return { id: newSessionId, state: sessionState };

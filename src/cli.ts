@@ -102,7 +102,9 @@ async function startStreamableHttpTransport(
 	const { lifecycle, config } = options;
 	const { port, host } = config;
 	const container = thinkingServer.getContainer();
+	const logger = container.resolve('Logger');
 	const healthChecker = new HealthChecker({
+		logger,
 		persistence: container.resolve('Persistence'),
 		persistenceBacklog: container.resolve('HistoryManager'),
 		probeFreshnessMs: READINESS_PROBE_FRESHNESS_MS,
@@ -113,7 +115,9 @@ async function startStreamableHttpTransport(
 		corsOrigin: config.corsOrigin,
 		enableCors: config.enableCors,
 		allowedHosts: config.allowedHosts,
+		logger,
 		metrics: container.resolve('Metrics'),
+		metricsProvider: () => thinkingServer.getMetricsSnapshot(),
 		healthChecker,
 		stateful: config.stateful,
 		...config.retention,

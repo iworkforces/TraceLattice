@@ -341,17 +341,11 @@ export abstract class BaseTransport {
 	 * @param meta - Optional metadata
 	 */
 	protected log(
-		level: 'info' | 'warn' | 'error',
+		level: LogLevel,
 		message: string,
 		meta?: Record<string, unknown>
 	): void {
-		if (level === 'info') {
-			this._logger.info(message, meta);
-		} else if (level === 'warn') {
-			this._logger.warn(message, meta);
-		} else {
-			this._logger.error(message, meta);
-		}
+		this._logger[level](message, meta);
 	}
 
 	/**
