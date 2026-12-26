@@ -6,6 +6,7 @@ import { createServer, type ToolAwareSequentialThinkingServer } from '../../lib.
 import { SequentialThinkingSchema } from '../../schema.js';
 import type { HttpTransport } from '../../transport/HttpTransport.js';
 import type { StreamableHttpTransport } from '../../transport/StreamableHttpTransport.js';
+import { cleanServerOptions } from '../helpers/factories.js';
 
 export type RequestId = string | number | null;
 
@@ -129,7 +130,7 @@ export async function createThoughtProtocolServer(): Promise<{
 	readonly server: McpServer;
 	readonly thinking: ToolAwareSequentialThinkingServer;
 }> {
-	const thinking = await createServer({ autoDiscover: false, loadFromPersistence: false });
+	const thinking = await createServer({ ...cleanServerOptions(), loadFromPersistence: false });
 	const server = new McpServer(
 		{ name: 'thought-contract', version: '1.0.0' },
 		{
