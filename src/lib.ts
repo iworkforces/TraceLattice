@@ -220,7 +220,8 @@ export interface IToolAwareSequentialThinkingServer extends IDisposable {
 	refreshDiscovery(): Promise<{ tools: number; skills: number }>;
 
 	/**
-	 * Get all branches for one explicit thought session.
+	 * Get all branches for one explicit thought session. Never creates it: an unknown name gives
+	 * an empty record.
 	 *
 	 * @param sessionId - Valid thought-session identifier
 	 * @returns Map of branch IDs to thought arrays
@@ -781,7 +782,8 @@ export class ToolAwareSequentialThinkingServer
 	}
 
 	/**
-	 * Get all branches for one explicit thought session.
+	 * Get all branches for one explicit thought session. Never creates it: an unknown name gives
+	 * an empty record.
 	 * @param sessionId - Valid thought-session identifier
 	 * @returns Record<string, ThoughtData[]> - Map of branch IDs to thought arrays
 	 */

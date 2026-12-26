@@ -41,7 +41,7 @@ MCP sequential-thinking server (`@iworkforces/tracelattice`). TypeScript ESM + V
 | Contracts              | `src/contracts/`                    | `IHistoryManager` + `ThoughtData` stay in `core/`                |
 | Strategy policy        | `src/core/reasoning/strategies/`    | `decide()`, not `decideNext`; ToT `depthCap` 8                   |
 | Packed release         | `scripts/`                          | `verify:packed`, Bun shebang, `validate-release-receipt.mjs`     |
-| Reliability contract   | `docs/reliability-contract.md`      | Explicit sessions; reads must not become `[]`                    |
+| Reliability contract   | `docs/reliability-contract.md`      | Explicit sessions; failed reads must not become `[]`             |
 
 ## CODE MAP
 

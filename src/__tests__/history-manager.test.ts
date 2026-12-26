@@ -7,6 +7,10 @@ import type {
 	PersistenceBackend,
 	PersistenceRestoreRead,
 } from '../contracts/PersistenceBackend.js';
+import { runWithContext } from '../context/RequestContext.js';
+import { SessionLifecycleCoordinator } from '../core/SessionLifecycleCoordinator.js';
+import { Metrics } from '../metrics/metrics.impl.js';
+import { MemoryPersistence } from '../persistence/MemoryPersistence.js';
 import { createTestThought } from './helpers/factories.js';
 import { useFakeTimers, useRealTimers } from './helpers/timers.js';
 import type { Logger } from '../logger/StructuredLogger.js';
@@ -1836,5 +1840,188 @@ describe('HistoryManager persistence backlog limit', () => {
 		// Then
 		expect(errors).toEqual([undefined, undefined, undefined]);
 		expect(manager.getHistoryLength(SESSION_ID)).toBe(3);
+	});
+});
+
+describe('HistoryManager — reads of sessions that do not exist', () => {
+	const UNKNOWN = asSessionId('never-created');
+	const BRANCH = asBranchId('some-branch');
+	type Read = (manager: HistoryManager, sessionId: SessionId) => unknown;
+	/** Every session-scoped read with the result it gives for an unknown name. */
+	const READS: readonly (readonly [name: string, read: Read, empty: unknown])[] = [
+		['getHistory', (manager, id) => manager.getHistory(id), []],
+		['getHistoryHydrated', (manager, id) => manager.getHistoryHydrated(id), []],
+		['getHistoryLength', (manager, id) => manager.getHistoryLength(id), 0],
+		['getBranches', (manager, id) => manager.getBranches(id), {}],
+		['getBranchIds', (manager, id) => manager.getBranchIds(id), []],
+		['getBranch', (manager, id) => manager.getBranch(BRANCH, id), undefined],
+		['branchExists', (manager, id) => manager.branchExists(id, BRANCH), false],
+		['getVerificationTargets', (manager, id) => manager.getVerificationTargets(id), new Map()],
+		['getAvailableMcpTools', (manager, id) => manager.getAvailableMcpTools(id), undefined],
+		['getAvailableSkills', (manager, id) => manager.getAvailableSkills(id), undefined],
+		[
+			'inspectSession',
+			(manager, id) => manager.inspectSession(id),
+			{
+				history: [],
+				branches: {},
+				verificationTargets: new Map(),
+				branchIds: [],
+				availableMcpTools: undefined,
+				availableSkills: undefined,
+			},
+		],
+	];
+
+	function fillToSessionLimit(manager: HistoryManager): string[] {
+		for (let index = 0; index < 100; index++) {
+			manager.addThought(createTestThought({ id: `t-${index}`, session_id: `live-${index}` }));
+		}
+		return manager.getSessionIds();
+	}
+
+	it.each(READS)('%s returns the empty result and creates no session', (_name, read, empty) => {
+		// Given
+		const manager = new HistoryManager();
+
+		// When
+		const result = read(manager, UNKNOWN);
+
+		// Then
+		expect(result).toEqual(empty);
+		expect(manager.getSessionCount()).toBe(0);
+	});
+
+	it.each(READS)(
+		'%s of 200 unknown names at the session limit evicts nothing',
+		(_name, read, empty) => {
+			// Given
+			const manager = new HistoryManager();
+			const live = fillToSessionLimit(manager);
+
+			// When
+			const results = Array.from({ length: 200 }, (_, index) =>
+				read(manager, asSessionId(`typo-${index}`))
+			);
+
+			// Then
+			expect(results).toEqual(results.map(() => empty));
+			expect(manager.getSessionCount()).toBe(100);
+			expect(manager.getSessionIds()).toEqual(live);
+			expect(live.map((sessionId) => manager.getHistoryLength(sessionId))).toEqual(
+				live.map(() => 1)
+			);
+		}
+	);
+
+	it.each(READS)('%s leaves the only session of an owner at its limit alone', (_name, read) => {
+		// Given
+		const manager = new HistoryManager({ maxSessionsPerOwner: 1 });
+		const asAlice = <T>(action: () => T): T =>
+			runWithContext({ requestId: 'request-alice', owner: 'alice' }, action);
+		asAlice(() => manager.addThought(createTestThought({ session_id: 'mine' })));
+
+		// When
+		asAlice(() => read(manager, UNKNOWN));
+
+		// Then
+		expect(manager.getSessionIds()).toEqual(['mine']);
+		expect(asAlice(() => manager.getHistoryLength('mine'))).toBe(1);
+		// The reader did not claim the name either.
+		runWithContext({ requestId: 'request-bob', owner: 'bob' }, () =>
+			manager.addThought(createTestThought({ session_id: UNKNOWN }))
+		);
+		expect(manager.getSessionIds()).toEqual(['mine', UNKNOWN]);
+	});
+
+	it('records nothing in persistence or metrics', async () => {
+		// Given
+		const persistence = new MemoryPersistence();
+		const metrics = new Metrics();
+		const manager = new HistoryManager({ persistence, metrics });
+		const before = metrics.export();
+
+		// When
+		for (const [, read] of READS) read(manager, UNKNOWN);
+		await manager._flushBuffer();
+
+		// Then
+		expect(metrics.export()).toBe(before);
+		expect(manager.getWriteBufferLength()).toBe(0);
+		expect(await persistence.loadAllSessionsForRestore()).toMatchObject({ sessions: [] });
+		await manager.shutdown();
+	});
+
+	it('mutating a returned empty result does not affect the next read', () => {
+		// Given
+		const manager = new HistoryManager();
+		const stray = createTestThought({ id: 'stray', session_id: UNKNOWN });
+
+		// When
+		manager.getHistory(UNKNOWN).push(stray);
+		manager.getHistoryHydrated(UNKNOWN).push(stray);
+		manager.getBranches(UNKNOWN)[BRANCH] = [stray];
+		manager.getBranchIds(UNKNOWN).push(BRANCH);
+		const targets = manager.getVerificationTargets(UNKNOWN);
+		if (targets instanceof Map) targets.set('verifier', 'target');
+
+		// Then
+		for (const sessionId of [UNKNOWN, asSessionId('another-unknown')]) {
+			for (const [, read, empty] of READS) expect(read(manager, sessionId)).toEqual(empty);
+		}
+		manager.addThought(createTestThought({ id: 'real', session_id: UNKNOWN }));
+		expect(manager.getHistory(UNKNOWN).map((thought) => thought.id)).toEqual(['real']);
+		expect(manager.getBranchIds(UNKNOWN)).toEqual([]);
+	});
+
+	it.each(READS.filter(([name]) => name !== 'inspectSession'))(
+		'%s is refused while the missing session resets, evicts or stays quarantined',
+		async (_name, read) => {
+			// Given
+			const lifecycle = new SessionLifecycleCoordinator();
+			const manager = new HistoryManager({ lifecycleCoordinator: lifecycle });
+			const refused = expect.objectContaining({ code: 'SESSION_LIFECYCLE_CLOSED' });
+			const release = Promise.withResolvers<void>();
+
+			// When
+			const resetting = lifecycle.withSessionReset(UNKNOWN, () => release.promise);
+			const evicting = lifecycle.withSessionEviction(asSessionId('leaving'), () => release.promise);
+
+			// Then
+			expect(() => read(manager, UNKNOWN)).toThrowError(refused);
+			expect(() => read(manager, asSessionId('leaving'))).toThrowError(refused);
+			release.reject(new Error('delete failed'));
+			await expect(resetting).rejects.toThrow('delete failed');
+			await expect(evicting).rejects.toThrow('delete failed');
+			expect(() => read(manager, UNKNOWN)).toThrowError(refused);
+			expect(() => read(manager, asSessionId('leaving'))).toThrowError(refused);
+			expect(manager.getSessionCount()).toBe(0);
+		}
+	);
+
+	it('still counts a read of an existing session as use and binds its owner', () => {
+		// Given
+		useFakeTimers();
+		const manager = new HistoryManager();
+		for (let index = 0; index < 100; index++) {
+			manager.addThought(createTestThought({ id: `t-${index}`, session_id: `live-${index}` }));
+			vi.advanceTimersByTime(1);
+		}
+
+		// When
+		const length = runWithContext({ requestId: 'request-alice', owner: 'alice' }, () =>
+			manager.getHistoryLength('live-0')
+		);
+		manager.addThought(createTestThought({ session_id: 'overflow' }));
+
+		// Then
+		expect(length).toBe(1);
+		expect(manager.getSessionIds()).toContain('live-0');
+		expect(manager.getSessionIds()).not.toContain('live-1');
+		expect(() =>
+			runWithContext({ requestId: 'request-bob', owner: 'bob' }, () =>
+				manager.getHistoryLength('live-0')
+			)
+		).toThrowError(expect.objectContaining({ code: 'SESSION_ACCESS_DENIED' }));
 	});
 });

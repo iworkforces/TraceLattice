@@ -4,7 +4,7 @@ TraceLattice persistence is a current-v2, session-scoped contract. The file, SQL
 
 ## Scope
 
-Each thought call carries a required, authoritative, explicitly named `session_id`. Omission and the retired `__global__` value are rejected, and every successful response echoes the accepted session. Library thought reads such as `getBranches(sessionId)` also require the session argument. Thought, branch, edge, and summary payloads must agree with that session. A scope mismatch rejects the whole operation before publication.
+Each thought call carries a required, authoritative, explicitly named `session_id`. Omission and the retired `__global__` value are rejected, and every successful response echoes the accepted session. Library thought reads such as `getBranches(sessionId)` also require the session argument. Reads never create a session: for a name that has no session they return an empty result, evict nothing and record nothing, while an expired or foreign session is refused, and so is a name without live state that is resetting, evicting or quarantined. Only an accepted thought, `registerBranch` and a reset create a session. Thought, branch, edge, and summary payloads must agree with that session. A scope mismatch rejects the whole operation before publication.
 
 The persistence surface is:
 

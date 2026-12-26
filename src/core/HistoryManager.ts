@@ -302,28 +302,33 @@ export class HistoryManager implements IHistoryManager {
 	}
 
 	/**
-	 * Gets or creates session state; updates lastAccessedAt.
+	 * Looks up session state for a read and updates its lastAccessedAt. Never creates a session:
+	 * a name without live state yields `undefined`, after the same refusals as a write.
 	 *
 	 * Ownership semantics:
-	 * - `owner === undefined` (stdio path): bypasses ownership checks without setting
+	 * - no owner in the request context (stdio path): bypasses ownership checks without setting
 	 *   owner; expired sessions still reject access.
-	 * - `owner !== undefined`: if session has a different owner, throws
+	 * - an owner in the request context: if session has a different owner, throws
 	 *   `SessionAccessDeniedError`. If session was created without an owner
 	 *   (e.g. by stdio), the owner is set on first owner-aware access.
 	 */
-	private _getSession(sessionId: string, owner?: string): SessionState {
+	private _findSession(sessionId: string): SessionState | undefined {
 		const key = asSessionId(sessionId);
+		const owner = this._getCurrentOwner();
 		this._authorizeExistingSession(key, owner);
 		const existing = this._sessions.get(key);
-		if (existing !== undefined) {
-			this._assertSessionOwner(key, existing, owner);
-			existing.lastAccessedAt = Date.now();
-			return existing;
+		if (existing === undefined) {
+			// An empty mutation: refuses a session that is resetting, evicting or quarantined.
+			this._lifecycle.runMutation(key, () => undefined);
+			return undefined;
 		}
-		return this._lifecycle.runMutation(key, () => this._getSessionWithinOperation(key, owner));
+		this._assertSessionOwner(key, existing, owner);
+		existing.lastAccessedAt = Date.now();
+		return existing;
 	}
 
-	private _getSessionWithinOperation(key: SessionId, owner?: string): SessionState {
+	/** Gets or creates session state for an admitted write; updates lastAccessedAt. */
+	private _getOrCreateSession(key: SessionId, owner?: string): SessionState {
 		this._authorizeExistingSession(key, owner);
 		let session = this._sessions.get(key);
 		if (!session) {
@@ -547,7 +552,7 @@ export class HistoryManager implements IHistoryManager {
 		this._authorizeExistingSession(sessionId, owner);
 		this.assertThoughtIdentityAvailable(thought);
 		const resolvedReferences = this._resolveAdmissionReferences(sessionId, thought, context);
-		const session = this._getSessionWithinOperation(sessionId, owner);
+		const session = this._getOrCreateSession(sessionId, owner);
 		this._metrics?.counter(
 			'thought_requests_total',
 			1,
@@ -826,7 +831,7 @@ export class HistoryManager implements IHistoryManager {
 	}
 
 	public getHistory(sessionId: string): ThoughtData[] {
-		return this._getSession(sessionId, this._getCurrentOwner()).thought_history;
+		return this._findSession(sessionId)?.thought_history ?? [];
 	}
 
 	/**
@@ -843,15 +848,15 @@ export class HistoryManager implements IHistoryManager {
 	}
 
 	public getHistoryLength(sessionId: string): number {
-		return this._getSession(sessionId, this._getCurrentOwner()).thought_history.length;
+		return this._findSession(sessionId)?.thought_history.length ?? 0;
 	}
 
 	public getBranches(sessionId: string): Record<BranchId, ThoughtData[]> {
-		return this._getSession(sessionId, this._getCurrentOwner()).branches;
+		return this._findSession(sessionId)?.branches ?? {};
 	}
 
 	public getBranchIds(sessionId: string): BranchId[] {
-		return Array.from(this._getSession(sessionId, this._getCurrentOwner()).branchIdentities);
+		return Array.from(this._findSession(sessionId)?.branchIdentities ?? []);
 	}
 
 	/** Returns validation state without creating a session, binding an owner, or updating LRU data. */
@@ -888,7 +893,7 @@ export class HistoryManager implements IHistoryManager {
 	}
 
 	public getVerificationTargets(sessionId: string): ReadonlyMap<ThoughtId, ThoughtId> {
-		return this._getSession(sessionId, this._getCurrentOwner()).verificationTargets;
+		return this._findSession(sessionId)?.verificationTargets ?? new Map();
 	}
 
 	/** @throws {ValidationError} If branchId is empty or already exists. */
@@ -900,7 +905,7 @@ export class HistoryManager implements IHistoryManager {
 		const canonicalSessionId = asSessionId(sessionId);
 		this._lifecycle.runMutation(canonicalSessionId, () => {
 			this._persistenceBuffer?.assertSessionAdmissionOpen(canonicalSessionId);
-			const session = this._getSessionWithinOperation(canonicalSessionId, this._getCurrentOwner());
+			const session = this._getOrCreateSession(canonicalSessionId, this._getCurrentOwner());
 			if (session.branchIdentities.has(branchId)) {
 				throw new ValidationError('branch_id', `Branch already exists: ${branchId}`);
 			}
@@ -922,20 +927,19 @@ export class HistoryManager implements IHistoryManager {
 	}
 
 	public branchExists(sessionId: string, branchId: BranchId): boolean {
-		const session = this._getSession(sessionId, this._getCurrentOwner());
-		return session.branchIdentities.has(branchId);
+		return this._findSession(sessionId)?.branchIdentities.has(branchId) ?? false;
 	}
 
 	public getAvailableMcpTools(sessionId: string): string[] | undefined {
-		return this._getSession(sessionId, this._getCurrentOwner()).availableMcpTools;
+		return this._findSession(sessionId)?.availableMcpTools;
 	}
 
 	public getAvailableSkills(sessionId: string): string[] | undefined {
-		return this._getSession(sessionId, this._getCurrentOwner()).availableSkills;
+		return this._findSession(sessionId)?.availableSkills;
 	}
 
 	public getBranch(branchId: BranchId, sessionId: string): ThoughtData[] | undefined {
-		return this._getSession(sessionId, this._getCurrentOwner()).branches[branchId];
+		return this._findSession(sessionId)?.branches[branchId];
 	}
 
 	/** Awaitably deletes one authorized durable namespace before replacing its live state. */

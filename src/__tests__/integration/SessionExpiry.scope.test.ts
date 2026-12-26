@@ -21,6 +21,7 @@ describe('expired session scope', () => {
 		['length', () => harness.history.getHistoryLength(expiredId)],
 		['branches', () => harness.history.getBranches(expiredId)],
 		['branch IDs', () => harness.history.getBranchIds(expiredId)],
+		['verification targets', () => harness.history.getVerificationTargets(expiredId)],
 		['tools', () => harness.history.getAvailableMcpTools(expiredId)],
 		['skills', () => harness.history.getAvailableSkills(expiredId)],
 		['inspect', () => harness.history.inspectSession(expiredId)],
