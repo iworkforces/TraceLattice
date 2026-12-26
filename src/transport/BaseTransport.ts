@@ -13,6 +13,8 @@
  * **Rate Limiting:**
  * - Tracks requests per IP address within a time window
  * - Returns 429 Too Many Requests when limit exceeded
+ * - Remembers a fixed number of clients: a full table forgets a client that is still under its
+ *   limit, never one that is over it
  * - Can be disabled via `enableRateLimit: false`
  */
 
@@ -46,6 +48,26 @@ class NoopLogger implements Logger {
 const RATE_LIMIT_REQUESTS = 100;
 const RATE_LIMIT_WINDOW_MS = 60 * 1000; // 1 minute
 
+/** Most clients the rate limiter remembers at a time. */
+const MAX_RATE_LIMIT_ENTRIES = 10_000;
+
+/** Longest stored key. Real addresses are shorter, so only made-up values are cut. */
+const MAX_RATE_LIMIT_KEY_LENGTH = 64;
+
+type RateLimitRecord = { count: number; resetTime: number };
+
+/**
+ * The key a client is counted under.
+ *
+ * A cut key stands for every value that starts with it. All of them share one count, so a client
+ * gains nothing by changing the end of a long value.
+ *
+ * The key is a copy, because a slice of a header can keep the whole header in memory.
+ */
+function rateLimitKey(client: string): string {
+	return Buffer.from(client.slice(0, MAX_RATE_LIMIT_KEY_LENGTH)).toString();
+}
+
 export interface TransportOptions {
 	readonly port?: number;
 	readonly host?: string;
@@ -66,7 +88,11 @@ export abstract class BaseTransport {
 	protected _rateLimitEnabled: boolean;
 	protected _maxRequestsPerMinute: number;
 	protected _allowedHosts: Set<string>;
-	protected _rateLimitMap: Map<string, { count: number; resetTime: number }> = new Map();
+	/** Clients that may still send in their window, oldest window first. */
+	protected _rateLimitMap: Map<string, RateLimitRecord> = new Map();
+	/** Clients that used up their window. A key is in at most one of the two maps. */
+	protected _rateLimitBlocked: Map<string, RateLimitRecord> = new Map();
+	private _oldestRateLimitKeys: MapIterator<string> | null = null;
 	protected _rateLimitCleanupIntervalId: NodeJS.Timeout | null = null;
 	protected _wasHostExplicitlySet: boolean;
 	/** Shutdown state for graceful shutdown. */
@@ -117,6 +143,9 @@ export abstract class BaseTransport {
 	/**
 	 * Check rate limit for a given IP address.
 	 *
+	 * Looks only at the caller's own entry, so the cost does not grow with the number of clients.
+	 * Expired entries of other clients are left to the cleanup interval.
+	 *
 	 * @param ip - The IP address to check
 	 * @returns true if rate limit exceeded, false otherwise
 	 */
@@ -125,30 +154,62 @@ export abstract class BaseTransport {
 			return false;
 		}
 
+		const key = rateLimitKey(ip);
 		const now = Date.now();
-		this._cleanupExpiredRateLimitEntries(now);
-		const record = this._rateLimitMap.get(ip);
-
-		if (!record || now > record.resetTime) {
-			this._rateLimitMap.set(ip, {
-				count: 1,
-				resetTime: now + RATE_LIMIT_WINDOW_MS,
-			});
-			return false;
-		}
-
-		if (record.count >= this._maxRequestsPerMinute) {
+		const blocked = this._rateLimitBlocked.get(key);
+		if (blocked && now < blocked.resetTime) {
 			return true; // Rate limit exceeded
 		}
 
+		let record = this._rateLimitMap.get(key);
+		if (!record || now >= record.resetTime) {
+			this._rateLimitBlocked.delete(key);
+			this._rateLimitMap.delete(key);
+			if (!this._hasRoomForClient()) {
+				return true;
+			}
+			record = { count: 0, resetTime: now + RATE_LIMIT_WINDOW_MS };
+			this._rateLimitMap.set(key, record);
+		}
+
 		record.count++;
+		if (record.count >= this._maxRequestsPerMinute) {
+			this._rateLimitMap.delete(key);
+			this._rateLimitBlocked.set(key, record);
+		}
 		return false;
 	}
 
-	protected _cleanupExpiredRateLimitEntries(now = Date.now()): void {
-		for (const [ip, record] of this._rateLimitMap.entries()) {
-			if (record.resetTime <= now) {
-				this._rateLimitMap.delete(ip);
+	/**
+	 * Find or make room for one more client.
+	 *
+	 * A full table forgets the client with the oldest window among those under their limit. That
+	 * client starts a new count, which is no new way around the limit: it takes another client name to
+	 * push it out, and every name has a count of its own anyway. Blocked clients are never forgotten
+	 * early, so filling the table frees nobody. While every entry belongs to a blocked client, a new
+	 * client is refused until the cleanup interval removes expired entries.
+	 */
+	private _hasRoomForClient(): boolean {
+		if (this._rateLimitMap.size + this._rateLimitBlocked.size < MAX_RATE_LIMIT_ENTRIES) {
+			return true;
+		}
+		// One iterator stays at the front of the map. A new one would step over every removed entry.
+		this._oldestRateLimitKeys ??= this._rateLimitMap.keys();
+		const oldest = this._oldestRateLimitKeys.next();
+		if (oldest.done) {
+			this._oldestRateLimitKeys = null;
+			return false;
+		}
+		return this._rateLimitMap.delete(oldest.value);
+	}
+
+	protected _cleanupExpiredRateLimitEntries(): void {
+		const now = Date.now();
+		for (const clients of [this._rateLimitMap, this._rateLimitBlocked]) {
+			for (const [key, record] of clients) {
+				if (record.resetTime <= now) {
+					clients.delete(key);
+				}
 			}
 		}
 	}
@@ -161,6 +222,8 @@ export abstract class BaseTransport {
 		this._rateLimitCleanupIntervalId = setInterval(() => {
 			this._cleanupExpiredRateLimitEntries();
 		}, RATE_LIMIT_WINDOW_MS);
+		// A transport that failed to listen must not keep its process alive.
+		this._rateLimitCleanupIntervalId.unref();
 	}
 
 	protected _stopRateLimitCleanup(): void {

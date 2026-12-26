@@ -17,8 +17,10 @@ import {
 	getListeningPort,
 	postJson,
 } from './ProtocolHarness.js';
+import { listenOnEphemeralPort } from './ShutdownContractHarness.js';
 import {
 	activeRequestCount,
+	connectToBusyPort,
 	controlledCallBody,
 	createControlledProtocolServer,
 	createDeferred,
@@ -1027,6 +1029,17 @@ describe.each(LIFECYCLE_CASES)('$name fresh lifecycle repair', (transportCase) =
 			await closeServer(occupiedServer);
 		}
 	});
+
+	it('lets the process exit by itself after connecting to a taken port', async () => {
+		const occupiedServer = createServer();
+		const port = await listenOnEphemeralPort(occupiedServer);
+
+		try {
+			await expect(connectToBusyPort(transportCase.name, port)).resolves.toBe('EADDRINUSE');
+		} finally {
+			await closeServer(occupiedServer);
+		}
+	}, 30_000);
 
 	it('shares a rejecting close callback failure and retries only the failed cache', async () => {
 		const transport = transportCase.create();

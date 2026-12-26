@@ -1,3 +1,4 @@
+import { execFile } from 'node:child_process';
 import {
 	request,
 	Server,
@@ -6,6 +7,8 @@ import {
 	type ServerResponse,
 } from 'node:http';
 import { createConnection } from 'node:net';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { ValibotJsonSchemaAdapter } from '@tmcp/adapter-valibot';
 import { McpServer } from 'tmcp';
 import { vi } from 'vitest';
@@ -389,6 +392,24 @@ export function makeServerNotReady(transport: LifecycleTransport): void {
 	if (!Reflect.set(transport, '_mcpServer', null)) {
 		throw new LifecycleFixtureError('Could not clear MCP server fixture');
 	}
+}
+
+const runFile = promisify(execFile);
+const busyPortScript = fileURLToPath(new URL('./busy-port.fixture.mjs', import.meta.url));
+const sourceHooks = new URL('./typescript-source.hooks.mjs', import.meta.url).href;
+
+/**
+ * Connects a transport to a taken port in its own process and waits until that process ends by
+ * itself. Resolves with the error code of the failed connect, rejects if the process had to be
+ * killed.
+ */
+export async function connectToBusyPort(transportName: string, port: number): Promise<string> {
+	const { stdout } = await runFile(
+		process.execPath,
+		['--import', sourceHooks, busyPortScript, transportName, String(port)],
+		{ timeout: 20_000, killSignal: 'SIGKILL' }
+	);
+	return stdout;
 }
 
 export async function nextEventLoopTurn(): Promise<void> {

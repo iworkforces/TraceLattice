@@ -188,6 +188,102 @@ describe('BaseTransport', () => {
 		});
 	});
 
+	describe('checkRateLimit cost', () => {
+		/** A map that counts every entry a caller looks up, changes, removes or iterates over. */
+		class CountingMap<K, V> extends Map<K, V> {
+			touched = 0;
+
+			override get(key: K): V | undefined {
+				this.touched++;
+				return super.get(key);
+			}
+			override has(key: K): boolean {
+				this.touched++;
+				return super.has(key);
+			}
+			override set(key: K, value: V): this {
+				this.touched++;
+				return super.set(key, value);
+			}
+			override delete(key: K): boolean {
+				this.touched++;
+				return super.delete(key);
+			}
+			override *entries(): MapIterator<[K, V]> {
+				for (const entry of super.entries()) {
+					this.touched++;
+					yield entry;
+				}
+			}
+			override *keys(): MapIterator<K> {
+				for (const [key] of this.entries()) yield key;
+			}
+			override *values(): MapIterator<V> {
+				for (const [, value] of this.entries()) yield value;
+			}
+			override [Symbol.iterator](): MapIterator<[K, V]> {
+				return this.entries();
+			}
+		}
+
+		/** Counts in every map the transport keeps; all of them belong to the rate limiter. */
+		class CountingTransport extends TestableTransport {
+			private readonly _tables: CountingMap<unknown, unknown>[] = [];
+
+			constructor(options: TransportOptions) {
+				super(options);
+				for (const [name, value] of Object.entries(this)) {
+					if (!(value instanceof Map)) continue;
+					const table = new CountingMap();
+					this._tables.push(table);
+					Reflect.set(this, name, table);
+				}
+			}
+
+			/** Entries inspected by one check. */
+			costOf(ip: string): number {
+				for (const table of this._tables) table.touched = 0;
+				this.checkRateLimit(ip);
+				return this._tables.reduce((touched, table) => touched + table.touched, 0);
+			}
+		}
+
+		function costsWithClients(clients: number): Record<string, number> {
+			const counting = new CountingTransport({ maxRequestsPerMinute: 2 });
+			transport = counting;
+			counting.checkRateLimit('blocked');
+			counting.checkRateLimit('blocked');
+			for (let client = 0; client < clients; client++) counting.checkRateLimit(`client-${client}`);
+			return {
+				blocked: counting.costOf('blocked'),
+				known: counting.costOf(`client-${clients - 1}`),
+				unseen: counting.costOf('unseen'),
+				unseenAgain: counting.costOf('unseen-2'),
+			};
+		}
+
+		afterEach(async () => {
+			await transport.stop();
+		});
+
+		it('inspects as many entries with 9,000 stored clients as with 10', () => {
+			useFakeTimers();
+			const few = costsWithClients(10);
+
+			expect(costsWithClients(9_000)).toEqual(few);
+			expect(Math.min(...Object.values(few))).toBeGreaterThan(0);
+			expect(Math.max(...Object.values(few))).toBeLessThanOrEqual(8);
+		});
+
+		it('inspects a constant number of entries while the table is full', () => {
+			useFakeTimers();
+			const full = costsWithClients(10_000);
+
+			expect(costsWithClients(30_000)).toEqual(full);
+			expect(Math.max(...Object.values(full))).toBeLessThanOrEqual(8);
+		});
+	});
+
 	describe('validateHostHeader', () => {
 		it('should return true when no host header is present', () => {
 			transport = new TestableTransport();
