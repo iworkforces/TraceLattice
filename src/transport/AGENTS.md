@@ -27,6 +27,8 @@ transport/
 
 Shared GET: `/health`, `/ready`, `/metrics`.
 
+`HttpTransport` labels `http_transport_requests_total` (`transport`, `method`, `path`) and `http_transport_request_duration_seconds` (`transport`, `path`) through `_requestLabels`, before the Host check, so refused requests count too. `path` is `/health`, `/ready`, `/metrics` or the configured endpoint path, each without its query string, and `other` for every other path. `method` is `GET`, `POST`, `OPTIONS` or `other`. Never put a raw URL or method into a label: clients choose them, and every new value is a series that stays for the life of the process. `StreamableHttpTransport` metrics have no request labels.
+
 `StreamableHttpTransport` order: metrics → Host check → shutdown 503 → **`/health` + `/ready`** → rate limit → CORS → `/metrics` → `/mcp`. Probes sit ahead of the limiter so orchestrator polling neither spends nor is rejected by the client budget; they still get CORS validation and headers. The library `HttpTransport` order is unchanged (probes stay behind its limiter).
 
 ## SHARED BASE

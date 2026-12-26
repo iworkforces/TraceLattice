@@ -40,6 +40,10 @@ import {
 	type PreDispatchLease,
 } from './HttpRequestLifecycle.js';
 
+/** Label value for every path and every method this transport does not serve. */
+const OTHER_LABEL = 'other';
+const HANDLED_METHODS: ReadonlySet<string> = new Set(['GET', 'POST', 'OPTIONS']);
+
 export interface HttpTransportOptions extends TransportOptions {
 	/**
 	 * Path for messages endpoint
@@ -111,6 +115,7 @@ export class HttpTransport extends BaseTransport implements ITransport {
 	private _requestCount: number = 0;
 	private _activeRequests: number = 0;
 	private _path: string;
+	private readonly _knownPaths: ReadonlySet<string>;
 	private _metrics?: IMetrics;
 	private _metricsProvider: (() => string) | null;
 	private readonly _lifecycleFailureReporter: LifecycleFailureReporter;
@@ -125,6 +130,7 @@ export class HttpTransport extends BaseTransport implements ITransport {
 		this._bodySizeLimitEnabled = options.enableBodySizeLimit ?? true;
 		this._maxBodySize = options.maxBodySize ?? 10 * 1024 * 1024;
 		this._path = options.path ?? '/messages';
+		this._knownPaths = new Set(['/health', '/ready', '/metrics', this._path]);
 		this._metrics = options.metrics;
 		this._metricsProvider = options.metricsProvider ?? null;
 		this._lifecycleFailureReporter = new LifecycleFailureReporter((error) => {
@@ -199,6 +205,21 @@ export class HttpTransport extends BaseTransport implements ITransport {
 		);
 	}
 
+	/**
+	 * Map a request to its metric labels.
+	 *
+	 * Clients choose the URL and the method, so only values this transport serves become labels. All
+	 * others share one value, and the number of series depends on the endpoints alone.
+	 */
+	private _requestLabels(req: IncomingMessage): { readonly method: string; readonly path: string } {
+		const method = req.method ?? '';
+		const path = req.url?.split('?', 1)[0] ?? '';
+		return {
+			method: HANDLED_METHODS.has(method) ? method : OTHER_LABEL,
+			path: this._knownPaths.has(path) ? path : OTHER_LABEL,
+		};
+	}
+
 	private _parseJsonRpcRequest(
 		body: string,
 		responseFinalizer: ResponseFinalizer
@@ -221,13 +242,12 @@ export class HttpTransport extends BaseTransport implements ITransport {
 	 */
 	private async _handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
 		const startTime = Date.now();
-		const requestPath = req.url || '/';
-		const requestMethod = req.method || 'GET';
+		const { method, path } = this._requestLabels(req);
 		this._metrics?.counter('http_requests_total', 1, {}, 'Total HTTP transport requests');
 		this._metrics?.counter(
 			'http_transport_requests_total',
 			1,
-			{ transport: 'http', method: requestMethod, path: requestPath },
+			{ transport: 'http', method, path },
 			'Total HTTP requests by transport'
 		);
 		res.once('finish', () => {
@@ -235,7 +255,7 @@ export class HttpTransport extends BaseTransport implements ITransport {
 			this._metrics?.histogram('http_request_duration_seconds', durationSeconds, {});
 			this._metrics?.histogram('http_transport_request_duration_seconds', durationSeconds, {
 				transport: 'http',
-				path: requestPath,
+				path,
 			});
 		});
 

@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { request } from 'node:http';
 import { McpServer } from 'tmcp';
 import { ValibotJsonSchemaAdapter } from '@tmcp/adapter-valibot';
+import { Metrics } from '../metrics/metrics.impl.js';
 import { HttpTransport } from '../transport/HttpTransport.js';
 import { getListeningPort } from './integration/ProtocolHarness.js';
 
@@ -574,5 +575,82 @@ describe('HttpTransport coverage: host header validation', () => {
 		});
 		expect(response.statusCode).toBe(403);
 		expect(response.body).toContain('Forbidden');
+	});
+});
+
+describe('HttpTransport coverage: request metric labels', () => {
+	let transport: HttpTransport;
+	let metrics: Metrics;
+
+	beforeEach(() => {
+		metrics = new Metrics();
+	});
+
+	afterEach(async () => {
+		await transport.stop();
+	});
+
+	/** The counter and the histogram count of every label set, without the histogram buckets. */
+	function requestSeries(): string[] {
+		return metrics
+			.export()
+			.split('\n')
+			.filter((line) =>
+				/^http_transport_(requests_total|request_duration_seconds_count)\{/.test(line)
+			);
+	}
+
+	it('reports a custom endpoint path under its own name', async () => {
+		transport = new HttpTransport({ port: 0, host: '127.0.0.1', path: '/rpc/v1', metrics });
+		const port = await connectTransport(transport, {} as McpServer);
+
+		await httpRequest({ port, path: '/rpc/v1' });
+		await httpRequest({ port, path: '/rpc/v1?client=7' });
+		// The default path is an unknown one here.
+		await httpRequest({ port, path: '/messages' });
+
+		expect(requestSeries()).toEqual([
+			'http_transport_requests_total{transport="http",method="POST",path="/rpc/v1"} 2',
+			'http_transport_requests_total{transport="http",method="POST",path="other"} 1',
+			'http_transport_request_duration_seconds_count{transport="http",path="/rpc/v1"} 2',
+			'http_transport_request_duration_seconds_count{transport="http",path="other"} 1',
+		]);
+	});
+
+	it.each([
+		{
+			name: 'the host check',
+			status: 403,
+			options: { allowedHosts: ['allowed.com'] },
+			prepare: async () => undefined,
+		},
+		{
+			name: 'the rate limit',
+			status: 429,
+			options: { maxRequestsPerMinute: 1 },
+			prepare: async (port: number) => {
+				await httpRequest({ port, method: 'GET', path: '/ready' });
+			},
+		},
+		{
+			name: 'shutdown',
+			status: 503,
+			options: {},
+			prepare: async () => {
+				Reflect.set(transport, '_isShuttingDown', true);
+			},
+		},
+	])('counts a request refused by $name once under the shared path', async (refusal) => {
+		transport = new HttpTransport({ port: 0, host: '127.0.0.1', metrics, ...refusal.options });
+		const port = await connectTransport(transport, {} as McpServer);
+		await refusal.prepare(port);
+
+		const response = await httpRequest({ port, method: 'GET', path: '/admin?id=42' });
+
+		expect(response.statusCode).toBe(refusal.status);
+		expect(requestSeries().filter((line) => line.includes('path="other"'))).toEqual([
+			'http_transport_requests_total{transport="http",method="GET",path="other"} 1',
+			'http_transport_request_duration_seconds_count{transport="http",path="other"} 1',
+		]);
 	});
 });

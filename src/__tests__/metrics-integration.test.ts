@@ -285,6 +285,56 @@ describe('Metrics Integration', () => {
 		}
 	});
 
+	it('keeps a fixed number of HTTP series however many addresses clients request', async () => {
+		const SCANNED_ADDRESSES = 3_000;
+		const metrics = createMetrics();
+		const transport = new HttpTransport({
+			port: 0,
+			host: '127.0.0.1',
+			enableRateLimit: false,
+			metrics,
+		});
+		const httpSamples = (): string[] =>
+			metrics
+				.export()
+				.split('\n')
+				.filter((line) => line.startsWith('sequentialthinking_http_transport_request'));
+		const httpSeries = (): string[] =>
+			httpSamples().map((line) => line.slice(0, line.lastIndexOf(' ')));
+
+		try {
+			await transport.connect(createMockMcpServer());
+			const port = getListeningPort(transport);
+			for (const path of ['/health', '/ready', '/metrics', '/messages', '/unknown']) {
+				for (const method of ['GET', 'POST', 'OPTIONS', 'DELETE']) {
+					await httpRequest({ port, method, path });
+				}
+			}
+			const seriesBefore = httpSeries();
+			const countedAsOther =
+				'sequentialthinking_http_transport_requests_total{transport="http",method="other",path="other"}';
+
+			const unusualMethods = ['PUT', 'PATCH', 'DELETE', 'PROPFIND', 'MKCOL', 'SEARCH'];
+			const scan = async (address: number): Promise<void> => {
+				await httpRequest({
+					port,
+					method: unusualMethods[address % unusualMethods.length],
+					path: `/scan/${address}/index.php?probe=${address}`,
+				});
+				await httpRequest({ port, method: 'GET', path: `/health?probe=${address}` });
+			};
+			for (let start = 0; start < SCANNED_ADDRESSES; start += 50) {
+				await Promise.all(Array.from({ length: 50 }, (_, offset) => scan(start + offset)));
+			}
+
+			expect(httpSeries().length).toBe(seriesBefore.length);
+			expect(httpSeries()).toEqual(seriesBefore);
+			expect(httpSamples()).toContain(`${countedAsOther} ${SCANNED_ADDRESSES + 1}`);
+		} finally {
+			await transport.stop();
+		}
+	});
+
 	it('records persistence operation durations', async () => {
 		const metrics = createMetrics();
 		const dataDir = await mkdtemp(join(tmpdir(), 'trace-lattice-metrics-'));
