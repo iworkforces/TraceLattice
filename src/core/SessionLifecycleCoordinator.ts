@@ -124,12 +124,17 @@ export class SessionLifecycleCoordinator {
 		return this._maintenanceOwners > 0;
 	}
 
+	/** @returns How many sessions have a lifecycle record; open idle sessions have none. */
+	public get trackedSessionCount(): number {
+		return this._sessions.size;
+	}
+
 	/** @returns The current phase for a session, defaulting to `open`. */
 	public phaseFor(sessionId: SessionId): SessionLifecyclePhase {
 		return this._sessions.get(sessionId)?.phase ?? 'open';
 	}
 
-	/** @returns Sessions currently in `phase`, in the order the coordinator first tracked them. */
+	/** @returns Sessions currently in `phase`, in the order their records were created. */
 	public sessionsInPhase(phase: SessionLifecyclePhase): SessionId[] {
 		const sessionIds: SessionId[] = [];
 		for (const [sessionId, state] of this._sessions) {
@@ -153,7 +158,7 @@ export class SessionLifecycleCoordinator {
 	public runOperation<T>(sessionId: SessionId, operation: () => Promise<T>): Promise<T> {
 		const admissionError = this._admissionError(sessionId);
 		if (admissionError !== undefined) return Promise.reject(admissionError);
-		this._admit(sessionId);
+		const state = this._admit(sessionId);
 		const context: LifecycleContext = { kind: 'operation', sessionId };
 		this._liveContexts.add(context);
 		return this._context.run(context, async () => {
@@ -161,7 +166,7 @@ export class SessionLifecycleCoordinator {
 				return await operation();
 			} finally {
 				this._liveContexts.delete(context);
-				this._release(sessionId);
+				this._release(sessionId, state);
 			}
 		});
 	}
@@ -176,11 +181,11 @@ export class SessionLifecycleCoordinator {
 		if (this._contextOwnsSession(sessionId)) return mutation();
 		const admissionError = this._admissionError(sessionId);
 		if (admissionError !== undefined) throw admissionError;
-		this._admit(sessionId);
+		const state = this._admit(sessionId);
 		try {
 			return this._context.run({ kind: 'operation', sessionId }, mutation);
 		} finally {
-			this._release(sessionId);
+			this._release(sessionId, state);
 		}
 	}
 
@@ -299,15 +304,15 @@ export class SessionLifecycleCoordinator {
 				)
 			);
 		}
-		const state = this._state(sessionId);
-		const retrying = allowFailedRetry && exclusive.retryFrom.some((phase) => phase === state.phase);
+		const phase = this.phaseFor(sessionId);
+		const retrying = allowFailedRetry && exclusive.retryFrom.some((failed) => failed === phase);
 		if (this._globalPhase !== 'open') {
 			return Promise.reject(new SessionLifecycleClosedError(sessionId, this._globalPhase));
 		}
-		if (state.phase !== 'open' && !retrying) {
-			return Promise.reject(new SessionLifecycleClosedError(sessionId, state.phase));
+		if (phase !== 'open' && !retrying) {
+			return Promise.reject(new SessionLifecycleClosedError(sessionId, phase));
 		}
-		state.phase = exclusive.active;
+		this._state(sessionId).phase = exclusive.active;
 		this._maintenanceOwners += 1;
 		const exclusiveContext: SessionExclusiveContext = { kind: 'session_exclusive', sessionId };
 		this._liveContexts.add(exclusiveContext);
@@ -457,25 +462,33 @@ export class SessionLifecycleCoordinator {
 		return phase === 'open' ? undefined : new SessionLifecycleClosedError(sessionId, phase);
 	}
 
-	private _admit(sessionId: SessionId): void {
-		this._state(sessionId).activeOperations += 1;
+	/** @returns The record the matching {@link _release} must be given. */
+	private _admit(sessionId: SessionId): SessionState {
+		const state = this._state(sessionId);
+		state.activeOperations += 1;
 		this._activeOperations += 1;
+		return state;
 	}
 
-	private _release(sessionId: SessionId): void {
-		const state = this._state(sessionId);
+	/**
+	 * Ends one admitted operation on the record it was admitted to. The last release wakes the
+	 * session's waiters, or drops the record when the session is open: a missing record means
+	 * open and idle. A record that a reset or an eviction already replaced is left alone.
+	 */
+	private _release(sessionId: SessionId, state: SessionState): void {
 		state.activeOperations -= 1;
 		this._activeOperations -= 1;
-		if (state.activeOperations === 0) {
+		if (state.activeOperations === 0 && this._sessions.get(sessionId) === state) {
 			const waiters = this._sessionIdleWaiters.get(sessionId);
 			this._sessionIdleWaiters.delete(sessionId);
+			if (waiters === undefined && state.phase === 'open') this._sessions.delete(sessionId);
 			for (const resolve of waiters ?? []) resolve();
 		}
 		this._notifyGlobalIdle();
 	}
 
 	private _waitSessionIdle(sessionId: SessionId): Promise<void> {
-		if (this._state(sessionId).activeOperations === 0) return Promise.resolve();
+		if ((this._sessions.get(sessionId)?.activeOperations ?? 0) === 0) return Promise.resolve();
 		const result = Promise.withResolvers<void>();
 		const waiters = this._sessionIdleWaiters.get(sessionId) ?? new Set<() => void>();
 		waiters.add(result.resolve);
