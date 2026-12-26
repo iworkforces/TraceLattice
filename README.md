@@ -246,7 +246,8 @@ or `TRACELATTICE_PERSISTENCE_WRITE_TIMEOUT` overrides.
 `clearAll` call of a session or global reset, and, during `stop()`, for the `close()` of a server-owned
 backend. A write still pending at the deadline fails with `PERSISTENCE_WRITE_TIMEOUT` and is reported
 once through `persistenceError`; it is kept as a failed write unless a newer snapshot of the same
-branch, edges or summaries already replaced it, and the drain that sent it rejects either way. A timer
+branch, edges or summaries first replaced it during that call, and the drain that sent it rejects
+either way. A timer
 retry of that failed write that times out again is logged but not reported again. A reset whose clear
 misses the deadline fails with `PERSISTENCE_WRITE_TIMEOUT` through the failed-reset path and leaves
 live state in place.

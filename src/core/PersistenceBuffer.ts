@@ -152,7 +152,7 @@ type ActiveDrain = {
 	backgroundObserved: boolean;
 	retainedNewFailure: boolean;
 	stalledWrite: PersistenceWriteTimeoutError | null;
-	/** Whether the stalled write is retained as failed; `false` when a newer version replaced it. */
+	/** Whether its failure is retained; `false` when a newer version replaced it during a call. */
 	stalledWriteRetained: boolean;
 	/** Oldest stall of the closed gate that stopped this generation before its work ran out. */
 	gateError: PersistenceWriteTimeoutError | null;
@@ -913,8 +913,8 @@ export class PersistenceBuffer {
 		this._writer
 			.write(work)
 			.then((result) => {
-				this._forgetRetryWait(work.sessionId);
 				this._acknowledge(generation, work, result);
+				this._forgetRetryWait(work.sessionId);
 				this._finishWrite(generation, work);
 			})
 			.catch((reason: unknown) => {
@@ -934,7 +934,7 @@ export class PersistenceBuffer {
 	/** Frees the backend slot for other sessions while `work` waits for its next attempt. */
 	private _beginRetryWait(work: PersistenceWork, delay: Promise<void>): Promise<void> {
 		const resumed = this._retryWaits.begin(work, delay, () => this._wakeDrain());
-		this._queue.beginRetryWait(work.sessionId);
+		this._queue.beginRetryWait(work);
 		this._endRefusedRetryWaits();
 		if (this._activeDrain !== null) this._releaseSlot(this._activeDrain, work);
 		return resumed;
@@ -1040,7 +1040,9 @@ export class PersistenceBuffer {
 	 */
 	private _retryAdmitted({ sessionId }: PersistenceWork): PersistenceRetryAdmission {
 		if (this._retryWaits.isEnded(sessionId) || this._refusesRetry(sessionId)) return false;
-		return this._writeGate.clearInFlight ? this._writeGate.clearsSettled() : true;
+		if (this._writeGate.clearInFlight) return this._writeGate.clearsSettled();
+		this._queue.resumeRetry(sessionId);
+		return true;
 	}
 
 	/**

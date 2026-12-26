@@ -569,6 +569,49 @@ describe('PersistenceBuffer write deadline gate', () => {
 		expect(harness.warn).toHaveBeenCalledTimes(1);
 	});
 
+	it('gives a write that times out after its retry wait to the snapshot that came in that wait', async () => {
+		// Given: v1 is refused, and v2 arrives before the second attempt
+		const harness = createHarness();
+		const { buffer, persistence, events, warn, error } = harness;
+		const saveEdges = vi.spyOn(persistence, 'saveEdges');
+		const refuseOnce = (): void => void saveEdges.mockRejectedValueOnce(new Error('refused'));
+		persistence.holdWrites = true;
+		buffer.startFlushTimer();
+		refuseOnce();
+		buffer.bufferEdges(A, [edge(A, 'v1')]);
+		await advanceTimeAsync(FLUSH_MS + 50);
+		buffer.bufferEdges(A, [edge(A, 'v2')]);
+
+		// When: the second attempt outlives its deadline and succeeds later
+		await advanceTimeAsync(50 + TIMEOUT_MS);
+		const whileStalled = buffer.sessionEvictionState(A);
+		persistence.releaseHeldCall();
+		await advanceTimeAsync(0);
+
+		// Then: v2 keeps the failure, which was reported once
+		expect(whileStalled).toBe('failed');
+		expect(buffer.sessionEvictionState(A)).toBe('failed');
+		expect(events).toMatchObject([
+			{ failures: [{ version: 2, attempts: 2, cause: { code: 'PERSISTENCE_WRITE_TIMEOUT' } }] },
+		]);
+		expect(warn).toHaveBeenCalledTimes(1);
+
+		// When: the background retry of v2 goes the same way and is replaced as well
+		refuseOnce();
+		await advanceTimeAsync(4 * FLUSH_MS - (FLUSH_MS + 100 + TIMEOUT_MS) + 50);
+		buffer.bufferEdges(A, [edge(A, 'v3')]);
+		await advanceTimeAsync(50 + TIMEOUT_MS);
+
+		// Then: it is the same failure, so only the warning is repeated
+		expect(saveEdges.mock.calls.map(([, edges]) => edges[0]?.id)).toEqual(
+			['v1', 'v1', 'v2', 'v2'].map((suffix) => `edge-${suffix}`)
+		);
+		expect(buffer.sessionEvictionState(A)).toBe('failed');
+		expect(warn).toHaveBeenCalledTimes(2);
+		expect(events).toHaveLength(1);
+		expect(error).not.toHaveBeenCalled();
+	});
+
 	it('waits on a stalled write without a gate when no deadline is configured', async () => {
 		// Given
 		const harness = createHarness({ writeTimeout: undefined });

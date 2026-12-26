@@ -87,6 +87,15 @@ type SessionEntries = {
 	hold: QueueEntry | undefined;
 };
 
+/** A write that failed an attempt and is not finished. It holds its whole session. */
+type RetryingWrite = {
+	readonly work: PersistenceWork;
+	/** Between two attempts; `false` while the next attempt runs. */
+	waiting: boolean;
+	/** Whether the newest snapshot at its coordinate takes over what becomes of the write. */
+	handsOver: boolean;
+};
+
 type Acceptance = {
 	readonly token: PersistenceWorkToken;
 	readonly sequence: number;
@@ -115,7 +124,9 @@ function snapshotCoordinate(work: PersistenceWork): string | undefined {
  * of every kind, until that write succeeds or the session is discarded. While a write waits for
  * its next attempt, {@link beginRetryWait} holds every entry of its session, of every kind.
  * A snapshot that replaces a failed one takes over the failure, its count and the next retry time,
- * unless the failed one is in flight again: then it starts like a write that never failed.
+ * unless a backend call for the failed one is running: then it starts like a write that never failed.
+ * One that arrives during a retry wait also takes over the outcome of the waiting write: a terminal
+ * failure moves to the newest snapshot, and a success leaves that one without failure state.
  *
  * Entries are indexed by token and by session, so a question about one session reads only that
  * session's entries. For a selection across sessions, `_ready` lists by accepted order the oldest
@@ -144,8 +155,8 @@ export class PersistenceWorkQueue {
 	private readonly _passedOver = new Set<QueueEntry>();
 	/** Whether `_selection` already moved every retained failure to `_ready`. */
 	private _backoffWaived = false;
-	/** Sessions with a write between two attempts: none of their entries may be selected. */
-	private readonly _retryWaiting = new Set<SessionId>();
+	/** Unfinished write per session after its first failed attempt: no other entry may be selected. */
+	private readonly _retrying = new Map<SessionId, RetryingWrite>();
 	private _pendingThoughts = 0;
 	/** Entries with a retained terminal failure by `failedToken`. */
 	private readonly _retainedFailures = new Map<PersistenceWorkToken, QueueEntry>();
@@ -412,26 +423,41 @@ export class PersistenceWorkQueue {
 	 * Holds a whole session while one of its writes is between two attempts. The hold outlives the
 	 * entry of a snapshot that is replaced meanwhile, so the replacement waits as well.
 	 */
-	public beginRetryWait(sessionId: SessionId): void {
-		this._retryWaiting.add(sessionId);
+	public beginRetryWait(work: PersistenceWork): void {
+		const retrying = this._retrying.get(work.sessionId);
+		if (retrying !== undefined) retrying.waiting = true;
+		else this._retrying.set(work.sessionId, { work, waiting: true, handsOver: false });
 	}
 
-	/** Offers the session's entries again once that write is finished. */
+	/** Ends the wait in the step that starts the next attempt; the session stays held. */
+	public resumeRetry(sessionId: SessionId): void {
+		const retrying = this._retrying.get(sessionId);
+		if (retrying !== undefined) retrying.waiting = false;
+	}
+
+	/**
+	 * Offers the session's entries again once that write is finished. Acknowledge its result first:
+	 * afterwards a snapshot that replaced it no longer takes the result over.
+	 */
 	public endRetryWait(sessionId: SessionId): void {
 		const session = this._sessions.get(sessionId);
-		if (!this._retryWaiting.delete(sessionId) || session === undefined) return;
+		if (!this._retrying.delete(sessionId) || session === undefined) return;
 		for (const entry of session.failed) this._list(entry, 'ready');
 		this._listOldestFresh(session);
 	}
 
 	/**
-	 * Acknowledges successful persistence using exact token/version CAS semantics.
+	 * Acknowledges successful persistence using exact token/version CAS semantics. A snapshot that
+	 * took over from `work` stays queued and drops the failure it carries.
 	 *
 	 * @param work - Previously selected work handle.
 	 */
 	public acknowledgeSuccess(work: PersistenceWork): void {
 		const entry = this._currentEntry(work);
-		if (entry === undefined) return;
+		if (entry === undefined) {
+			this._forgetFailure(this._successorOf(work));
+			return;
+		}
 		this._remove(entry);
 		switch (work.kind) {
 			case 'thought':
@@ -458,8 +484,8 @@ export class PersistenceWorkQueue {
 	}
 
 	/**
-	 * Attaches a terminal failure only when both work and failure still match current work,
-	 * and schedules its next background retry.
+	 * Attaches a terminal failure only when both work and failure still match current work or a
+	 * snapshot took over from it, and schedules the next background retry.
 	 *
 	 * @param work - Previously selected work handle.
 	 * @param failure - Terminal backend failure attributed to that handle.
@@ -468,26 +494,32 @@ export class PersistenceWorkQueue {
 	 */
 	public acknowledgeFailure(work: PersistenceWork, failure: PersistenceWorkFailure): boolean {
 		if (!this._matchesFailure(work, failure)) return false;
-		const entry = this._currentEntry(work);
+		const entry = this._currentEntry(work) ?? this._successorOf(work);
 		const session = this._sessions.get(work.sessionId);
 		if (entry === undefined || session === undefined) return false;
 		const count = (entry.retained?.count ?? 0) + 1;
 		const retryAfter = this._retrySchedule.now() + this._retrySchedule.backoffAfter(count);
 		entry.inFlight = false;
 		session.fresh.delete(entry);
-		this._retain(entry, session, { failure, count, retryAfter, failedToken: work.token });
+		this._retain(entry, session, {
+			failure: createWorkFailure(entry.work, failure.attempts, failure.cause),
+			count,
+			retryAfter,
+			failedToken: work.token,
+		});
 		if (isThoughtWork(work) && !this._isHeld(entry, session)) session.hold = entry;
 		this._passedOver.delete(entry);
-		this._list(entry, this._selection.has(work.token) ? 'backoff' : 'ready');
+		this._list(entry, this._selection.has(entry.work.token) ? 'backoff' : 'ready');
 		this._listOldestFresh(session);
 		return count === 1;
 	}
 	/**
 	 * @param work - Previously selected work handle.
-	 * @returns Whether `work` is still current and holds a retained terminal failure.
+	 * @returns Whether a terminal failure is retained for `work`, by its own entry or, until
+	 * {@link endRetryWait}, by the snapshot that takes over from it.
 	 */
 	public isRetainedFailure(work: PersistenceWork): boolean {
-		return this._currentEntry(work)?.retained !== undefined;
+		return (this._currentEntry(work) ?? this._successorOf(work))?.retained !== undefined;
 	}
 
 	/**
@@ -653,7 +685,7 @@ export class PersistenceWorkQueue {
 
 	/**
 	 * Queues accepted work behind everything else, in place of an older snapshot it replaces. A
-	 * failure retained for that snapshot moves to the new entry, unless the snapshot is in flight.
+	 * failure retained for that snapshot moves to the new entry, unless its backend call is running.
 	 */
 	private _insert(work: PersistenceWork, acceptedSequence: number): void {
 		const entry: QueueEntry = { acceptedSequence, work };
@@ -667,6 +699,7 @@ export class PersistenceWorkQueue {
 		this._sessions.set(work.sessionId, session);
 		const coordinate = snapshotCoordinate(work);
 		const replaced = coordinate === undefined ? undefined : session.snapshots.get(coordinate);
+		const waits = replaced !== undefined && this._handOver(replaced.work);
 		if (replaced !== undefined) this._detach(replaced, session);
 		if (coordinate === undefined) {
 			session.pendingThoughts += 1;
@@ -675,7 +708,7 @@ export class PersistenceWorkQueue {
 			session.snapshots.set(coordinate, entry);
 		}
 		this._entries.set(work.token, entry);
-		if (replaced?.retained === undefined || replaced.inFlight === true) {
+		if (replaced?.retained === undefined || (replaced.inFlight === true && !waits)) {
 			session.fresh.add(entry);
 		} else {
 			const { attempts, cause } = replaced.retained.failure;
@@ -683,6 +716,49 @@ export class PersistenceWorkQueue {
 			this._retain(entry, session, { ...replaced.retained, failure });
 			this._list(entry, 'ready');
 		}
+		this._listOldestFresh(session);
+	}
+
+	/**
+	 * Called for a snapshot that is being replaced. If it, or an older one at its coordinate, waits
+	 * for its next attempt, the newest snapshot takes over what becomes of that write.
+	 *
+	 * @returns Whether such a write waits.
+	 */
+	private _handOver(replaced: PersistenceWork): boolean {
+		const retrying = this._retrying.get(replaced.sessionId);
+		if (
+			retrying?.waiting !== true ||
+			snapshotCoordinate(retrying.work) !== snapshotCoordinate(replaced)
+		) {
+			return false;
+		}
+		retrying.handsOver = true;
+		return true;
+	}
+
+	/** @returns The newest snapshot, if it takes over what becomes of the unfinished `work`. */
+	private _successorOf(work: PersistenceWork): QueueEntry | undefined {
+		const retrying = this._retrying.get(work.sessionId);
+		const coordinate = snapshotCoordinate(work);
+		if (!retrying?.handsOver || retrying.work.token !== work.token || coordinate === undefined) {
+			return undefined;
+		}
+		return this._sessions.get(work.sessionId)?.snapshots.get(coordinate);
+	}
+
+	/** Puts a failed entry back among those that never failed, at its place in the accepted order. */
+	private _forgetFailure(entry: QueueEntry | undefined): void {
+		const session = entry && this._sessions.get(entry.work.sessionId);
+		if (entry?.retained === undefined || session === undefined) return;
+		this._retainedFailures.delete(entry.retained.failedToken);
+		entry.retained = undefined;
+		session.failed.delete(entry);
+		const later = [...session.fresh].filter(
+			({ acceptedSequence }) => acceptedSequence > entry.acceptedSequence
+		);
+		for (const next of later) session.fresh.delete(next);
+		for (const next of [entry, ...later]) session.fresh.add(next);
 		this._listOldestFresh(session);
 	}
 
@@ -813,7 +889,7 @@ export class PersistenceWorkQueue {
 		now: number
 	): QueueEntry | undefined {
 		const session = this._sessions.get(sessionId);
-		if (session === undefined || this._retryWaiting.has(sessionId)) return undefined;
+		if (session === undefined || this._retrying.has(sessionId)) return undefined;
 		let oldest: QueueEntry | undefined;
 		for (const entry of session.fresh) {
 			if (this._isHeld(entry, session)) break;
@@ -861,7 +937,7 @@ export class PersistenceWorkQueue {
 				this._passOverReady();
 				continue;
 			}
-			const held = this._retryWaiting.has(entry.work.sessionId) || this._isHeld(entry, session);
+			const held = this._retrying.has(entry.work.sessionId) || this._isHeld(entry, session);
 			if (!held && this._modeAllows(mode, entry, now)) return entry;
 			this._unlistFront(this._ready);
 			if (!held) this._list(entry, 'backoff');
