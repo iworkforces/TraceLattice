@@ -312,7 +312,7 @@ export class StructuredLogger {
 	private dropReport(dropped: number): string {
 		return this.format({
 			level: this._level === 'error' ? 'error' : 'warn',
-			message: 'Log lines were dropped because stderr was not read',
+			message: 'Log lines were dropped because they did not fit in the stderr buffer',
 			timestamp: new Date().toISOString(),
 			context: this._context,
 			meta: { dropped },

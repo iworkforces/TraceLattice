@@ -646,7 +646,7 @@ describe('a stderr that nobody reads', () => {
 
 		expect(lines.map(({ message }) => message)).toEqual([
 			...Array.from({ length: kept }, (_, index) => `line ${index}`),
-			'Log lines were dropped because stderr was not read',
+			'Log lines were dropped because they did not fit in the stderr buffer',
 			'after the gap',
 		]);
 		expect(lines[kept]).toMatchObject({ level: 'warn', meta: { dropped: 3000 - kept } });
@@ -690,7 +690,7 @@ describe('a stderr that nobody reads', () => {
 		logger.info('next');
 
 		expect(messagesOf(readEverything())).toEqual([
-			'Log lines were dropped because stderr was not read',
+			'Log lines were dropped because they did not fit in the stderr buffer',
 			'next',
 		]);
 	});
@@ -701,7 +701,7 @@ describe('a stderr that nobody reads', () => {
 
 		expect(readEverything()).toEqual([
 			expect.stringMatching(
-				/^\[\S+\] \[ERROR\] \[Quiet\] Log lines were dropped because stderr was not read \{"dropped":1\}\n$/
+				/^\[\S+\] \[ERROR\] \[Quiet\] Log lines were dropped because they did not fit in the stderr buffer \{"dropped":1\}\n$/
 			),
 		]);
 	});

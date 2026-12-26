@@ -158,7 +158,7 @@ if (config.features?.dagEdges) {
     const request = JSON.parse(line);
     if (request.method === 'notifications/initialized') return;
     let result;
-    if (request.method === 'ping') console.error('Log lines were dropped because stderr was not read');
+    if (request.method === 'ping') console.error('Log lines were dropped because they did not fit in the stderr buffer');
     if (request.method === 'initialize') result = initializeResult;
     else if (request.method === 'tools/list') result = { tools: [{ name: 'sequentialthinking_tools' }] };
     else {

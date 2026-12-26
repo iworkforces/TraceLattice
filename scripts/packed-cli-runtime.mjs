@@ -34,7 +34,7 @@ const STDERR_FAILED = 'PACKED_STDERR_FAILED';
 const UNREAD_CALLS = 3000;
 const UNREAD_CALLS_PER_SESSION = 100;
 const UNREAD_THOUGHT = 'Verify the installed CLI while nobody reads its log. '.repeat(80);
-const DROP_NOTICE = 'Log lines were dropped because stderr was not read';
+const DROP_NOTICE = 'Log lines were dropped because they did not fit in the stderr buffer';
 const LONG_ERROR_LENGTH = 400_000;
 const DRAIN_FAILED = 'PACKED_DRAIN_FAILED';
 // Longer than any check runs, so only the shutdown can write the thought.

@@ -118,8 +118,9 @@ log as sensitive.
 
 Log lines go to stderr, and the server never waits for a reader of it. While stderr is not read, the
 process keeps up to 1 MiB of lines and drops later ones, so lines can be missing; once stderr is read
-again, one line reports how many were dropped. Before it exits, the CLI gives a reader up to two
-seconds, and never longer than the shutdown deadline, to take the lines that are left.
+again, one line reports how many were dropped. A single line above 1 MiB is always dropped and counted.
+Before it exits, the CLI gives a reader up to two seconds to take the lines that are left. If it has a
+failure to report, it waits as long again for that report. Both waits end with the shutdown deadline.
 
 Supported environment variables override values from configuration files. The defaults below describe
 `ServerConfig` when no file or environment override is present; `.example.env` contains explicit example
