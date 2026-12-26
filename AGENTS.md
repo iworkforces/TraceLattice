@@ -65,7 +65,7 @@ Refs = production `.ts` files containing the identifier (tests excluded). LSP is
 | `PersistenceBuffer`                 | class  | `src/core/PersistenceBuffer.ts`            | 4    | Barriers (~1297L). Queue is `PersistenceWorkQueue` (~953L)                 |
 | `SessionLifecycleCoordinator`       | class  | `src/core/SessionLifecycleCoordinator.ts`  | 6    | Admission + exclusive reset/evict                                          |
 | `createPersistenceBackend`          | fn     | `src/persistence/PersistenceFactory.ts`    | 3    | file / sqlite / memory, or `null` when disabled                            |
-| `StreamableHttpTransport`           | class  | `src/transport/StreamableHttpTransport.ts` | 6    | Production HTTP MCP path (~917L); not a lib export                         |
+| `StreamableHttpTransport`           | class  | `src/transport/StreamableHttpTransport.ts` | 6    | Production HTTP MCP path (~915L); not a lib export                         |
 
 ## CONVENTIONS
 
@@ -106,7 +106,7 @@ Refs = production `.ts` files containing the identifier (tests excluded). LSP is
 - Layers: types → crosscutting → config → core → domain → infrastructure → di → app → cli. `contracts/` and `utils.ts` are unlayered.
 - `ConnectionPool` is off CLI/DI. `HttpTransport` is a **library export**; CLI never selects it. `cluster/` does not exist (still a sentrux boundary).
 - `maxHistorySize` default and cap are **10000**. Persistence buffer size, flush interval, retries, and write timeout are file-only (no `TRACELATTICE_*` override).
-- Large files: `HistoryManager` 1092, `ThoughtProcessor` 920, `StreamableHttpTransport` 917, `lib` 1089, `schema` 802, `errors` 886, `PersistenceBuffer` 1297, `ConnectionPool` 633, `PersistenceWorkQueue` 953.
+- Large files: `HistoryManager` 1092, `ThoughtProcessor` 920, `StreamableHttpTransport` 915, `lib` 1089, `schema` 802, `errors` 886, `PersistenceBuffer` 1297, `ConnectionPool` 633, `PersistenceWorkQueue` 953.
 - Tests: `src/__tests__/` mirrors source; flags via constructor; all three local `*.eval.ts` suites run by default in `npm test`, `npm run test:coverage`, and `npm run verify:release`.
 
 ## COMMANDS

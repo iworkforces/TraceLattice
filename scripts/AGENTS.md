@@ -16,7 +16,7 @@ scripts/
 ├── packed-cli-package.mjs         # npm pack + required-file / export / contract checks
 ├── current-contract.mjs           # Source/build/packed bans for retired or implicit contracts
 ├── packed-library-api.mjs         # Installed package-root runtime + declaration consumer
-├── packed-cli-runtime.mjs         # Packed bin: sessions, shutdown, SQLite restore, File lock reclaim, HTTP ownership
+├── packed-cli-runtime.mjs         # Packed bin: sessions, shutdown, SQLite restore, File lock reclaim, HTTP ownership and stop
 └── packed-cli-cleanup.mjs         # PackedCliError + temp-root removal
 ```
 
@@ -51,10 +51,10 @@ Policy locks live in `src/__tests__/release/` (see that AGENTS.md): pack artifac
 ## NOTES
 
 - `verify:packed` is a hard release gate alongside `verify:library` and `verify:native`.
-- Receipt schemaVersion 1: sourceSha, tarball, packedFiles, version checks, explicit-session protocol checks, shutdown checks, sqliteCheck (write, restoredVerification, missingTargetRejected), fileLockCheck (durableWrite, lockHeld, liveOwnerRejected, killedOwnerReclaimed, restoredThought), and httpCheck (appendDenied, resetDenied, ownerHidden, ownerHistoryKept, perOwnerLimit, statelessChain, thoughtsCounted).
+- Receipt schemaVersion 1: sourceSha, tarball, packedFiles, version checks, explicit-session protocol checks, shutdown checks, sqliteCheck (write, restoredVerification, missingTargetRejected), fileLockCheck (durableWrite, lockHeld, liveOwnerRejected, killedOwnerReclaimed, restoredThought), and httpCheck (appendDenied, resetDenied, ownerHidden, ownerHistoryKept, perOwnerLimit, statelessChain, thoughtsCounted, stalledClientsClosed).
 - Installed omit-dev Bun CLI checks SQLite restoration across two processes, with a missing verification target as a negative control.
 - File lock check: poll `snapshot.json` (bounded) until the thought is durable, require the lock, require a competitor to exit 1 naming the lock path and the owner pid, SIGKILL the owner, then restart on the same data dir and prove the restored thought.
-- HTTP check: two clients on one stateful server with `TRACELATTICE_SESSION_MAX_PER_OWNER=1`, then a stateless server. Only the bundle can break ownership, so source tests do not replace it. Reuse `withHttpCli`, `openHttpClient`, `postMcp` and `sendHttpThought` for further HTTP checks.
+- HTTP check: two clients on one stateful server with `TRACELATTICE_SESSION_MAX_PER_OWNER=1`, then a stateless server, then a server that has to stop on SIGTERM while one client has sent half of its headers and one half of its body. Only the bundle can break ownership, and only this check stops a real Bun server, so source tests do not replace them. A stalled client must not complete a request first, because the runtime closes keep-alive connections by itself after a few seconds. Reuse `withHttpCli`, `openHttpClient`, `postMcp` and `sendHttpThought` for further HTTP checks.
 - `stderrCheck` (unreadCalls, dropsReported, startupErrorComplete): this Node process pauses the stderr pipe of the installed CLI and sends thousands of long thoughts at level `debug`, then a ping. A Bun parent would drain the pipe by itself and hide a blocked CLI.
 - `drainCheck` (hangup, closedStdout): with a flush interval longer than the check, SIGHUP and a closed stdout each have to end in exit 0, the accepted thought on disk and no writer lock.
 - Keep `packed-cli-*.mjs` free of `src/` imports. Tests reach them by filesystem path.

@@ -1,4 +1,5 @@
 import { createServer, request as httpRequest, type ClientRequest } from 'node:http';
+import type { McpServer } from 'tmcp';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { asSessionId, type SessionId } from '../../contracts/ids.js';
 import { HistoryManager } from '../../core/HistoryManager.js';
@@ -30,7 +31,9 @@ import {
 	nextEventLoopTurn,
 	observeNextResponse,
 	observeNextRequestResponse,
+	openRawClient,
 	outstandingWorkCount,
+	parseHttpResponse,
 	startIncompleteWireRequest,
 	startWireRequest,
 	LifecycleFixtureError,
@@ -1488,5 +1491,201 @@ describe.each(LIFECYCLE_CASES)('$name readiness from persistence state', (transp
 		expect(joined.status).toBe(503);
 		expect(probeCalls).toBe(2);
 		expect(recovered.status).toBe(200);
+	});
+});
+
+describe.each(LIFECYCLE_CASES)('$name stalled connections', (transportCase) => {
+	const STOP_TIMEOUT_MS = 4_000;
+	const HALF_HEADERS = `POST ${transportCase.path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-`;
+	const HALF_BODY = `${postHead('Content-Length: 100')}{"jsonrpc"`;
+	const cleanups: (() => unknown)[] = [];
+
+	function postHead(framing: string): string {
+		return `POST ${transportCase.path} HTTP/1.1\r\nHost: 127.0.0.1\r\n${framing}\r\n\r\n`;
+	}
+
+	function post(body: string): string {
+		return `${postHead(`Content-Length: ${Buffer.byteLength(body)}`)}${body}`;
+	}
+
+	function listTools(id: string): string {
+		return post(JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/list', params: {} }));
+	}
+
+	async function start(server: McpServer, options: LifecycleOptions = {}) {
+		const transport = transportCase.create({ stateful: false, ...options });
+		await transport.connect(server);
+		cleanups.push(() => transport.stop(1_000));
+		return {
+			transport,
+			receive: vi.spyOn(server, 'receive'),
+			forceClose: vi.spyOn(getTransportServer(transport), 'closeAllConnections'),
+			connect: async (firstBytes?: string) => {
+				const client = await openRawClient(transport, firstBytes);
+				cleanups.push(client.disconnect);
+				return client;
+			},
+		};
+	}
+
+	afterEach(async () => {
+		// The clients go first, so that the stop has nothing to wait for.
+		for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+	});
+
+	it('stops without its timeout while clients stay in the middle of a request', async () => {
+		const { transport, receive, forceClose, connect } = await start(createProtocolServer().server);
+		const silent = await connect();
+		const halfHeaders = await connect(HALF_HEADERS);
+		const halfBody = await connect(HALF_BODY);
+		const refusedUpload = await connect(`${postHead('Content-Length: 5000')}${'x'.repeat(257)}`);
+		await refusedUpload.receive('Request body too large');
+
+		await transport.stop(STOP_TIMEOUT_MS);
+
+		expect(forceClose).not.toHaveBeenCalled();
+		expect(await silent.closed()).toBe('');
+		expect(await halfHeaders.closed()).toBe('');
+		expect(parseHttpResponse(await halfBody.closed())).toMatchObject({
+			status: 503,
+			body: expect.stringContaining('Server is shutting down'),
+		});
+		expect(parseHttpResponse(await refusedUpload.closed())).toMatchObject({ status: 413 });
+		expect(receive).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		{ sent: 'nothing else', unfinished: '' },
+		{ sent: 'half of the headers of a second request', unfinished: HALF_HEADERS },
+		{ sent: 'half of the body of a second request', unfinished: HALF_BODY },
+	])(
+		'answers an accepted request in full before it closes when the client sent $sent',
+		async ({ unfinished }) => {
+			// Larger than the socket buffers, so closing too early would cut it.
+			const answer = 'x'.repeat(16_000_000);
+			const controlled = createControlledProtocolServer(undefined, answer);
+			const { transport, forceClose, connect } = await start(controlled.server);
+			const client = await connect(`${post(controlledCallBody())}${unfinished}`);
+			await controlled.started;
+			client.pause();
+
+			const stopping = transport.stop(STOP_TIMEOUT_MS);
+			controlled.release();
+			await controlled.settled;
+			await nextEventLoopTurn();
+			client.resume();
+			await stopping;
+
+			expect(forceClose).not.toHaveBeenCalled();
+			const response = parseHttpResponse(await client.closed());
+			expect(response).toMatchObject({ status: 200 });
+			expect(response?.kind === 'response' && response.body.includes(answer)).toBe(true);
+		}
+	);
+
+	it('sends the rest of an answer that was already written when it stops', async () => {
+		const answer = 'x'.repeat(16_000_000);
+		const controlled = createControlledProtocolServer(undefined, answer);
+		const { transport, forceClose, connect } = await start(controlled.server);
+		const responseProbe = observeNextResponse(transport);
+		const client = await connect(post(controlledCallBody()));
+		const probe = await responseProbe;
+		client.pause();
+		controlled.release();
+		await controlled.settled;
+		await nextEventLoopTurn();
+		expect(probe).toMatchObject({ endCount: 1, finishCount: 0 });
+
+		const stopping = transport.stop(STOP_TIMEOUT_MS);
+		const lateClient = fetch(`http://127.0.0.1:${getListeningPort(transport)}/ready`);
+		await expect(lateClient).rejects.toThrow('fetch failed');
+		client.resume();
+		await stopping;
+
+		expect(forceClose).not.toHaveBeenCalled();
+		const response = parseHttpResponse(await client.closed());
+		expect(response?.kind === 'response' && response.body.includes(answer)).toBe(true);
+	});
+
+	it('answers a readiness check that is running when it stops', async () => {
+		const checkStarted = createDeferred<void>();
+		const check = createDeferred<HealthCheckResult>();
+		const healthChecker = new HealthChecker();
+		vi.spyOn(healthChecker, 'checkReadiness').mockImplementation(() => {
+			checkStarted.resolve(undefined);
+			return check.promise;
+		});
+		const { transport, forceClose, connect } = await start(createProtocolServer().server, {
+			healthChecker,
+		});
+		const client = await connect('GET /ready HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n');
+		await checkStarted.promise;
+
+		const stopping = transport.stop(STOP_TIMEOUT_MS);
+		check.resolve({ status: 'ok', timestamp: '2026-01-01T00:00:00.000Z', components: {} });
+		await stopping;
+
+		expect(forceClose).not.toHaveBeenCalled();
+		expect(parseHttpResponse(await client.closed())).toMatchObject({ status: 200 });
+	});
+
+	it('sends the whole timeout answer and then closes, although the client keeps sending', async () => {
+		const { receive, connect } = await start(createProtocolServer().server, {
+			requestTimeout: 20,
+			maxBodySize: 100_000_000,
+		});
+		const client = await connect(postHead('Transfer-Encoding: chunked'));
+
+		client.keepSending('4\r\nabcd\r\n');
+
+		expect(parseHttpResponse(await client.closed())).toEqual({
+			kind: 'response',
+			status: 500,
+			body: JSON.stringify({
+				jsonrpc: '2.0',
+				id: null,
+				error: { code: -32603, message: 'Request timeout' },
+			}),
+		});
+		expect(receive).not.toHaveBeenCalled();
+	});
+
+	it('runs no request that follows a timed-out one on its connection', async () => {
+		const { receive, connect } = await start(createProtocolServer().server, { requestTimeout: 20 });
+		const client = await connect(`${postHead('Content-Length: 4')}{"a`);
+		await client.receive('Request timeout');
+
+		client.send(`"${listTools('late')}`);
+		await client.closed();
+
+		expect(receive).not.toHaveBeenCalled();
+	});
+
+	it('closes the connection of a request whose handler timed out and still joins the handler', async () => {
+		const controlled = createControlledProtocolServer();
+		const { transport, connect } = await start(controlled.server, { requestTimeout: 200 });
+		const client = await connect(post(controlledCallBody()));
+		await controlled.started;
+
+		expect(parseHttpResponse(await client.closed())).toMatchObject({
+			status: 500,
+			body: expect.stringContaining('Request timeout'),
+		});
+		expect(outstandingWorkCount(transport)).toBe(1);
+		controlled.release();
+		await expect(transport.stop(STOP_TIMEOUT_MS)).resolves.toBeUndefined();
+	});
+
+	it('serves request after request on one connection, also after an oversized one', async () => {
+		const { receive, connect } = await start(createProtocolServer().server);
+		const client = await connect(listTools('first'));
+		await client.receive('"id":"first"');
+
+		client.send(post('x'.repeat(257)));
+		await client.receive('Request body too large');
+		client.send(listTools('second'));
+		await client.receive('"id":"second"');
+
+		expect(receive).toHaveBeenCalledTimes(2);
 	});
 });

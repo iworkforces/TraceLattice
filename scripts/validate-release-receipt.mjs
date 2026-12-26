@@ -174,7 +174,8 @@ function validateHttpCheck(httpCheck) {
 		httpCheck.ownerHistoryKept !== true ||
 		httpCheck.perOwnerLimit !== true ||
 		httpCheck.statelessChain !== true ||
-		httpCheck.thoughtsCounted !== true
+		httpCheck.thoughtsCounted !== true ||
+		httpCheck.stalledClientsClosed !== true
 	) {
 		fail('httpCheck failed');
 	}

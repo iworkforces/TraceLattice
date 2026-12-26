@@ -35,6 +35,7 @@ import {
 import { runWithContext } from '../context/RequestContext.js';
 import {
 	AcceptedWorkTracker,
+	ConnectionTracker,
 	LifecycleFailureReporter,
 	PreDispatchTracker,
 	ResponseFinalizer,
@@ -257,6 +258,7 @@ export class StreamableHttpTransport extends BaseTransport implements ITransport
 	private readonly _lifecycleFailureReporter: LifecycleFailureReporter;
 	private readonly _acceptedWork: AcceptedWorkTracker;
 	private readonly _preDispatch = new PreDispatchTracker();
+	private readonly _connections = new ConnectionTracker();
 	private readonly _sessionRetention: SessionRetentionOptions | null;
 	private _sessionSweepIntervalId: NodeJS.Timeout | null = null;
 	private _stopPromise: Promise<void> | null = null;
@@ -316,6 +318,7 @@ export class StreamableHttpTransport extends BaseTransport implements ITransport
 	async connect(mcpServer: McpServer): Promise<void> {
 		this._mcpServer = mcpServer;
 		const server = createServer((req, res) => {
+			if (!this._connections.admit(req, res)) return;
 			const responseFinalizer = new ResponseFinalizer(res, this._lifecycleFailureReporter);
 			void this._handleRequest(req, res).catch((error: unknown) => {
 				this._lifecycleFailureReporter.report(error);
@@ -326,6 +329,7 @@ export class StreamableHttpTransport extends BaseTransport implements ITransport
 				});
 			});
 		});
+		this._connections.track(server);
 		this._server = server;
 
 		return new Promise((resolve, reject) => {
@@ -546,6 +550,7 @@ export class StreamableHttpTransport extends BaseTransport implements ITransport
 		req.once('aborted', onAborted);
 
 		const timeout = setTimeout(() => {
+			this._connections.closeAfterAnswers(req.socket);
 			responseFinalizer.finalize((response) => {
 				this._sendJsonRpcError(response, 500, -32603, 'Request timeout');
 			});
@@ -597,6 +602,7 @@ export class StreamableHttpTransport extends BaseTransport implements ITransport
 		} catch (error) {
 			if (lease.signal.aborted) {
 				if (lease.cancellationReason === 'shutdown') {
+					this._connections.closeAfterAnswers(req.socket);
 					responseFinalizer.finalize((response) => {
 						this._sendJsonRpcError(response, 503, -32603, 'Server is shutting down');
 					});
@@ -850,6 +856,7 @@ export class StreamableHttpTransport extends BaseTransport implements ITransport
 	/**
 	 * Stop transport server with graceful shutdown.
 	 *
+	 * A connection without an accepted request is closed at once, also in the middle of a request.
 	 * Accepted work is joined until the timeout. At the timeout the transport's own timer force-closes
 	 * connections and settles: it rejects with `TransportStopTimeoutError` while accepted work is
 	 * still pending and resolves otherwise. A later `stop()` starts a new bounded join.
@@ -869,23 +876,14 @@ export class StreamableHttpTransport extends BaseTransport implements ITransport
 
 		const server = this._server;
 		const needsDeadline = Boolean(server?.listening) || this._acceptedWork.size > 0;
-		const serverClosed = new Promise<void>((resolve, reject) => {
-			if (!server?.listening) {
-				resolve();
-				return;
-			}
-			server.close((error) => {
-				if (error) {
-					reject(error);
-					return;
-				}
-				resolve();
-			});
+		const serverClosed = server?.listening
+			? this._connections.closeServer(server)
+			: Promise.resolve();
+		const workJoined = this._preDispatch.join().then(() => {
+			this._connections.closeConnections();
+			return this._acceptedWork.join();
 		});
-		const joined = Promise.all([
-			serverClosed,
-			this._preDispatch.join().then(() => this._acceptedWork.join()),
-		]).then(() => {
+		const joined = Promise.all([serverClosed, workJoined]).then(() => {
 			this.log('info', 'Streamable HTTP transport stopped');
 		});
 		const stopPromise = needsDeadline

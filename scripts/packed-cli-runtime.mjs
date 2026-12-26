@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { access, lstat, mkdir, mkdtemp, readFile, realpath, writeFile } from 'node:fs/promises';
-import { createServer } from 'node:net';
+import { createConnection, createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -811,7 +811,49 @@ async function verifyStatelessChain(server) {
 	requireHttpPayload(second, { thought_history_length: 2 }, 'second stateless thought');
 }
 
-async function verifyHttpSessions(artifact) {
+/** Requests that a client broke off, one in its headers and one in its body. */
+const UNFINISHED_REQUESTS = [
+	'POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-',
+	'POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 100\r\n\r\n{"jsonrpc"',
+];
+
+/**
+ * Connects a client that breaks off its first request and never closes its side. The answer to a
+ * later request on another connection shows that the server had time to read what was sent.
+ */
+async function openStalledClient(server, unfinished) {
+	const { hostname, port } = new URL(server.origin);
+	const socket = createConnection({ host: hostname, port: Number(port), allowHalfOpen: true });
+	await once(socket, 'connect', { signal: AbortSignal.timeout(OPERATION_TIMEOUT_MS) });
+	// The server may reset the connection when it stops.
+	socket.on('error', () => undefined);
+	const written = Promise.withResolvers();
+	socket.write(unfinished, written.resolve);
+	await written.promise;
+	const health = await fetch(`${server.origin}/health`, {
+		signal: AbortSignal.timeout(OPERATION_TIMEOUT_MS),
+	});
+	await health.text();
+	return socket;
+}
+
+/** Needs a server whose stop may take longer than `terminate` waits. */
+async function verifyStalledClientStop(server) {
+	const clients = [];
+	try {
+		for (const unfinished of UNFINISHED_REQUESTS) {
+			clients.push(await openStalledClient(server, unfinished));
+		}
+		const status = await terminate(server.running);
+		if (status.code !== 0) {
+			throw httpError(`stop with stalled clients ended with ${status.code ?? status.signal}`);
+		}
+	} finally {
+		for (const client of clients) client.destroy();
+	}
+}
+
+async function verifyHttp(artifact) {
 	const stateful = {
 		TRACELATTICE_STREAMABLE_HTTP_STATEFUL: 'true',
 		TRACELATTICE_SESSION_MAX_PER_OWNER: '1',
@@ -825,6 +867,8 @@ async function verifyHttpSessions(artifact) {
 	});
 	const stateless = { TRACELATTICE_STREAMABLE_HTTP_STATEFUL: 'false' };
 	await withHttpCli(artifact, stateless, verifyStatelessChain);
+	const shutdown = { TRACELATTICE_SHUTDOWN_DEADLINE_MS: String(4 * OPERATION_TIMEOUT_MS) };
+	await withHttpCli(artifact, shutdown, verifyStalledClientStop);
 	return {
 		appendDenied: true,
 		resetDenied: true,
@@ -833,6 +877,7 @@ async function verifyHttpSessions(artifact) {
 		perOwnerLimit: true,
 		statelessChain: true,
 		thoughtsCounted: true,
+		stalledClientsClosed: true,
 	};
 }
 
@@ -986,7 +1031,7 @@ export async function verifyPackedRuntime(artifact) {
 	const exercised = await exerciseProtocol(artifact);
 	const sqliteCheck = await verifySqliteRoundTrip(artifact);
 	const fileLockCheck = await verifyFileLockRecovery(artifact);
-	const httpCheck = await verifyHttpSessions(artifact);
+	const httpCheck = await verifyHttp(artifact);
 	const stderrCheck = await verifyStderr(artifact);
 	const drainCheck = await verifyDrainTriggers(artifact);
 	return { version, ...exercised, sqliteCheck, fileLockCheck, httpCheck, stderrCheck, drainCheck };

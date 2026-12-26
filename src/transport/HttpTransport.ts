@@ -33,6 +33,7 @@ import {
 import { runWithContext } from '../context/RequestContext.js';
 import {
 	AcceptedWorkTracker,
+	ConnectionTracker,
 	LifecycleFailureReporter,
 	PreDispatchTracker,
 	ResponseFinalizer,
@@ -121,6 +122,7 @@ export class HttpTransport extends BaseTransport implements ITransport {
 	private readonly _lifecycleFailureReporter: LifecycleFailureReporter;
 	private readonly _acceptedWork: AcceptedWorkTracker;
 	private readonly _preDispatch = new PreDispatchTracker();
+	private readonly _connections = new ConnectionTracker();
 	private _stopPromise: Promise<void> | null = null;
 
 	constructor(options: HttpTransportOptions = {}) {
@@ -138,6 +140,7 @@ export class HttpTransport extends BaseTransport implements ITransport {
 		});
 		this._acceptedWork = new AcceptedWorkTracker(this._lifecycleFailureReporter);
 		this._server = createServer((req, res) => {
+			if (!this._connections.admit(req, res)) return;
 			const responseFinalizer = new ResponseFinalizer(res, this._lifecycleFailureReporter);
 			void this._handleRequest(req, res).catch((error: unknown) => {
 				this._lifecycleFailureReporter.report(error);
@@ -146,6 +149,7 @@ export class HttpTransport extends BaseTransport implements ITransport {
 				});
 			});
 		});
+		this._connections.track(this._server);
 	}
 
 	private _requireMcpServer(): McpServer {
@@ -334,6 +338,7 @@ export class HttpTransport extends BaseTransport implements ITransport {
 
 		const timeout = setTimeout(() => {
 			this._trackError('timeout');
+			this._connections.closeAfterAnswers(req.socket);
 			responseFinalizer.finalize((response) => {
 				sendJsonRpcError(response, 500, -32603, 'Request timeout');
 			});
@@ -400,6 +405,7 @@ export class HttpTransport extends BaseTransport implements ITransport {
 		} catch (error) {
 			if (lease.signal.aborted) {
 				if (lease.cancellationReason === 'shutdown') {
+					this._connections.closeAfterAnswers(req.socket);
 					responseFinalizer.finalize((response) => {
 						sendJsonRpcError(response, 503, -32603, 'Server is shutting down');
 					});
@@ -428,6 +434,7 @@ export class HttpTransport extends BaseTransport implements ITransport {
 	/**
 	 * Stops transport server.
 	 *
+	 * A connection without an accepted request is closed at once, also in the middle of a request.
 	 * Accepted work is joined until the timeout. At the timeout the transport's own timer force-closes
 	 * connections and settles: it rejects with `TransportStopTimeoutError` while accepted work is
 	 * still pending and resolves otherwise. A later `stop()` starts a new bounded join.
@@ -443,20 +450,13 @@ export class HttpTransport extends BaseTransport implements ITransport {
 		const server = this._server;
 		const needsDeadline = server.listening || this._acceptedWork.size > 0;
 		const serverClosed = server.listening
-			? new Promise<void>((resolve, reject) => {
-					server.close((error) => {
-						if (error) {
-							reject(error);
-							return;
-						}
-						resolve();
-					});
-				})
+			? this._connections.closeServer(server)
 			: Promise.resolve();
-		const joined = Promise.all([
-			serverClosed,
-			this._preDispatch.join().then(() => this._acceptedWork.join()),
-		]).then(() => {
+		const workJoined = this._preDispatch.join().then(() => {
+			this._connections.closeConnections();
+			return this._acceptedWork.join();
+		});
+		const joined = Promise.all([serverClosed, workJoined]).then(() => {
 			this.log('info', 'HTTP transport stopped');
 		});
 		const stopPromise = needsDeadline

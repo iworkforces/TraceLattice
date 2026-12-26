@@ -107,12 +107,17 @@ function serveHttp() {
   let clients = 0;
   const server = createServer(async (request, response) => {
     let body = '';
-    for await (const chunk of request) body += chunk;
+    try {
+      for await (const chunk of request) body += chunk;
+    } catch {
+      return; // The client is gone, or the stop closed its connection.
+    }
     if (request.url === '/metrics') {
       response.writeHead(200, { 'content-type': 'text/plain; version=0.0.4; charset=utf-8' });
       response.end('sequentialthinking_thought_requests_total{} ' + httpThoughts + '\\n');
       return;
     }
+    if (request.method === 'GET') return response.end();
     const message = JSON.parse(body);
     const headers = { 'content-type': 'application/json' };
     let result = initializeResult;
@@ -588,6 +593,12 @@ const cases: readonly FixtureCase[] = [
 			),
 	},
 	{
+		label: 'packed CLI waiting for stalled HTTP clients when it stops',
+		code: 'PACKED_HTTP_FAILED: stop with stalled clients',
+		mutate: async (root) =>
+			writeFile(join(root, 'dist/cli.js'), cliBody.replace('server.closeAllConnections();', '')),
+	},
+	{
 		label: 'missing CLI',
 		code: 'PACKED_CLI_MISSING',
 		mutate: async (root) => rm(join(root, 'dist/cli.js')),
@@ -1037,6 +1048,7 @@ describe('packed CLI artifact contract', () => {
 				perOwnerLimit: true,
 				statelessChain: true,
 				thoughtsCounted: true,
+				stalledClientsClosed: true,
 			});
 			expect(receipt).toHaveProperty('stderrCheck', {
 				unreadCalls: 3000,

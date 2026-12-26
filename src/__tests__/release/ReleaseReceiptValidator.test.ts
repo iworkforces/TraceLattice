@@ -78,6 +78,7 @@ function createReceipt(tarball: Buffer, receiptSourceSha: string | null = source
 			perOwnerLimit: true,
 			statelessChain: true,
 			thoughtsCounted: true,
+			stalledClientsClosed: true,
 		},
 		stderrCheck: { unreadCalls: 3000, dropsReported: true, startupErrorComplete: true },
 		drainCheck: { hangup: true, closedStdout: true },
@@ -367,6 +368,10 @@ describe('release receipt validator', () => {
 			(receipt: Receipt) => Reflect.deleteProperty(receipt.httpCheck, 'statelessChain'),
 		],
 		['failed HTTP metrics', (receipt: Receipt) => (receipt.httpCheck.thoughtsCounted = false)],
+		[
+			'failed HTTP stop with stalled clients',
+			(receipt: Receipt) => (receipt.httpCheck.stalledClientsClosed = false),
+		],
 		[
 			'missing stderr section',
 			(receipt: Receipt) => Reflect.deleteProperty(receipt, 'stderrCheck'),
