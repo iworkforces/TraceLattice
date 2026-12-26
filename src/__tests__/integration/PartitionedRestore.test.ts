@@ -692,6 +692,57 @@ describe('Task 10 partitioned startup restore', () => {
 		await expect(history._flushBuffer()).resolves.toBeUndefined();
 	});
 
+	it('keeps the unsaved work of a quarantined session out of every flush', async () => {
+		// Given: a session loses the disk before its reset, which fails as well
+		const quarantined = asSessionId('a-unsaved');
+		const healthy = asSessionId('b-healthy');
+		const branchId = asBranchId('a-branch');
+		const persistence = new RecordingPersistence();
+		await persistence.saveThoughtForSession(quarantined, thought(quarantined, 1));
+		const lifecycleCoordinator = new SessionLifecycleCoordinator();
+		const history = manager(persistence, { lifecycleCoordinator, edgeStore: new EdgeStore() });
+		await history.loadFromPersistence();
+		vi.spyOn(persistence, 'saveThoughtForSession').mockRejectedValueOnce(new Error('disk lost'));
+		const clear = vi
+			.spyOn(persistence, 'clearSession')
+			.mockRejectedValueOnce(new Error('clear failed once'));
+		for (const accepted of [
+			thought(quarantined, 2),
+			thought(quarantined, 3, { branch_from_thought: 1, branch_id: branchId }),
+		]) {
+			history.addThought(accepted);
+		}
+		await expect(history.resetSession(quarantined)).rejects.toThrow('clear failed once');
+		history.addThought(thought(healthy, 1));
+		persistence.calls.length = 0;
+
+		// When
+		const flushed = history._flushBuffer();
+
+		// Then
+		await expect(flushed).rejects.toMatchObject({
+			code: 'PERSISTENCE_DRAIN',
+			withheldSessions: [quarantined],
+			failures: [{ sessionId: quarantined, cause: { message: 'disk lost' } }],
+		});
+		await expect(history._flushBuffer()).rejects.toMatchObject({ code: 'PERSISTENCE_DRAIN' });
+		await expect(history.drainSession(healthy)).resolves.toBeUndefined();
+		expect(persistence.calls).toEqual([`save-thought:${healthy}`]);
+		expect(lifecycleCoordinator.phaseFor(quarantined)).toBe('reset_failed');
+
+		// When: the reset succeeds
+		persistence.calls.length = 0;
+		await history.resetSession(quarantined);
+
+		// Then: it discarded the work, and the session starts again
+		expect(clear).toHaveBeenCalledTimes(2);
+		expect(persistence.calls.filter((call) => call.startsWith('save-'))).toEqual([]);
+		await expect(history._flushBuffer()).resolves.toBeUndefined();
+		history.addThought(thought(quarantined, 1));
+		await history._flushBuffer();
+		expect(await persistence.loadHistoryForSession(quarantined)).toHaveLength(1);
+	});
+
 	it('drops a restored edge with a missing source without mutating persistence', async () => {
 		// Given
 		const persistence = new RecordingPersistence();

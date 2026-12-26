@@ -299,7 +299,8 @@ succeed, and in Streamable HTTP mode `GET /ready` shows how many writes still wa
 thought text in this line; it prints the messages of a backend's errors, but none of their other
 fields. A write that ran into `persistenceWriteTimeout` logs the warning `Persistence write timed out`
 instead. Library callers find the same facts on `PersistenceDrainError`: `failures`, `heldWrites`, and
-the first failure's `cause`.
+the first failure's `cause`. Its `withheldSessions` lists sessions whose queued writes are not sent
+because their reset failed; only another reset, which discards the writes, ends that.
 
 ## Transports
 

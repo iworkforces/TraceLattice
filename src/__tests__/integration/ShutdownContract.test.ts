@@ -893,6 +893,92 @@ describe('server stop with one quarantined session', () => {
 	});
 });
 
+describe('server stop with unsaved work of a session whose reset failed', () => {
+	const [QUARANTINED, HEALTHY] = [asSessionId('q-unsaved'), asSessionId('r-healthy')];
+	const BRANCH = asBranchId('q-branch');
+
+	/** Restores one stored thought of the first session, then lets a branch of it fail to save. */
+	async function startWithUnsavedWork() {
+		const backend = new RecordingBackend();
+		await backend.saveThoughtForSession(
+			QUARANTINED,
+			createTestThought({ id: 'q-unsaved-1', session_id: QUARANTINED })
+		);
+		const server = await startServer(backend, { maxBranches: 5 });
+		backend.failingSaves.add(QUARANTINED);
+		const branched = await server.processThought({
+			id: 'q-unsaved-2',
+			thought: 'accepted on a branch',
+			thought_number: 2,
+			total_thoughts: 9,
+			next_thought_needed: true,
+			session_id: QUARANTINED,
+			branch_from_thought: 1,
+			branch_id: BRANCH,
+		});
+		expect(branched.isError).not.toBe(true);
+		await think(server, QUARANTINED, 3);
+		return { backend, server };
+	}
+
+	it.each([
+		{ name: 'without a budget', timeoutMs: undefined },
+		{ name: 'within a budget', timeoutMs: 3_000 },
+	])('sends none of it and names the session $name', async ({ timeoutMs }) => {
+		// Given: the reset fails, and then the backend recovers
+		const { backend, server } = await startWithUnsavedWork();
+		const lifecycle = server.getContainer().resolve('sessionLifecycle');
+		await expect(server.resetSession(QUARANTINED)).rejects.toThrow('clear failed');
+		backend.failingSaves.clear();
+		await think(server, HEALTHY, 1);
+		await think(server, HEALTHY, 2);
+		backend.calls.length = 0;
+
+		// When
+		const failures = await stopFailures(server, timeoutMs);
+
+		// Then
+		expect(failures).toContainEqual(
+			expect.objectContaining({
+				code: 'PERSISTENCE_DRAIN',
+				message: expect.stringContaining(QUARANTINED),
+				withheldSessions: [QUARANTINED],
+			})
+		);
+		expect(lifecycle.phaseFor(QUARANTINED)).toBe('reset_failed');
+		expect(backend.calls).toEqual([`thought:${HEALTHY}`, `thought:${HEALTHY}`, 'close']);
+		const restarted = await startServer(backend);
+		expect(ids(restarted, HEALTHY)).toEqual(['r-healthy-1', 'r-healthy-2']);
+		expect(ids(restarted, QUARANTINED)).toEqual(['q-unsaved-1']);
+		expect(await backend.listBranchesForSession(QUARANTINED)).toEqual([]);
+		expect(await backend.loadEdges(QUARANTINED)).toEqual([]);
+		await restarted.stop();
+	});
+
+	it('sends nothing at all after a failed reset of all sessions', async () => {
+		// Given
+		const { backend, server } = await startWithUnsavedWork();
+		backend.failingSaves.add(HEALTHY);
+		await think(server, HEALTHY, 1);
+		vi.spyOn(backend, 'clearAll').mockRejectedValue(new Error('clear of all failed'));
+		await expect(server.resetAll()).rejects.toThrow('clear of all failed');
+		backend.failingSaves.clear();
+		backend.calls.length = 0;
+
+		// When
+		const failures = await stopFailures(server, undefined);
+
+		// Then
+		expect(failures).toContainEqual(
+			expect.objectContaining({
+				code: 'PERSISTENCE_DRAIN',
+				withheldSessions: [QUARANTINED, HEALTHY],
+			})
+		);
+		expect(backend.calls).toEqual(['close']);
+	});
+});
+
 describe('server stop that joins a background drain or fails to save', () => {
 	const [FAILED, HELD] = [asSessionId('stop-failed'), asSessionId('stop-held')];
 

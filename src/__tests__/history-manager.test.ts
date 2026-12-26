@@ -1920,6 +1920,13 @@ describe('HistoryManager persistence backlog limit', () => {
 
 		// Then
 		expect(error).toBeInstanceOf(Error);
+
+		// When, Then: only another reset opens it again, and it sends none of the failed thoughts
+		const attempts = fixture.persistence.thoughtAttempts;
+		fixture.persistence.failClear = false;
+		await fixture.manager.resetSession(SESSION_ID);
+		expect(fixture.persistence.thoughtAttempts).toBe(attempts);
+		expect(fixture.manager.getWriteBufferLength()).toBe(0);
 	});
 
 	it('never rejects when persistence is disabled', () => {

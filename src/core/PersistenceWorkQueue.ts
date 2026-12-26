@@ -169,6 +169,8 @@ export class PersistenceWorkQueue {
 	private readonly _summaryVersions = new Map<SessionId, number>();
 	private _nextSequence = 1;
 	private readonly _retrySchedule: PersistenceRetrySchedule;
+	/** Whether a session's work may never be sent and only waits for its discard. */
+	private readonly _withholds: (sessionId: SessionId) => boolean;
 	private readonly _preparedThoughts = new WeakSet<ThoughtData>();
 	private readonly _branchThoughts = new FrozenCopies<ThoughtData>();
 	private readonly _edges = new FrozenCopies<Edge>();
@@ -177,13 +179,15 @@ export class PersistenceWorkQueue {
 	public constructor(
 		durableHistorySize = 10_000,
 		persistBranches = true,
-		retrySchedule: PersistenceRetrySchedule = BACKGROUND_RETRY_DISABLED
+		retrySchedule: PersistenceRetrySchedule = BACKGROUND_RETRY_DISABLED,
+		withholds: (sessionId: SessionId) => boolean = () => false
 	) {
 		this._durableThoughtIdentities = new DurableThoughtIdentityIndex(
 			normalizeDurableHistoryRetention(durableHistorySize)
 		);
 		this._persistBranches = persistBranches;
 		this._retrySchedule = retrySchedule;
+		this._withholds = withholds;
 	}
 
 	/**
@@ -401,7 +405,7 @@ export class PersistenceWorkQueue {
 	/**
 	 * Lets a generation select once more every write that it selected and that has failed. The tokens
 	 * stay in its set, so the failures still count as its own if the writes are not sent again. A write
-	 * in flight has no result yet and is left alone.
+	 * in flight has no result yet and is left alone, and so is one of a withheld session.
 	 *
 	 * @param selectedTokens - Tokens already selected by the caller's generation.
 	 * @returns Whether there was such a write.
@@ -409,7 +413,9 @@ export class PersistenceWorkQueue {
 	public rearmFailures(selectedTokens: ReadonlySet<PersistenceWorkToken>): boolean {
 		let found = false;
 		for (const entry of this._retainedFailures.values()) {
-			if (entry.inFlight === true || !selectedTokens.has(entry.work.token)) continue;
+			const { token, sessionId } = entry.work;
+			if (entry.inFlight === true || !selectedTokens.has(token)) continue;
+			if (this._withholds(sessionId)) continue;
 			found = true;
 			entry.rearmed = true;
 			this._passedOver.delete(entry);
@@ -593,6 +599,11 @@ export class PersistenceWorkQueue {
 	/** @returns Whether any accepted work remains for a session across all work kinds. */
 	public hasSessionWork(sessionId: SessionId): boolean {
 		return this._sessions.has(sessionId);
+	}
+
+	/** @returns Sessions that have work no selection offers, because it is withheld. */
+	public withheldSessions(): readonly SessionId[] {
+		return [...this._sessions.keys()].filter((sessionId) => this._withholds(sessionId));
 	}
 
 	/** @returns Whether current retained work for a session owns a terminal failure. */
@@ -890,6 +901,7 @@ export class PersistenceWorkQueue {
 	): QueueEntry | undefined {
 		const session = this._sessions.get(sessionId);
 		if (session === undefined || this._retrying.has(sessionId)) return undefined;
+		if (this._withholds(sessionId)) return undefined;
 		let oldest: QueueEntry | undefined;
 		for (const entry of session.fresh) {
 			if (this._isHeld(entry, session)) break;
@@ -929,7 +941,8 @@ export class PersistenceWorkQueue {
 		for (let slot = this._ready.peek(); slot !== undefined; slot = this._ready.peek()) {
 			const { entry } = slot;
 			const session = entry && this._sessions.get(entry.work.sessionId);
-			if (entry === undefined || session === undefined) {
+			// Withheld work leaves the queue only by a discard, so nothing has to list it again.
+			if (!entry || !session || this._withholds(entry.work.sessionId)) {
 				this._unlistFront(this._ready);
 				continue;
 			}

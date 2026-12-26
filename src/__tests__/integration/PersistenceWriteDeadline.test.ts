@@ -309,6 +309,46 @@ describe('server behaviour while a timed-out write is pending', () => {
 		expect(persistence.maxConcurrentWrites).toBe(1);
 	});
 
+	it('stores no fragment of a session whose timed-out clear succeeds late', async () => {
+		// Given: three stored thoughts, and a fourth that the backend refuses until the clear hangs
+		const sessionId = asSessionId(SESSION_ID);
+		const persistence = new StallingPersistence();
+		const server = await createDeadlineServer(persistence);
+		for (const n of [1, 2, 3]) await server.processThought(thoughtInput(n));
+		await server.history.drainSession(sessionId);
+		persistence.down = true;
+		await server.processThought(thoughtInput(4));
+		persistence.holdClears = true;
+		const reset = server.resetSession(SESSION_ID).then(
+			() => undefined,
+			(error: unknown) => error
+		);
+		await vi.advanceTimersByTimeAsync(5 * TIMEOUT_MS);
+		expect(await reset).toMatchObject({
+			code: 'PERSISTENCE_WRITE_TIMEOUT',
+			call: { kind: 'clearSession', sessionId },
+		});
+		expect(await persistence.loadHistoryForSession(sessionId)).toHaveLength(3);
+
+		// When: the clear succeeds, the backend recovers, and background drains run
+		persistence.down = false;
+		persistence.holdClears = false;
+		persistence.releaseHeldCall();
+		await vi.advanceTimersByTimeAsync(300_000);
+
+		// Then
+		expect(await persistence.loadHistoryForSession(sessionId)).toEqual([]);
+		expect(await persistence.loadEdges(sessionId)).toEqual([]);
+		expect(server.history.getPersistenceBacklogView()).toMatchObject({ pendingThoughtCount: 1 });
+
+		// When, Then: the stop reports the lost thought and does not store it either
+		const errors = aggregatedErrors(await trackStop(server).result);
+		expect(errors).toMatchObject([
+			{ code: 'PERSISTENCE_DRAIN', withheldSessions: [sessionId], failures: [{ sessionId }] },
+		]);
+		expect(await persistence.loadHistoryForSession(sessionId)).toEqual([]);
+	});
+
 	it.each(['owned', 'injected'] as const)(
 		'settles stop with aggregated failures when an %s backend never settles any call',
 		async (ownership) => {

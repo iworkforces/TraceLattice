@@ -8,23 +8,44 @@ import { ERROR_CODES, SequentialThinkingError } from '../errors.js';
 import { assertNever } from '../utils.js';
 import type { PersistenceCallOutcome } from './PersistenceCallDeadline.js';
 
-/** Error raised when an explicit persistence drain has terminal write failures. */
+/** Names one withheld session and counts the others, so the message stays short. */
+function describeDrainFailure(failures: number, withheld: readonly SessionId[]): string {
+	const failed = `failed with ${failures} terminal ${failures === 1 ? 'failure' : 'failures'}`;
+	const [first, ...others] = withheld;
+	if (first === undefined) return `Persistence drain ${failed}`;
+	const more = others.length === 1 ? ' and 1 other' : ` and ${others.length} others`;
+	const sessions = `'${first}'${others.length === 0 ? '' : more}`;
+	const kept = `sent no queued writes of session ${sessions}, because a reset failed and must be retried`;
+	return `Persistence drain ${failures === 0 ? kept : `${failed} and ${kept}`}`;
+}
+
+/**
+ * Error raised when an explicit persistence drain leaves accepted writes unsaved: they failed for
+ * good, or they are withheld because the reset of their session, or of all sessions, failed.
+ */
 export class PersistenceDrainError extends SequentialThinkingError {
-	/** Failures captured when the drain generation settled. */
+	/** Failures captured when the drain generation settled, those of withheld sessions included. */
 	public readonly failures: readonly PersistenceWorkFailure[];
 	/** Accepted writes of every kind that wait until the failed ones before them succeed. */
 	public readonly heldWrites: number;
+	/**
+	 * Sessions with queued writes that are not sent because their reset, or one of all sessions,
+	 * failed. Only another reset ends this, and it discards the writes.
+	 */
+	public readonly withheldSessions: readonly SessionId[];
 	/** Cause of the first failure. */
 	public override readonly cause: unknown;
 
-	constructor(failures: readonly PersistenceWorkFailure[], heldWrites = 0) {
-		super(
-			`Persistence drain failed with ${failures.length} terminal ${failures.length === 1 ? 'failure' : 'failures'}`,
-			ERROR_CODES.PERSISTENCE_DRAIN
-		);
+	constructor(
+		failures: readonly PersistenceWorkFailure[],
+		heldWrites = 0,
+		withheldSessions: readonly SessionId[] = []
+	) {
+		super(describeDrainFailure(failures.length, withheldSessions), ERROR_CODES.PERSISTENCE_DRAIN);
 		this.name = 'PersistenceDrainError';
 		this.failures = Object.freeze([...failures]);
 		this.heldWrites = heldWrites;
+		this.withheldSessions = Object.freeze([...withheldSessions]);
 		this.cause = failures[0]?.cause;
 	}
 }

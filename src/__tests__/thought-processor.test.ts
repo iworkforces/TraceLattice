@@ -2709,6 +2709,15 @@ describe('ThoughtProcessor persistence backlog limit', () => {
 		// Then
 		expect(replacement.isError).toBe(true);
 		expect(harness.history.getHistoryLength(BACKLOG_SESSION)).toBe(2);
+
+		// When, Then: only another reset opens the session again
+		harness.persistence.failClear = false;
+		harness.persistence.down = false;
+		const retried = await harness.processor.process(
+			backlogInput(1, { id: 'bl-replacement', reset_state: true })
+		);
+		expect(retried.isError).toBeUndefined();
+		expect(harness.history.getHistoryLength(BACKLOG_SESSION)).toBe(1);
 	});
 
 	it('retries terminal failures from timer drains on a backoff while each rejection retries them at once', async () => {

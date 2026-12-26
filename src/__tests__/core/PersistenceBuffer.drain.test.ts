@@ -4005,6 +4005,503 @@ describe('PersistenceBuffer retry waits', () => {
 	});
 });
 
+describe('PersistenceBuffer work withheld after a failed reset', () => {
+	const [Q, B, C] = [asSessionId('kept-q'), asSessionId('kept-b'), asSessionId('kept-c')];
+	const BRANCH = asBranchId('x');
+	/** Flush interval that lets every backoff end, so a timer drain sends whatever it may. */
+	const FLUSH_MS = 60_000;
+
+	const ACCEPT: Record<string, (harness: Harness) => void> = {
+		thought: (harness) => acceptThought(harness, Q, 1),
+		backtrack: ({ buffer }) => buffer.bufferBacktrack(Q, createTestThought(), asThoughtId('old')),
+		'branch save': ({ buffer }) => acceptBranch(buffer, Q, BRANCH, []),
+		'branch delete': ({ buffer }) => acceptBranchDelete(buffer, Q, BRANCH),
+		edge: (harness) => acceptEdges(harness, Q, [edge(Q, 'kept', 1)]),
+		summary: ({ buffer }) => acceptSummaries(buffer, Q, [summary(Q, 'kept')]),
+	};
+	const WITHHELD = { code: 'PERSISTENCE_DRAIN', withheldSessions: [Q] };
+
+	function createKeptHarness(options: Partial<HarnessOptions> = {}) {
+		const events: Error[] = [];
+		const harness = createRetryHarness({
+			maxRetries: 0,
+			flushInterval: FLUSH_MS,
+			eventEmitter: { emit: (_event, { error }) => events.push(error) > 0 },
+			...options,
+		});
+		return { ...harness, events };
+	}
+
+	/** Makes the backend refuse every write of Q until {@link recover}. */
+	function breakWritesOfQ({ failures }: RetryHarness): void {
+		for (const write of ['t1', 't2', 't3', 't4', 'k1', 'x', 'x-', 'e1', 's']) {
+			failures.set(`${Q}:${write}`, Number.POSITIVE_INFINITY);
+		}
+	}
+
+	/** Lets the backend work again, and starts a new record of its calls. */
+	function recover({ failures, calls }: RetryHarness): void {
+		failures.clear();
+		calls.length = 0;
+	}
+
+	const refuse = (): Promise<never> => Promise.reject(new ExpectedWriteError('clear failed'));
+
+	function failReset({ buffer }: Harness, scope: 'session' | 'global' = 'session') {
+		return settle(
+			scope === 'global'
+				? buffer.withGlobalResetBarrier(refuse)
+				: buffer.withSessionResetBarrier(Q, refuse)
+		);
+	}
+
+	/** What a caller can see of the work of Q that is still queued. */
+	function kept({ buffer }: Harness) {
+		return {
+			work: buffer['_queue'].hasSessionWork(Q),
+			evictionState: buffer.sessionEvictionState(Q),
+			view: buffer.getBacklogView(),
+		};
+	}
+
+	const TRIGGERS: readonly {
+		trigger: string;
+		bufferSize?: number;
+		send: (buffer: PersistenceBuffer) => Promise<unknown>;
+		outcome: object | undefined;
+	}[] = [
+		{
+			trigger: 'a timer drain',
+			send: async (buffer) => {
+				buffer.startFlushTimer();
+				await vi.advanceTimersByTimeAsync(3 * FLUSH_MS);
+				buffer.stopFlushTimer();
+			},
+			outcome: undefined,
+		},
+		{
+			trigger: 'a size drain',
+			bufferSize: 1,
+			send: async () => void (await vi.advanceTimersByTimeAsync(0)),
+			outcome: undefined,
+		},
+		{
+			trigger: 'an explicit drain',
+			send: (buffer) => settle(drain(buffer)),
+			outcome: { status: 'rejected', reason: WITHHELD },
+		},
+		{
+			trigger: 'a drain of the healthy session',
+			send: (buffer) => settle(drainSession(buffer, B)),
+			outcome: { status: 'fulfilled' },
+		},
+		{
+			trigger: 'a barrier of the healthy session',
+			send: (buffer) => settle(buffer.withSessionBarrier(B, async () => undefined)),
+			outcome: { status: 'fulfilled' },
+		},
+		{
+			trigger: 'an eviction of the healthy session',
+			send: (buffer) => settle(buffer.withSessionEvictionBarrier(B, async () => undefined)),
+			outcome: { status: 'fulfilled' },
+		},
+		{
+			trigger: 'the shutdown drain',
+			send: (buffer) => settle(buffer.closeForShutdown()),
+			outcome: { status: 'rejected', reason: WITHHELD },
+		},
+		{
+			trigger: 'the bounded shutdown drain',
+			send: (buffer) => settle(buffer.closeForShutdown(1_000)),
+			outcome: { status: 'rejected', reason: WITHHELD },
+		},
+	];
+
+	it.each(TRIGGERS.flatMap((row) => Object.keys(ACCEPT).map((kind) => ({ ...row, kind }))))(
+		'keeps the $kind of a session with a failed reset back from $trigger',
+		async ({ kind, bufferSize, send, outcome }) => {
+			// Given: the write fails, the reset of its session fails, and then the backend recovers
+			const harness = createKeptHarness({ bufferSize });
+			breakWritesOfQ(harness);
+			ACCEPT[kind]?.(harness);
+			expect(await failReset(harness)).toMatchObject({ reason: { message: 'clear failed' } });
+			await vi.advanceTimersByTimeAsync(FLUSH_MS);
+			recover(harness);
+			const before = kept(harness);
+
+			// When
+			acceptThought(harness, B, 1);
+			const result = await send(harness.buffer);
+
+			// Then: only the healthy session is saved, and the work stays visible
+			expect(harness.calls).toEqual(['kept-b:t1']);
+			if (outcome === undefined) expect(result).toBeUndefined();
+			else expect(result).toMatchObject(outcome);
+			expect(before).toMatchObject({ work: true, evictionState: 'failed' });
+			expect(before.view).toMatchObject({ retainedFailureCount: 1, quarantinedSessionCount: 1 });
+			expect(kept(harness)).toEqual(before);
+		}
+	);
+
+	it.each(TRIGGERS)(
+		'keeps writes that were never tried back from $trigger',
+		async ({ bufferSize, send, outcome }) => {
+			// Given: an invalid reset quarantines the session before any barrier runs
+			const harness = createKeptHarness();
+			for (const accept of Object.values(ACCEPT)) accept(harness);
+			harness.buffer.quarantineFailedSession(Q, 'reset_failed');
+			const before = kept(harness);
+
+			// When
+			acceptThought(harness, B, 1);
+			if (bufferSize !== undefined) harness.buffer['_triggerBackgroundDrain']();
+			const result = await send(harness.buffer);
+
+			// Then
+			expect(harness.calls).toEqual(['kept-b:t1']);
+			if (outcome === undefined) expect(result).toBeUndefined();
+			else expect(result).toMatchObject(outcome);
+			expect(before.view).toMatchObject({ pendingThoughtCount: 2, retainedFailureCount: 0 });
+			expect(kept(harness)).toEqual(before);
+		}
+	);
+
+	it('keeps the writes back that wait behind a failed thought', async () => {
+		// Given
+		const harness = createKeptHarness();
+		breakWritesOfQ(harness);
+		for (const n of [1, 2, 3]) acceptThought(harness, Q, n);
+		acceptBranch(harness.buffer, Q, BRANCH, []);
+		await failReset(harness);
+		recover(harness);
+
+		// When
+		const outcomes = [await settle(drain(harness.buffer)), await settle(drain(harness.buffer))];
+
+		// Then: every drain says which session and why, also the second one
+		expect(harness.calls).toEqual([]);
+		for (const outcome of outcomes) {
+			expect(outcome).toMatchObject({
+				reason: {
+					...WITHHELD,
+					message: expect.stringContaining(`'${Q}'`),
+					failures: [{ kind: 'thought', sessionId: Q }],
+					heldWrites: 3,
+					cause: expect.any(ExpectedWriteError),
+				},
+			});
+		}
+		expect(harness.buffer.getBacklogView()).toMatchObject({
+			blockedSessionCount: 1,
+			pendingThoughtCount: 3,
+		});
+	});
+
+	it('refuses a drain and a barrier of the quarantined session itself', async () => {
+		// Given
+		const harness = createKeptHarness();
+		acceptEdges(harness, Q, [edge(Q, 'kept', 1)]);
+		harness.buffer.quarantineFailedSession(Q, 'reset_failed');
+		const operation = vi.fn(async () => undefined);
+
+		// When
+		const outcomes = [
+			await settle(drainSession(harness.buffer, Q)),
+			await settle(harness.buffer.withSessionBarrier(Q, operation)),
+		];
+
+		// Then
+		for (const outcome of outcomes) {
+			expect(outcome).toMatchObject({ reason: { ...WITHHELD, failures: [] } });
+		}
+		expect(operation).not.toHaveBeenCalled();
+		expect(harness.calls).toEqual([]);
+	});
+
+	it.each([
+		{ scope: 'its own reset', global: false },
+		{ scope: 'a reset of all sessions', global: true },
+	])('discards the work with $scope and sends none of it first', async ({ global }) => {
+		// Given
+		const harness = createKeptHarness();
+		breakWritesOfQ(harness);
+		for (const accept of Object.values(ACCEPT)) accept(harness);
+		await failReset(harness);
+		recover(harness);
+
+		// When
+		const clear = () => harness.call('clear');
+		await (global
+			? harness.buffer.withGlobalResetBarrier(clear)
+			: harness.buffer.withSessionResetBarrier(Q, clear));
+		const afterReset = [...harness.calls];
+		acceptThought(harness, Q, 2);
+		await drain(harness.buffer);
+
+		// Then
+		expect(afterReset).toEqual(['clear']);
+		expect(harness.calls).toEqual(['clear', 'kept-q:t2']);
+		expect(harness.buffer.getBacklogView()).toMatchObject({
+			quarantinedSessionCount: 0,
+			retainedFailureCount: 0,
+			pendingThoughtCount: 0,
+		});
+	});
+
+	it('still sends the work of a session whose eviction failed', async () => {
+		// Given
+		const harness = createKeptHarness();
+		breakWritesOfQ(harness);
+		acceptThought(harness, Q, 1);
+		acceptBranch(harness.buffer, Q, BRANCH, []);
+		await settle(harness.buffer.withSessionEvictionBarrier(Q, async () => undefined));
+		recover(harness);
+		expect(harness.buffer.getBacklogView().evictionRetrySessionCount).toBe(1);
+
+		// When, Then
+		await expect(drain(harness.buffer)).resolves.toBeUndefined();
+		expect(harness.calls).toEqual(['kept-q:t1', 'kept-q:x']);
+	});
+
+	it.each(TRIGGERS.filter(({ trigger }) => !trigger.includes('healthy')))(
+		'keeps the work of every session back from $trigger after a failed reset of all sessions',
+		async ({ bufferSize, send, outcome }) => {
+			// Given
+			const harness = createKeptHarness();
+			breakWritesOfQ(harness);
+			harness.failures.set('kept-b:t1', 1);
+			harness.failures.set('kept-c:e1', 1);
+			for (const accept of Object.values(ACCEPT)) accept(harness);
+			acceptThought(harness, B, 1);
+			acceptEdges(harness, C, [edge(C, 'kept', 1)]);
+			await failReset(harness, 'global');
+			await vi.advanceTimersByTimeAsync(FLUSH_MS);
+			recover(harness);
+			const before = kept(harness);
+
+			// When
+			if (bufferSize !== undefined) harness.buffer['_triggerBackgroundDrain']();
+			const result = await send(harness.buffer);
+
+			// Then: the message stays short however many sessions there are
+			expect(harness.calls).toEqual([]);
+			if (outcome === undefined) expect(result).toBeUndefined();
+			else {
+				expect(result).toMatchObject({ reason: { withheldSessions: [Q, B, C] } });
+				expect(result).toMatchObject({
+					reason: { message: expect.stringContaining(`'${Q}' and 2 others`) },
+				});
+			}
+			expect(before.view).toMatchObject({ globalQuarantined: true, pendingThoughtCount: 3 });
+			expect(kept(harness)).toEqual(before);
+
+			// When, Then: only another reset of all sessions discards the work
+			if (harness.buffer['_shutdownSealed']) return;
+			await harness.buffer.withGlobalResetBarrier(() => harness.call('clear'));
+			await expect(drain(harness.buffer)).resolves.toBeUndefined();
+			expect(harness.calls).toEqual(['clear']);
+		}
+	);
+
+	it.each(['session', 'global'] as const)(
+		'sends nothing in the drain that waits while the clear of a %s reset fails',
+		async (scope) => {
+			// Given: the clear is running when an explicit drain starts
+			const harness = createKeptHarness();
+			const gate = Promise.withResolvers<never>();
+			breakWritesOfQ(harness);
+			acceptThought(harness, Q, 1);
+			acceptBranch(harness.buffer, Q, BRANCH, []);
+			const reset = settle(
+				scope === 'global'
+					? harness.buffer.withGlobalResetBarrier(() => gate.promise)
+					: harness.buffer.withSessionResetBarrier(Q, () => gate.promise)
+			);
+			await settleTurns();
+			recover(harness);
+			if (scope === 'session') acceptThought(harness, B, 1);
+			const draining = settle(drain(harness.buffer));
+			await settleTurns();
+			expect(harness.calls).toEqual([]);
+
+			// When
+			gate.reject(new ExpectedWriteError('clear failed'));
+
+			// Then
+			expect(await reset).toMatchObject({ reason: { message: 'clear failed' } });
+			expect(await draining).toMatchObject({ reason: WITHHELD });
+			expect(harness.calls).toEqual(scope === 'session' ? ['kept-b:t1'] : []);
+		}
+	);
+
+	it('ends the retry wait of a write whose session a failed reset quarantines', async () => {
+		// Given: a thought waits for its second attempt
+		const harness = createKeptHarness({ maxRetries: 3 });
+		harness.failures.set('kept-q:t1', 1);
+		acceptThought(harness, Q, 1);
+		const draining = settle(drain(harness.buffer));
+		await settleTurns();
+		expect(harness.delays).toHaveLength(1);
+
+		// When: an invalid reset fails before any barrier runs, and later the retry comes due
+		harness.buffer.quarantineFailedSession(Q, 'reset_failed');
+		const outcome = await draining;
+		harness.delays[0]?.resolve();
+		await settleTurns();
+
+		// Then
+		expect(outcome).toMatchObject({ reason: { ...WITHHELD, failures: [{ attempts: 1 }] } });
+		expect(harness.calls).toEqual(['kept-q:t1!']);
+	});
+
+	it('sends no late fragment of a session whose timed-out clear succeeds afterwards', async () => {
+		// Given: three thoughts are stored, the fourth fails, and the clear outlives its deadline
+		const harness = createKeptHarness();
+		for (const n of [1, 2, 3]) acceptThought(harness, Q, n);
+		await drain(harness.buffer);
+		breakWritesOfQ(harness);
+		acceptThought(harness, Q, 4);
+		const late = Promise.withResolvers<{ kind: 'fulfilled' }>();
+		const stalled = new PersistenceWriteTimeoutError(
+			10,
+			{ kind: 'clearSession', sessionId: Q },
+			late.promise
+		);
+		const reset = await settle(
+			harness.buffer.withSessionResetBarrier(Q, () => Promise.reject(stalled))
+		);
+		expect(reset).toEqual({ status: 'rejected', reason: stalled });
+
+		// When: the clear succeeds and the backend recovers
+		recover(harness);
+		late.resolve({ kind: 'fulfilled' });
+		harness.buffer.startFlushTimer();
+		await vi.advanceTimersByTimeAsync(3 * FLUSH_MS);
+
+		// Then
+		expect(harness.calls).toEqual([]);
+		expect(await settle(drain(harness.buffer))).toMatchObject({ reason: WITHHELD });
+		expect(harness.calls).toEqual([]);
+	});
+
+	it('reports a failed write, and not again that its session is withheld', async () => {
+		// Given: an explicit drain and the drain of the reset report the failing thought
+		const harness = createKeptHarness();
+		breakWritesOfQ(harness);
+		acceptThought(harness, Q, 1);
+		await failReset(harness);
+		recover(harness);
+		harness.events.length = 0;
+
+		// When: nothing is tried
+		await settle(drain(harness.buffer));
+		const withoutFailure = [...harness.events];
+		harness.failures.set('kept-b:t1', 1);
+		acceptThought(harness, B, 1);
+		await settle(drain(harness.buffer));
+
+		// Then: the report of the next failed write names the withheld session as well
+		expect(withoutFailure).toEqual([]);
+		expect(harness.events).toMatchObject([
+			{ ...WITHHELD, failures: [{ sessionId: B }, { sessionId: Q }] },
+		]);
+	});
+
+	it('does not list the old failure again in the report of a timer drain', async () => {
+		// Given
+		const harness = createKeptHarness();
+		breakWritesOfQ(harness);
+		acceptThought(harness, Q, 1);
+		await failReset(harness);
+		recover(harness);
+		harness.events.length = 0;
+
+		// When: the timer drain fails a write of a healthy session
+		harness.failures.set('kept-b:t1', 1);
+		acceptThought(harness, B, 1);
+		harness.buffer.startFlushTimer();
+		await vi.advanceTimersByTimeAsync(FLUSH_MS);
+
+		// Then
+		expect(harness.events).toMatchObject([{ failures: [{ sessionId: B }], withheldSessions: [] }]);
+	});
+
+	it('rejects with the timeout of a pending call before it names a withheld session', async () => {
+		// Given: a call for replaced edges hangs next to withheld work
+		const harness = createKeptHarness({ writeTimeout: 50 });
+		acceptThought(harness, Q, 1);
+		harness.buffer.quarantineFailedSession(Q, 'reset_failed');
+		harness.held.set('kept-b:e1', createDeferred());
+		acceptEdges(harness, B, [edge(B, 'old', 1)]);
+		const draining = settle(drain(harness.buffer));
+		await settleTurns();
+		acceptEdges(harness, B, [edge(B, 'new', 2)]);
+
+		// When
+		await vi.advanceTimersByTimeAsync(50);
+
+		// Then
+		expect(await draining).toMatchObject({
+			reason: { code: 'PERSISTENCE_WRITE_TIMEOUT', call: { kind: 'work', sessionId: B } },
+		});
+	});
+});
+
+describe('PersistenceWorkQueue withheld sessions', () => {
+	const [Q, B] = [asSessionId('queue-kept'), asSessionId('queue-free')];
+
+	function createWithholdingQueue() {
+		const withheld = new Set<SessionId>();
+		const schedule = { now: () => 0, backoffAfter: () => 0 };
+		const queue = new PersistenceWorkQueue(100, true, schedule, (id) => withheld.has(id));
+		return { queue, withheld };
+	}
+
+	it('offers no work of a withheld session and names it while it has some', () => {
+		// Given
+		const { queue, withheld } = createWithholdingQueue();
+		const kept = queue.enqueueThought(Q, createTestThought());
+		const free = queue.enqueueThought(B, createTestThought());
+		expect(queue.withheldSessions()).toEqual([]);
+
+		// When
+		withheld.add(Q);
+		const selected = new Set<string>();
+
+		// Then
+		expect(queue.hasEligibleWork(selected, 'explicit', Q)).toBe(false);
+		expect(queue.nextEligibleWork(selected, 'explicit', Q)).toBeUndefined();
+		expect(queue.nextEligibleWork(selected, 'explicit')).toBe(free);
+		expect(queue.nextEligibleWork(selected, 'explicit')).toBeUndefined();
+		expect(selected.has(kept.token)).toBe(false);
+		expect(queue.withheldSessions()).toEqual([Q]);
+		expect(queue.pendingWorkCount).toBe(2);
+
+		// When: the reset succeeds
+		queue.discardSession(Q);
+		withheld.delete(Q);
+
+		// Then
+		expect(queue.withheldSessions()).toEqual([]);
+		const next = queue.enqueueThought(Q, createTestThought());
+		expect(queue.nextEligibleWork(selected, 'explicit')).toBe(next);
+	});
+
+	it('grants no extra attempt to the failed write of a withheld session', () => {
+		// Given
+		const { queue, withheld } = createWithholdingQueue();
+		const kept = queue.enqueueThought(Q, createTestThought());
+		const selected = new Set<string>();
+		queue.nextEligibleWork(selected, 'explicit');
+		queue.acknowledgeFailure(kept, createWorkFailure(kept, 1, 'refused'));
+
+		// When, Then
+		withheld.add(Q);
+		expect(queue.rearmFailures(selected)).toBe(false);
+		expect(queue.nextEligibleWork(selected, 'explicit')).toBeUndefined();
+	});
+});
+
 describe('HistoryManager branch work in the drain', () => {
 	const SESSION = asSessionId('branch-work');
 	const HOLDER = asBranchId('holder');
