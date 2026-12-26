@@ -31,11 +31,10 @@ import { MAX_TIMER_DELAY_MS } from '../../utils.js';
  * Configuration for {@link InMemorySuspensionStore}.
  */
 export interface InMemorySuspensionStoreConfig {
-	/** Default TTL applied to records that omit `ttlMs`. Defaults to 60_000ms. */
+	/** Default TTL applied to records that omit `ttlMs`. Defaults to 300_000ms. */
 	ttlMs?: number;
 	/** Sweep interval for the background expiry timer, at most 2147483647. Defaults to 60_000ms. */
 	sweepIntervalMs?: number;
-	/** Optional logger; reserved for future diagnostic output. */
 	/** Optional logger for diagnostic output. */
 	logger?: Logger;
 }
