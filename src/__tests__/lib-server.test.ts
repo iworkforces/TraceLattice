@@ -24,7 +24,7 @@ import { asSessionId, asThoughtId } from '../contracts/ids.js';
 import type { ThoughtData } from '../core/thought.js';
 import type { Edge } from '../core/graph/Edge.js';
 import type { Summary } from '../core/compression/Summary.js';
-import { createTestThought } from './helpers/factories.js';
+import { createTestThought, hideHostSettings } from './helpers/factories.js';
 import {
 	emitOn,
 	resetChokidarMock,
@@ -34,6 +34,8 @@ import {
 	whenWatchersCreated,
 } from './helpers/chokidar-mock.js';
 import { advanceTimeAsync, useFakeTimers, useRealTimers } from './helpers/timers.js';
+
+beforeEach(() => hideHostSettings());
 
 beforeEach(() => {
 	resetChokidarMock();

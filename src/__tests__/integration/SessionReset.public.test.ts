@@ -2,7 +2,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it } from 'vitest';
 
 import {
 	asBranchId,
@@ -26,6 +26,7 @@ import { InMemorySuspensionStore } from '../../core/tools/InMemorySuspensionStor
 import { ERROR_CODES } from '../../errors.js';
 import { createServer } from '../../lib.js';
 import { ServerConfig } from '../../ServerConfig.js';
+import { hideHostSettings } from '../helpers/factories.js';
 
 function testEdge(sessionId: SessionId): Edge {
 	return {
@@ -50,6 +51,8 @@ function testSummary(sessionId: SessionId): Summary {
 		createdAt: 1,
 	};
 }
+
+beforeEach(() => hideHostSettings());
 
 describe('public reset surface', () => {
 	it('rejects malformed explicit identity before mutation and preserves caller input', async () => {

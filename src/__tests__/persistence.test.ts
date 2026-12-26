@@ -1,9 +1,11 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { mkdirSync, rmSync, existsSync, readdirSync, writeFileSync } from 'node:fs';
+import { existsSync, readdirSync, writeFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { tmpdir } from 'node:os';
-import { createTestThought as createBaseTestThought } from './helpers/factories.js';
+import {
+	createTestDirectory,
+	createTestThought as createBaseTestThought,
+} from './helpers/factories.js';
 import { asBranchId } from '../contracts/ids.js';
 import { MemoryPersistence } from '../persistence/MemoryPersistence.js';
 import { FilePersistence } from '../persistence/FilePersistence.js';
@@ -309,8 +311,7 @@ describe('FilePersistence', () => {
 
 	beforeEach(() => {
 		// Create a temporary directory for testing
-		testDir = join(tmpdir(), `claude-persistence-test-${Date.now()}`);
-		mkdirSync(testDir, { recursive: true });
+		testDir = createTestDirectory('claude-persistence-test-');
 
 		// Create backend with test directory
 		backend = new FilePersistence({ dataDir: testDir });
@@ -318,10 +319,6 @@ describe('FilePersistence', () => {
 
 	afterEach(async () => {
 		await backend.close();
-		// Clean up test directory
-		if (existsSync(testDir)) {
-			rmSync(testDir, { recursive: true, force: true });
-		}
 	});
 
 	describe('saveThought and loadHistory', () => {
@@ -965,7 +962,7 @@ describe('createPersistenceBackend', () => {
 	});
 
 	it('should create file backend when specified', async () => {
-		const testDir = join(tmpdir(), `claude-factory-test-${Date.now()}`);
+		const testDir = createTestDirectory('claude-factory-test-');
 
 		const config: PersistenceConfig = {
 			enabled: true,
@@ -978,15 +975,10 @@ describe('createPersistenceBackend', () => {
 		expect(backend).toBeInstanceOf(FilePersistence);
 		expect((backend as FilePersistence).getDataDir()).toBe(testDir);
 		await backend?.close();
-
-		// Cleanup
-		if (existsSync(testDir)) {
-			rmSync(testDir, { recursive: true, force: true });
-		}
 	});
 
 	it('should acquire file writer ownership before returning from the factory', async () => {
-		const testDir = join(tmpdir(), `claude-factory-owner-${Date.now()}`);
+		const testDir = createTestDirectory('claude-factory-owner-');
 		const config: PersistenceConfig = {
 			enabled: true,
 			backend: 'file',
@@ -1000,9 +992,6 @@ describe('createPersistenceBackend', () => {
 			});
 		} finally {
 			await owner?.close();
-			if (existsSync(testDir)) {
-				rmSync(testDir, { recursive: true, force: true });
-			}
 		}
 	});
 
@@ -1033,8 +1022,7 @@ describe('PersistenceBackend Interface Compliance', () => {
 	});
 
 	it('FilePersistence should comply with interface', async () => {
-		const testDir = join(tmpdir(), `compliance-test-${Date.now()}`);
-		mkdirSync(testDir, { recursive: true });
+		const testDir = createTestDirectory('compliance-test-');
 
 		const backend = new FilePersistence({ dataDir: testDir });
 
@@ -1044,9 +1032,6 @@ describe('PersistenceBackend Interface Compliance', () => {
 		expect(await backend.loadHistoryForSession(TEST_SESSION_ID)).toHaveLength(0);
 		expect(await backend.healthy()).toBe(true);
 		await backend.close();
-
-		// Cleanup
-		rmSync(testDir, { recursive: true, force: true });
 	});
 });
 
@@ -1054,12 +1039,7 @@ describe('FilePersistence — edge persistence roundtrip', () => {
 	let testDir: string;
 
 	beforeEach(() => {
-		testDir = join(tmpdir(), `edge-roundtrip-${Date.now()}-${Math.random().toString(36).slice(2)}`);
-		mkdirSync(testDir, { recursive: true });
-	});
-
-	afterEach(() => {
-		rmSync(testDir, { recursive: true, force: true });
+		testDir = createTestDirectory('edge-roundtrip-');
 	});
 
 	it('saves edges then loads them back identically (sorted by createdAt)', async () => {

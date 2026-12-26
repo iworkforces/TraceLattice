@@ -7,6 +7,9 @@ import type { Logger } from '../logger/StructuredLogger.js';
 import type { Tool } from '../types/tool.js';
 import { ToolRegistry } from '../registry/ToolRegistry.js';
 import { ConfigLoader } from '../config/ConfigLoader.js';
+import { hideHostSettings } from './helpers/factories.js';
+
+beforeEach(() => hideHostSettings());
 
 vi.mock('node:fs/promises', async (importOriginal) => {
 	const actual = await importOriginal<typeof FileSystem>();

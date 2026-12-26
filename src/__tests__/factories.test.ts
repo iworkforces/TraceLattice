@@ -1,5 +1,15 @@
-import { describe, it, expect } from 'vitest';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { afterEach, describe, it, expect, onTestFinished, vi } from 'vitest';
+import { ConfigLoader } from '../config/ConfigLoader.js';
+import { createServer } from '../lib.js';
+import { ServerConfig } from '../ServerConfig.js';
 import {
+	cleanServerOptions,
+	createTestDirectory,
+	hideHostSettings,
+	hostFreeEnvironment,
 	createTestThought,
 	createToolRecommendation,
 	createSkillRecommendation,
@@ -241,5 +251,112 @@ describe('factories', () => {
 			expect(manager.getAvailableMcpTools('test-session')).toBeUndefined();
 			expect(manager.getAvailableSkills('test-session')).toBeUndefined();
 		});
+	});
+});
+
+/** A config file, a skill and a tool, as a developer's own `.claude` and `.agents` folders hold them. */
+function writeHostSettings(root: string): void {
+	const files = {
+		'.claude/config.json': JSON.stringify({ maxBranchSize: 7, features: { dagEdges: false } }),
+		'.claude/skills/host-skill/SKILL.md': '---\nname: host-skill\ndescription: host\n---\n',
+		'.agents/skills/agent-skill/SKILL.md': '---\nname: agent-skill\ndescription: host\n---\n',
+		'.claude/tools/host-tool.tool.md':
+			'---\nname: host-tool\ndescription: host\ninputSchema:\n  type: object\n---\n',
+	};
+	for (const [path, content] of Object.entries(files)) {
+		mkdirSync(dirname(join(root, path)), { recursive: true });
+		writeFileSync(join(root, path), content);
+	}
+}
+
+describe('host isolation', () => {
+	afterEach(() => {
+		vi.unstubAllEnvs();
+	});
+
+	it.each(['home directory', 'working directory'])(
+		'keeps variables, the config file, skills and tools of the %s out of a clean server',
+		async (location) => {
+			const defaults = new ServerConfig();
+			const host = createTestDirectory('tracelattice-host-');
+			writeHostSettings(host);
+			vi.stubEnv('TRACELATTICE_MAX_BRANCHES', '0');
+			vi.stubEnv('TRACELATTICE_FEATURES_NEW_THOUGHT_TYPES', 'false');
+			const workingDirectory = process.cwd();
+			onTestFinished(() => process.chdir(workingDirectory));
+			if (location === 'home directory') vi.stubEnv('HOME', host);
+			else process.chdir(host);
+
+			const server = await createServer(cleanServerOptions({ maxHistorySize: 10 }));
+			onTestFinished(() => server.dispose());
+
+			const config = server.getContainer().resolve('Config');
+			expect(config.maxHistorySize).toBe(10);
+			expect(config.maxBranches).toBe(defaults.maxBranches);
+			expect(config.maxBranchSize).toBe(defaults.maxBranchSize);
+			expect(config.features).toEqual(defaults.features);
+			expect(server.skills.getAll()).toEqual([]);
+			expect(server.tools.getAll().map((tool) => tool.name)).toEqual(['sequentialthinking_tools']);
+		}
+	);
+
+	it('hides host settings from one test and puts them back afterwards', () => {
+		vi.stubEnv('TRACELATTICE_MAX_BRANCHES', '0');
+		vi.stubEnv('UNRELATED_HOST_VARIABLE', 'kept');
+		const hostHome = homedir();
+
+		const restore = hideHostSettings();
+
+		expect(homedir()).not.toBe(hostHome);
+		expect(existsSync(homedir())).toBe(false);
+		expect(process.env.TRACELATTICE_MAX_BRANCHES).toBeUndefined();
+		expect(process.env.UNRELATED_HOST_VARIABLE).toBe('kept');
+
+		process.env.TRACELATTICE_SET_BY_A_TEST = 'left behind';
+		restore();
+
+		expect(process.env.TRACELATTICE_MAX_BRANCHES).toBe('0');
+		expect(process.env.TRACELATTICE_SET_BY_A_TEST).toBeUndefined();
+		expect(homedir()).toBe(hostHome);
+	});
+
+	it('keeps a config file in the working directory away from a test that hides host settings', () => {
+		const host = createTestDirectory('tracelattice-host-');
+		writeHostSettings(host);
+		const workingDirectory = process.cwd();
+		onTestFinished(() => process.chdir(workingDirectory));
+		process.chdir(host);
+		const hostDirectory = process.cwd();
+
+		const restore = hideHostSettings();
+		const seen = new ConfigLoader().load();
+		restore();
+
+		expect(seen).toEqual({});
+		expect(process.cwd()).toBe(hostDirectory);
+	});
+
+	it('gives a child process an environment without the host settings', () => {
+		vi.stubEnv('TRACELATTICE_MAX_BRANCHES', '0');
+		vi.stubEnv('UNRELATED_HOST_VARIABLE', 'kept');
+
+		const environment = hostFreeEnvironment();
+
+		expect(environment.TRACELATTICE_MAX_BRANCHES).toBeUndefined();
+		expect(environment.UNRELATED_HOST_VARIABLE).toBe('kept');
+		expect(environment.HOME).toBeDefined();
+		expect(existsSync(environment.HOME!)).toBe(false);
+		expect(process.env.TRACELATTICE_MAX_BRANCHES).toBe('0');
+	});
+
+	it('gives every call its own directory and removes it when the test finishes', () => {
+		const made: string[] = [];
+		// Finish hooks run last-registered first, so this one sees the removal.
+		onTestFinished(() => expect(made.filter((path) => existsSync(path))).toEqual([]));
+
+		made.push(createTestDirectory('factory-'), createTestDirectory('factory-'));
+
+		expect(new Set(made).size).toBe(2);
+		expect(made.every((path) => existsSync(path))).toBe(true);
 	});
 });

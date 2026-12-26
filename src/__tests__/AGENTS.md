@@ -25,6 +25,9 @@ Mirror `src/foo/Bar.ts` → `src/__tests__/foo/Bar.test.ts` for **new** files. O
 ## CONVENTIONS
 
 - Feature flags via **constructor**, never env.
+- Temporary directories: `createTestDirectory(prefix)`. Never name one by the clock. Two `npm test` runs may share one `TMPDIR`, so do not assert on what else is in `tmpdir()`.
+- A server that needs no host configuration: `createServer(cleanServerOptions({ … }))`; no `TRACELATTICE_*` variable, config file or skill/tool folder reaches it.
+- A test that reads host settings (`TRACELATTICE_*`, a config file, a skill or tool folder; any `createServer` without `config`): `beforeEach(() => hideHostSettings())`. It also points `HOME` at a directory that does not exist and moves to `/`, so build paths from `import.meta.url` there. Undo every other env or cwd change too (`vi.unstubAllEnvs()`, `process.chdir` back).
 - Spread only asserted fields on `createTestThought`.
 - Branded IDs: `createTestSessionId()` etc. — not `generateUlid`.
 - One concern per `it`. `it.skip` / `skipIf` needs a local comment.

@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import type { ToolAwareSequentialThinkingServer } from '../lib.js';
 import { createServer } from '../lib.js';
+import { cleanServerOptions } from './helpers/factories.js';
 
 import { asBranchId, asSessionId } from '../contracts/ids.js';
 import { createTestThought } from './helpers/factories.js';
@@ -11,7 +12,7 @@ describe('ToolAwareSequentialThinkingServer Integration', () => {
 	let server: ToolAwareSequentialThinkingServer;
 
 	beforeEach(async () => {
-		server = await createServer({ maxHistorySize: 10 });
+		server = await createServer(cleanServerOptions({ maxHistorySize: 10 }));
 	});
 
 	it('should process complete thought sequence', async () => {
@@ -118,7 +119,7 @@ describe('ToolAwareSequentialThinkingServer Integration', () => {
 	});
 
 	it('should limit history size', async () => {
-		const smallServer = await createServer({ maxHistorySize: 3 });
+		const smallServer = await createServer(cleanServerOptions({ maxHistorySize: 3 }));
 
 		// Add 5 thoughts
 		for (let i = 1; i <= 5; i++) {

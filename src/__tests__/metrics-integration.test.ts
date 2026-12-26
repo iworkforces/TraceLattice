@@ -13,6 +13,7 @@ import { HttpTransport } from '../transport/HttpTransport.js';
 import type { ThoughtData } from '../core/thought.js';
 import { asSessionId, asThoughtId } from '../contracts/ids.js';
 import { getListeningPort } from './integration/ProtocolHarness.js';
+import { hideHostSettings } from './helpers/factories.js';
 
 const METRICS_SESSION = asSessionId('metrics-session');
 
@@ -84,6 +85,8 @@ function httpRequest(options: {
 		req.end();
 	});
 }
+
+beforeEach(() => hideHostSettings());
 
 describe('Metrics Integration', () => {
 	let server: ToolAwareSequentialThinkingServer;

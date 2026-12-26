@@ -1,9 +1,9 @@
-import { mkdtempSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
+import { createTestDirectory } from '../../helpers/factories.js';
 import { runBattleTest } from './runner.js';
 import { CATEGORY_NAMES } from './types.js';
 
@@ -59,7 +59,7 @@ function createBaseline(options: BaselineOptions): BaselineRecord {
 }
 
 function writeJsonFixture(fileName: string, value: unknown): string {
-	const directory = mkdtempSync(join(tmpdir(), 'tracelattice-battle-runner-'));
+	const directory = createTestDirectory('tracelattice-battle-runner-');
 	const path = join(directory, fileName);
 	writeFileSync(path, JSON.stringify(value), 'utf8');
 	return path;

@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 vi.mock('node:fs', () => ({
 	readFileSync: vi.fn(),
@@ -12,6 +12,7 @@ import { readFileSync, existsSync } from 'node:fs';
 import { ConfigLoader } from '../config/ConfigLoader.js';
 import { ConfigurationError } from '../errors.js';
 import { ServerConfig } from '../ServerConfig.js';
+import { hideHostSettings } from './helpers/factories.js';
 
 const mockReadFileSync = readFileSync as unknown as ReturnType<typeof vi.fn>;
 const mockExistsSync = existsSync as unknown as ReturnType<typeof vi.fn>;
@@ -25,18 +26,7 @@ describe('ConfigLoader', () => {
 		mockReadFileSync.mockImplementation(() => '');
 	});
 
-	afterEach(() => {
-		delete process.env.TRACELATTICE_CONFIG;
-		delete process.env.TRACELATTICE_MAX_HISTORY_SIZE;
-		delete process.env.TRACELATTICE_MAX_BRANCHES;
-		delete process.env.TRACELATTICE_MAX_BRANCH_SIZE;
-		delete process.env.TRACELATTICE_LOG_LEVEL;
-		delete process.env.TRACELATTICE_PRETTY_LOG;
-		delete process.env.TRACELATTICE_SKILL_DIRS;
-		delete process.env.TRACELATTICE_TOOL_DIRS;
-		delete process.env.TRACELATTICE_DISCOVERY_CACHE_TTL;
-		delete process.env.TRACELATTICE_DISCOVERY_CACHE_MAX_SIZE;
-	});
+	beforeEach(() => hideHostSettings());
 
 	describe('constructor', () => {
 		it('should use default search paths when no custom path', () => {
@@ -545,10 +535,6 @@ describe('ConfigLoader', () => {
 
 	describe('persistenceMaxPendingThoughtsPerSession', () => {
 		const ENV_NAME = 'TRACELATTICE_PERSISTENCE_MAX_PENDING_THOUGHTS_PER_SESSION';
-
-		afterEach(() => {
-			delete process.env[ENV_NAME];
-		});
 
 		it('should load the setting from JSON and YAML files', () => {
 			loader = new ConfigLoader();

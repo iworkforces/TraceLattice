@@ -1,7 +1,8 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ConfigLoader, type ConfigFileOptions } from '../../config/ConfigLoader.js';
 import { ConfigurationError } from '../../errors.js';
 import { ServerConfig } from '../../ServerConfig.js';
+import { hideHostSettings } from '../helpers/factories.js';
 
 const LEGACY_ENVIRONMENT_KEYS = [
 	'MAX_HISTORY_SIZE',
@@ -15,6 +16,8 @@ const LEGACY_ENVIRONMENT_KEYS = [
 	'DISCOVERY_CACHE_MAX_SIZE',
 	'SESSION_MAX_PER_OWNER',
 ] as const;
+
+beforeEach(() => hideHostSettings());
 
 afterEach(() => {
 	vi.unstubAllEnvs();

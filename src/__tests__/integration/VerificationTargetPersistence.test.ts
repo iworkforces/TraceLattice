@@ -2,10 +2,11 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as v from 'valibot';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { asSessionId } from '../../contracts/ids.js';
 import { createServer } from '../../lib.js';
+import { hideHostSettings } from '../helpers/factories.js';
 
 const RESPONSE_SCHEMA = v.object({
 	confidence_signals: v.object({
@@ -56,6 +57,8 @@ async function fileServer(dataDir: string, loadFromPersistence: boolean): Promis
 	servers.add(server);
 	return server;
 }
+
+beforeEach(() => hideHostSettings());
 
 afterEach(async () => {
 	for (const server of servers) await server.dispose();

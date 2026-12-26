@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import type { ToolAwareSequentialThinkingServer } from '../lib.js';
 import { createServer } from '../lib.js';
+import { cleanServerOptions } from './helpers/factories.js';
 import type { Tool } from '../types/tool.js';
 import type { Skill } from '../types/skill.js';
 import type { ThoughtData } from '../core/thought.js';
@@ -12,7 +13,7 @@ describe('CRUD Operations', () => {
 	let server: ToolAwareSequentialThinkingServer;
 
 	beforeEach(async () => {
-		server = await createServer({ maxHistorySize: 10 });
+		server = await createServer(cleanServerOptions({ maxHistorySize: 10 }));
 	});
 
 	describe('Tool CRUD', () => {

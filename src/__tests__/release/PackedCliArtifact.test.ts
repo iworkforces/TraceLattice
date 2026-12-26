@@ -1013,19 +1013,20 @@ describe('packed CLI artifact contract', () => {
 		if (!missingImport) throw new Error('missing root import fixture case is required');
 		const packageDirectory = await createFixture(missingImport);
 		const loader = await createCleanupFailureLoader();
-		const before = new Set(
-			(await readdir(tmpdir())).filter((entry) => /^tracelattice-(?:pack|consumer)-/.test(entry))
-		);
+		const temporaryDirectory = await mkdtemp(join(tmpdir(), 'tracelattice-verifier-tmp-'));
+		temporaryRoots.push(temporaryDirectory);
+		const environment = await createShimEnvironment('array');
+		environment.TMPDIR = temporaryDirectory;
 		// When
-		const result = await runVerifier(packageDirectory, { loader });
+		const result = await runVerifier(packageDirectory, { loader, env: environment });
 		// Then
 		expect(result.code).not.toBe(0);
 		expect(result.stderr).toContain('PACKED_EXPORT_MISSING: . import');
 		expect(result.stderr).toContain('injected consumer cleanup rejection');
 		expect(result.stderr).toContain('PACK_SUCCEEDED=true');
 		expect(result.stderr).toContain('INSTALL_SUCCEEDED=true');
-		const leaked = (await readdir(tmpdir())).filter(
-			(entry) => /^tracelattice-(?:pack|consumer)-/.test(entry) && !before.has(entry)
+		const leaked = (await readdir(temporaryDirectory)).filter((entry) =>
+			/^tracelattice-(?:pack|consumer)-/.test(entry)
 		);
 		expect(leaked).toEqual([]);
 	}, 120_000);
@@ -1038,19 +1039,20 @@ describe('packed CLI artifact contract', () => {
 		if (!brokenRuntime) throw new Error('broken runtime fixture case is required');
 		const packageDirectory = await createFixture(brokenRuntime);
 		const loader = await createCleanupFailureLoader();
-		const before = new Set(
-			(await readdir(tmpdir())).filter((entry) => /^tracelattice-(?:pack|consumer)-/.test(entry))
-		);
+		const temporaryDirectory = await mkdtemp(join(tmpdir(), 'tracelattice-verifier-tmp-'));
+		temporaryRoots.push(temporaryDirectory);
+		const environment = await createShimEnvironment('array');
+		environment.TMPDIR = temporaryDirectory;
 		// When
-		const result = await runVerifier(packageDirectory, { loader });
+		const result = await runVerifier(packageDirectory, { loader, env: environment });
 		// Then
 		expect(result.code).not.toBe(0);
 		expect(result.stderr).toContain('PACKED_LIBRARY_RUNTIME_FAILED');
 		expect(result.stderr).toContain('injected consumer cleanup rejection');
 		expect(result.stderr).toContain('PACK_SUCCEEDED=true');
 		expect(result.stderr).toContain('INSTALL_SUCCEEDED=true');
-		const leaked = (await readdir(tmpdir())).filter(
-			(entry) => /^tracelattice-(?:pack|consumer)-/.test(entry) && !before.has(entry)
+		const leaked = (await readdir(temporaryDirectory)).filter((entry) =>
+			/^tracelattice-(?:pack|consumer)-/.test(entry)
 		);
 		expect(leaked).toEqual([]);
 	}, 120_000);

@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Readable, Writable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
+import { HOST_FREE_DIRECTORY, hostFreeEnvironment } from '../helpers/factories.js';
 
 export class ShutdownContractFixtureError extends Error {
 	override readonly name = 'ShutdownContractFixtureError';
@@ -120,11 +121,10 @@ function captureChild(child: ChildProcess): RunningProcess {
 export function spawnCli(environment: NodeJS.ProcessEnv): RunningProcess {
 	return captureChild(
 		spawn(process.execPath, [builtCli], {
-			cwd: repositoryRoot,
+			cwd: HOST_FREE_DIRECTORY,
 			env: {
-				...process.env,
+				...hostFreeEnvironment(),
 				TRACELATTICE_PRETTY_LOG: 'false',
-				TRACELATTICE_SHUTDOWN_DEADLINE_MS: undefined,
 				...environment,
 			},
 			stdio: ['pipe', 'pipe', 'pipe'] as const,
@@ -135,7 +135,7 @@ export function spawnCli(environment: NodeJS.ProcessEnv): RunningProcess {
 export function spawnFixture(mode: FixtureMode): RunningFixture {
 	const child = spawn(process.execPath, ['--unhandled-rejections=strict', fixtureScript, mode], {
 		cwd: repositoryRoot,
-		env: { ...process.env, TRACELATTICE_PRETTY_LOG: 'false' },
+		env: { ...hostFreeEnvironment(), TRACELATTICE_PRETTY_LOG: 'false' },
 		stdio: ['pipe', 'pipe', 'pipe', 'ipc'] as const,
 	});
 	const running = captureChild(child);

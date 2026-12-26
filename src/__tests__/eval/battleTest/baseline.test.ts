@@ -1,9 +1,9 @@
-import { mkdtempSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
+import { createTestDirectory } from '../../helpers/factories.js';
 import {
 	BaselineFileMissingError,
 	MalformedBaselineError,
@@ -30,7 +30,7 @@ const validCategoryAverages = {
 } satisfies BaselineRecord['categoryAverages'];
 
 function tempJsonPath(fileName: string): string {
-	const directory = mkdtempSync(join(tmpdir(), 'tracelattice-baseline-'));
+	const directory = createTestDirectory('tracelattice-baseline-');
 	return join(directory, fileName);
 }
 
@@ -110,7 +110,7 @@ describe('loadBaseline', () => {
 
 	it('throws a typed missing-file error when the baseline file is absent', () => {
 		// Given
-		const directory = mkdtempSync(join(tmpdir(), 'tracelattice-baseline-'));
+		const directory = createTestDirectory('tracelattice-baseline-');
 		const path = join(directory, 'missing-baseline.json');
 
 		// When
@@ -179,7 +179,7 @@ describe('loadOverrides', () => {
 
 	it('returns an empty list when the overrides file is absent', () => {
 		// Given
-		const directory = mkdtempSync(join(tmpdir(), 'tracelattice-baseline-'));
+		const directory = createTestDirectory('tracelattice-baseline-');
 		const path = join(directory, 'missing-overrides.json');
 
 		// When

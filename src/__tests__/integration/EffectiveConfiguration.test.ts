@@ -20,6 +20,7 @@ import { SkillRegistry } from '../../registry/SkillRegistry.js';
 import { ToolRegistry } from '../../registry/ToolRegistry.js';
 import { SEQUENTIAL_THINKING_TOOL } from '../../schema.js';
 import { ServerConfig } from '../../ServerConfig.js';
+import { hideHostSettings } from '../helpers/factories.js';
 
 const SuspendedResponseSchema = v.object({
 	status: v.literal('suspended'),
@@ -110,6 +111,9 @@ function toolDocument(name: string, description: string): string {
 		'# Body',
 	].join('\n');
 }
+
+// Registered first, so the snapshot below records the hidden environment.
+beforeEach(() => hideHostSettings());
 
 beforeEach(() => {
 	originalEnvironment.clear();

@@ -1,7 +1,7 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdirSync, rmSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
+import { describe, it, expect, beforeEach } from 'vitest';
+import { mkdirSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
-import { tmpdir } from 'node:os';
+import { createTestDirectory } from './helpers/factories.js';
 
 describe('Skill Discovery', () => {
 	let testSkillDir: string;
@@ -40,15 +40,7 @@ This should be discovered when both files exist.`;
 
 	beforeEach(() => {
 		// Create a temporary directory for testing
-		testSkillDir = join(tmpdir(), `claude-skills-test-${Date.now()}`);
-		mkdirSync(testSkillDir, { recursive: true });
-	});
-
-	afterEach(() => {
-		// Clean up test directory
-		if (existsSync(testSkillDir)) {
-			rmSync(testSkillDir, { recursive: true, force: true });
-		}
+		testSkillDir = createTestDirectory('claude-skills-test-');
 	});
 
 	it('should discover skill from SKILL.md (uppercase)', () => {

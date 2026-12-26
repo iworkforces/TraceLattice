@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { asSessionId, type SessionId } from '../../contracts/ids.js';
 import { SessionManager, type SessionLike } from '../../core/SessionManager.js';
 import type { Logger } from '../../logger/StructuredLogger.js';
+import { hideHostSettings } from '../helpers/factories.js';
 
 interface TestSession extends SessionLike {
 	readonly id: string;
@@ -40,6 +41,8 @@ function session(id: string, lastAccessedAt: number, owner?: string): TestSessio
 function eligible(): boolean {
 	return true;
 }
+
+beforeEach(() => hideHostSettings());
 
 beforeEach(() => {
 	vi.useFakeTimers();

@@ -32,6 +32,15 @@ function handler(event: string): WatcherEventHandler {
 	return (path) => emitOn(latestWatcher(), event, path);
 }
 
+beforeEach(() => {
+	vi.stubEnv('TRACELATTICE_WATCHER_VERBOSE', undefined);
+	vi.stubEnv('WATCHER_VERBOSE', undefined);
+});
+
+afterEach(() => {
+	vi.unstubAllEnvs();
+});
+
 describe('SkillWatcher', () => {
 	let registry: SkillRegistry;
 	let logger: Logger;
@@ -46,8 +55,6 @@ describe('SkillWatcher', () => {
 	});
 
 	afterEach(() => {
-		delete process.env.WATCHER_VERBOSE;
-		delete process.env.TRACELATTICE_WATCHER_VERBOSE;
 		vi.restoreAllMocks();
 	});
 

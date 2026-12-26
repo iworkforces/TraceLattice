@@ -12,32 +12,21 @@ import { readFileSync, existsSync } from 'node:fs';
 import { ConfigLoader } from '../../config/ConfigLoader.js';
 import { ConfigurationError } from '../../errors.js';
 import { ServerConfig } from '../../ServerConfig.js';
+import { hideHostSettings } from '../helpers/factories.js';
 
 const mockReadFileSync = readFileSync as unknown as ReturnType<typeof vi.fn>;
 const mockExistsSync = existsSync as unknown as ReturnType<typeof vi.fn>;
-
-const FEATURE_ENV_VARS = [
-	'TRACELATTICE_FEATURES_DAG_EDGES',
-	'TRACELATTICE_FEATURES_REASONING_STRATEGY',
-	'TRACELATTICE_FEATURES_CALIBRATION',
-	'TRACELATTICE_FEATURES_COMPRESSION',
-	'TRACELATTICE_FEATURES_TOOL_INTERLEAVE',
-	'TRACELATTICE_FEATURES_NEW_THOUGHT_TYPES',
-	'TRACELATTICE_FEATURES_OUTCOME_RECORDING',
-	'TRACELATTICE_TOOL_INTERLEAVE_TTL_MS',
-	'TRACELATTICE_TOOL_INTERLEAVE_SWEEP_MS',
-];
 
 describe('ConfigLoader feature flags', () => {
 	beforeEach(() => {
 		vi.clearAllMocks();
 		mockExistsSync.mockReturnValue(false);
 		mockReadFileSync.mockImplementation(() => '');
-		for (const v of FEATURE_ENV_VARS) delete process.env[v];
 	});
 
+	beforeEach(() => hideHostSettings());
+
 	afterEach(() => {
-		for (const v of FEATURE_ENV_VARS) delete process.env[v];
 		vi.restoreAllMocks();
 	});
 

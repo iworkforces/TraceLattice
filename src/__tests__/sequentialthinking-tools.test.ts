@@ -6,6 +6,7 @@ import { createServer } from '../lib.js';
 import type { SkillRecommendation } from '../types/skill.js';
 import type { ToolRecommendation } from '../types/tool.js';
 import { asSessionId } from '../contracts/ids.js';
+import { cleanServerOptions } from './helpers/factories.js';
 
 import { asBranchId } from '../contracts/ids.js';
 import type { StrategyDecision } from '../contracts/strategy.js';
@@ -87,7 +88,7 @@ describe('tracelattice MCP Tool', () => {
 	let server: ToolAwareSequentialThinkingServer;
 
 	beforeEach(async () => {
-		server = await createServer({ maxHistorySize: 10 });
+		server = await createServer(cleanServerOptions({ maxHistorySize: 10 }));
 	});
 
 	describe('1. Basic Functionality Tests', () => {
@@ -387,7 +388,7 @@ describe('tracelattice MCP Tool', () => {
 		});
 
 		it('3.2 History Size Limit - should validate history trimming when exceeding maxHistorySize', async () => {
-			const smallServer = await createServer({ maxHistorySize: 3 });
+			const smallServer = await createServer(cleanServerOptions({ maxHistorySize: 3 }));
 
 			// Add 5 thoughts
 			for (let i = 1; i <= 5; i++) {
@@ -989,8 +990,8 @@ describe('tracelattice MCP Tool', () => {
 
 		it('8.2 Concurrent Session Isolation - should validate separate server instances maintain separate state', async () => {
 			// Create two separate server instances
-			const server1 = await createServer({ maxHistorySize: 10 });
-			const server2 = await createServer({ maxHistorySize: 10 });
+			const server1 = await createServer(cleanServerOptions({ maxHistorySize: 10 }));
+			const server2 = await createServer(cleanServerOptions({ maxHistorySize: 10 }));
 
 			// Process thoughts on both servers
 			await server1.processThought(
@@ -1142,7 +1143,7 @@ describe('tracelattice MCP Tool', () => {
 		let server: ToolAwareSequentialThinkingServer;
 
 		beforeEach(async () => {
-			server = await createServer({ maxHistorySize: 100 });
+			server = await createServer(cleanServerOptions({ maxHistorySize: 100 }));
 		});
 
 		it('9.1 Chain B does not inherit Chain A thought_history_length', async () => {

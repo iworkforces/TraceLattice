@@ -166,7 +166,7 @@ describe('SequentialThinkingSchema', () => {
 	});
 
 	it('should validate confidence range 0-1', () => {
-		const invalidTool = { ...validInput };
+		const invalidTool = structuredClone(validInput);
 		if (invalidTool.current_step && invalidTool.current_step.recommended_tools) {
 			invalidTool.current_step.recommended_tools[0]!.confidence = 1.5;
 		}

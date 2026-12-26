@@ -1,4 +1,10 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { onTestFinished } from 'vitest';
 import type { ThoughtData } from '../../core/thought.js';
+import type { ServerOptions } from '../../lib.js';
+import { ServerConfig, type ServerConfigOptions } from '../../ServerConfig.js';
 import type { IToolRegistry } from '../../contracts/interfaces.js';
 import {
 	asSessionId,
@@ -55,6 +61,73 @@ export class SignalingLogger extends NullLogger {
 		this._waiters.delete(message);
 		for (const resolve of waiters) resolve();
 	}
+}
+
+// === Host Isolation ===
+
+/** A home directory that does not exist, so nothing is found in it. */
+const NO_HOME = '/nonexistent/tracelattice-home';
+
+/** A working directory with no `.claude` or `.agents` folder: the file system root. */
+export const HOST_FREE_DIRECTORY = '/';
+
+const isServerSetting = (name: string): boolean => name.startsWith('TRACELATTICE_');
+
+/** A new directory under the OS temp directory, removed when the current test finishes. */
+export function createTestDirectory(prefix: string): string {
+	const directory = mkdtempSync(join(tmpdir(), prefix));
+	onTestFinished(() => rmSync(directory, { recursive: true, force: true }));
+	return directory;
+}
+
+/**
+ * `createServer` options that take nothing from the host: with a ready `config` the server reads no
+ * setting variable and no config file, and it scans no skill or tool folder.
+ */
+export function cleanServerOptions(options: ServerConfigOptions = {}): ServerOptions {
+	return { config: new ServerConfig({ ...options, skillDirs: [], toolDirs: [] }) };
+}
+
+/**
+ * The environment for a child server: the host's, without its settings and home directory. Start the
+ * child in `HOST_FREE_DIRECTORY`, so it reads no config file from the working directory either.
+ */
+export function hostFreeEnvironment(): NodeJS.ProcessEnv {
+	const kept = Object.entries(process.env).filter(([name]) => !isServerSetting(name));
+	return { ...Object.fromEntries(kept), HOME: NO_HOME };
+}
+
+/**
+ * Hides the host's settings from one test: the `TRACELATTICE_*` variables, and the config files,
+ * skill folders and tool folders of the home and working directories, by pointing `HOME` at a
+ * directory that does not exist and moving to `HOST_FREE_DIRECTORY`. It calls nothing in `node:fs`
+ * or `node:os`, so it works where those are mocked. Use as `beforeEach(() => hideHostSettings())`:
+ * the returned cleanup drops the variables the test set and puts the host's values and working
+ * directory back.
+ */
+export function hideHostSettings(): () => void {
+	const take = (): Array<[string, string]> => {
+		const taken: Array<[string, string]> = [];
+		for (const [name, value] of Object.entries(process.env)) {
+			if (value === undefined) continue;
+			if (!isServerSetting(name)) continue;
+			taken.push([name, value]);
+			delete process.env[name];
+		}
+		return taken;
+	};
+	const host = take();
+	const hostHome = process.env.HOME;
+	const hostDirectory = process.cwd();
+	process.env.HOME = NO_HOME;
+	process.chdir(HOST_FREE_DIRECTORY);
+	return () => {
+		process.chdir(hostDirectory);
+		take();
+		for (const [name, value] of host) process.env[name] = value;
+		if (hostHome === undefined) delete process.env.HOME;
+		else process.env.HOME = hostHome;
+	};
 }
 
 // === Branded ID Helpers ===
