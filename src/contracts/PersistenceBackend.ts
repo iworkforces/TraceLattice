@@ -11,7 +11,6 @@ export interface PersistenceBackend {
 	 * Implementations must retract every retained stable-ID copy of `targetThoughtId`, append
 	 * `thought`, and apply retention as one all-or-none operation. This is a required contract,
 	 * including for custom backends: callers do not probe for it or fall back to ordinary writes.
-	 * The ordinary persistence methods keep their existing contracts.
 	 */
 	saveBacktrackForSession(
 		sessionId: SessionId,
@@ -19,6 +18,13 @@ export interface PersistenceBackend {
 		targetThoughtId: ThoughtId
 	): Promise<void>;
 	loadHistoryForSession(sessionId: SessionId): Promise<ThoughtData[]>;
+	/**
+	 * Replace one stored branch.
+	 *
+	 * A saved thought can be retracted while other stored copies of it are not marked yet, in data
+	 * from before 2.2.0. An implementation that refuses copies that differ must mark those copies in
+	 * the same write, otherwise every later save of such a branch fails.
+	 */
 	saveBranchForSession(
 		sessionId: SessionId,
 		branchId: BranchId,
