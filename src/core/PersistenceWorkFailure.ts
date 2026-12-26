@@ -9,8 +9,9 @@ import { assertNever } from '../utils.js';
 
 /**
  * @param work - Work the failure is attributed to; its payload is not copied.
- * @param attempts - Number of backend calls that were made.
- * @param cause - Reason of the last one.
+ * @param attempts - Number of failed attempts. A refused call that carried several thoughts counts
+ * only if no attempt followed it.
+ * @param cause - Reason of the last failed call.
  * @returns A failure that matches `work` in the queue's token and version checks.
  */
 export function createWorkFailure(

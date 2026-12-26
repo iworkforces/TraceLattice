@@ -93,9 +93,9 @@ function defaultDelay(milliseconds: number): Promise<void> {
  * With `waitForRetry`, the caller decides when a write that failed an attempt goes on, so it can
  * send other work meanwhile. The writer keeps the number of attempts and their delays.
  *
- * With `admitRetry`, every retry attempt is admitted after that wait and dispatched in the same
- * synchronous step as the admission; a refused retry ends the write as a failure of the attempts
- * already made.
+ * With `admitRetry`, the writer asks after that wait, and after a refused call with followers,
+ * whether it may go on. The next call starts in the same synchronous step as the admission; without
+ * one the write ends as a failure of the attempts already made.
  *
  * With `followersOf`, the first call for a thought saves the thoughts queued behind it as well, if
  * the backend can.

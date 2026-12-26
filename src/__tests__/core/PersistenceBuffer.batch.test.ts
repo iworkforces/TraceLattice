@@ -455,6 +455,35 @@ describe('PersistenceBuffer with a backend that saves several thoughts at once',
 			});
 		});
 
+		it('clears everything when a global reset came during the call', async () => {
+			const { persistence, buffer, accept, stored } = createHarness({ maxRetries: 3 });
+			const held = holdNextCall(persistence);
+			accept(A, 1, 2);
+			accept(B, 1);
+			const drained = track(buffer.drain());
+			const reset = buffer.withGlobalResetBarrier(async () => {
+				await persistence.clearSession(A);
+				await persistence.clearSession(B);
+			});
+			await advanceTimeAsync(0);
+			const callsDuringTheFirst = [...persistence.calls];
+
+			settle(held);
+			await reset;
+			accept(A, 3, 4);
+			await buffer.drain();
+
+			expect(callsDuringTheFirst).toEqual(['[a1 a2]']);
+			expect(persistence.calls).toEqual(['[a1 a2]', 'b1', 'clear', 'clear', '[a3 a4]']);
+			expect([await stored(A), await stored(B)]).toEqual(['a3 a4', '']);
+			expect(drained().status).not.toBe('pending');
+			expect(buffer.getBacklogView()).toMatchObject({
+				globalQuarantined: false,
+				retainedFailureCount: 0,
+				pendingThoughtCount: 0,
+			});
+		});
+
 		it('runs an eviction that came during the call only when all of them are saved', async () => {
 			const { persistence, buffer, accept, stored } = createHarness();
 			const held = holdNextCall(persistence);

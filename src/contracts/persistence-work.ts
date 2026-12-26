@@ -73,7 +73,8 @@ export type ThoughtWork = Extract<PersistenceWork, { readonly kind: 'thought' }>
  * Terminal failure for one accepted persistence unit.
  *
  * Snapshot failures retain their acknowledgement coordinates without exposing
- * the persisted payload. `attempts` is the exact number of backend calls made.
+ * the persisted payload. `attempts` is the number of failed attempts. A refused call that carried
+ * several thoughts counts only if no attempt followed it.
  */
 export type PersistenceWorkFailure =
 	| {
