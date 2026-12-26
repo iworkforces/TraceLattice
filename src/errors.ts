@@ -899,3 +899,8 @@ export function isErrorCode<C extends ErrorCode>(
 export function getErrorMessage(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
 }
+
+/** @returns Whether a file system call failed because the file or directory does not exist. */
+export function isFileNotFound(error: unknown): boolean {
+	return error instanceof Error && 'code' in error && error.code === 'ENOENT';
+}

@@ -12,6 +12,7 @@ import { randomUUID } from 'node:crypto';
 import { hostname } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import {
+	isFileNotFound,
 	PersistenceClosedError,
 	PersistenceOwnershipError,
 	PersistencePublicationError,
@@ -62,10 +63,6 @@ export const nodeFileWriterOperations: FileWriterOperations = {
 
 function errorCode(error: unknown): unknown {
 	return typeof error === 'object' && error !== null && 'code' in error ? error.code : undefined;
-}
-
-export function isFileNotFound(error: unknown): boolean {
-	return error instanceof Error && 'code' in error && error.code === 'ENOENT';
 }
 
 function isFileAlreadyPresent(error: unknown): boolean {

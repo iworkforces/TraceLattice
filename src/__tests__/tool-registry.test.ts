@@ -1,7 +1,17 @@
-import { afterEach, describe, it, expect, vi } from 'vitest';
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import type * as FileSystem from 'node:fs/promises';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, it, expect, vi, type Mock } from 'vitest';
+import type { Logger } from '../logger/StructuredLogger.js';
 import type { Tool } from '../types/tool.js';
 import { ToolRegistry } from '../registry/ToolRegistry.js';
 import { ConfigLoader } from '../config/ConfigLoader.js';
+
+vi.mock('node:fs/promises', async (importOriginal) => {
+	const actual = await importOriginal<typeof FileSystem>();
+	return { ...actual, readdir: vi.fn(actual.readdir), readFile: vi.fn(actual.readFile) };
+});
 
 afterEach(() => {
 	vi.unstubAllEnvs();
@@ -149,5 +159,63 @@ describe('Discovery Cache Configuration', () => {
 
 		const maxSize = config?.discoveryCache?.maxSize;
 		expect(maxSize).toBe(50);
+	});
+});
+
+describe('Discovery Read Errors', () => {
+	const document = '---\nname: alpha\ndescription: first\ninputSchema:\n  type: object\n---\n';
+	let directory: string;
+	let warn: Mock<Logger['warn']>;
+	let registry: ToolRegistry;
+
+	beforeEach(async () => {
+		directory = await mkdtemp(join(tmpdir(), 'tool-registry-errors-'));
+		await writeFile(join(directory, 'alpha.tool.md'), document);
+		warn = vi.fn<Logger['warn']>();
+		const logger: Logger = {
+			info: vi.fn(),
+			warn,
+			error: vi.fn(),
+			debug: vi.fn(),
+			setLevel: vi.fn(),
+			getLevel: vi.fn(() => 'info' as const),
+		};
+		registry = new ToolRegistry({ toolDirs: [directory], logger });
+		await registry.discoverAsync();
+	});
+
+	afterEach(async () => {
+		await rm(directory, { recursive: true, force: true });
+	});
+
+	it.each(['EACCES', 'EIO', 'ETIMEDOUT'])(
+		'should keep known tools while their directory or file fails with %s',
+		async (code) => {
+			const fail = () => Promise.reject(Object.assign(new Error(`${code}: injected`), { code }));
+			for (const failNext of [
+				() => vi.mocked(readdir).mockImplementationOnce(fail),
+				() => vi.mocked(readFile).mockImplementationOnce(fail),
+			]) {
+				warn.mockClear();
+				failNext();
+				await registry.refreshAsync();
+				expect(registry.getNames()).toEqual(['alpha']);
+				expect(warn).toHaveBeenCalledTimes(1);
+			}
+		}
+	);
+
+	it('should keep a known tool whose file is unfinished', async () => {
+		await writeFile(join(directory, 'alpha.tool.md'), document.slice(0, 20));
+		await registry.refreshAsync();
+		expect(registry.get('alpha')?.description).toBe('first');
+		expect(warn).toHaveBeenCalledTimes(1);
+	});
+
+	it('should remove the tools of a deleted directory without a warning', async () => {
+		await rm(directory, { recursive: true });
+		expect(await registry.refreshAsync()).toBe(0);
+		expect(registry.getNames()).toEqual([]);
+		expect(warn).not.toHaveBeenCalled();
 	});
 });

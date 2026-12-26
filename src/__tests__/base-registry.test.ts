@@ -1,9 +1,10 @@
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { BaseRegistry } from '../registry/BaseRegistry.js';
 import type { BaseRegistryOptions } from '../registry/BaseRegistry.js';
 import { InvalidToolError, DuplicateToolError, ToolNotFoundError } from '../errors.js';
+import type { Logger } from '../logger/StructuredLogger.js';
 import { DiscoveryCache } from '../cache/DiscoveryCache.js';
 import { SkillRegistry } from '../registry/SkillRegistry.js';
 import { ToolRegistry } from '../registry/ToolRegistry.js';
@@ -14,17 +15,11 @@ vi.mock('node:fs/promises', () => ({
 	readFile: vi.fn(),
 }));
 
-vi.mock('node:fs', () => ({
-	existsSync: vi.fn(),
-}));
-
 // Import the mocked modules so we can configure them per-test
 import { readdir, readFile } from 'node:fs/promises';
-import { existsSync } from 'node:fs';
 
 const mockReaddir = vi.mocked(readdir);
 const mockReadFile = vi.mocked(readFile);
-const mockExistsSync = vi.mocked(existsSync);
 
 // ---------- Test item type ----------
 interface TestItem {
@@ -84,6 +79,21 @@ function createRegistry(options: Partial<BaseRegistryOptions> = {}): TestRegistr
 
 function makeItem(name: string, value = 0): TestItem {
 	return { name, value };
+}
+
+function fileSystemError(code: string): Error {
+	return Object.assign(new Error(`${code}: injected`), { code });
+}
+
+function createLogger(): Logger {
+	return {
+		info: vi.fn(),
+		warn: vi.fn(),
+		error: vi.fn(),
+		debug: vi.fn(),
+		setLevel: vi.fn(),
+		getLevel: vi.fn(() => 'info' as const),
+	};
 }
 
 interface Deferred<T> {
@@ -342,7 +352,6 @@ describe('BaseRegistry', () => {
 		beforeEach(() => {
 			mockReaddir.mockReset();
 			mockReadFile.mockReset();
-			mockExistsSync.mockReset();
 		});
 
 		it('scans directories and discovers items', async () => {
@@ -353,7 +362,6 @@ describe('BaseRegistry', () => {
 				return {};
 			});
 
-			mockExistsSync.mockReturnValue(true);
 			mockReaddir.mockResolvedValue([
 				{ name: 'a.test.md', isFile: () => true },
 				{ name: 'b.test.md', isFile: () => true },
@@ -375,7 +383,6 @@ describe('BaseRegistry', () => {
 			registry = createRegistry({ searchDirs: ['/test/dir'] });
 			registry.setParseFrontmatter(() => ({ name: 'item', value: 1 }));
 
-			mockExistsSync.mockReturnValue(true);
 			mockReaddir.mockResolvedValue([{ name: 'x.test.md', isFile: () => true }] as never);
 			mockReadFile.mockResolvedValue('content' as never);
 
@@ -393,7 +400,6 @@ describe('BaseRegistry', () => {
 			registry = createRegistry({ searchDirs: ['/test/dir'], cache });
 			registry.setParseFrontmatter(() => ({ name: 'cached-item', value: 1 }));
 
-			mockExistsSync.mockReturnValue(true);
 			mockReaddir.mockResolvedValue([{ name: 'x.test.md', isFile: () => true }] as never);
 			mockReadFile.mockResolvedValue('content' as never);
 
@@ -412,7 +418,6 @@ describe('BaseRegistry', () => {
 				name: 'item',
 				value: content === 'updated' ? 2 : 1,
 			}));
-			mockExistsSync.mockReturnValue(true);
 			mockReaddir.mockResolvedValue([{ name: 'x.test.md', isFile: () => true }] as never);
 			mockReadFile.mockResolvedValueOnce('initial' as never);
 			await registry.discoverAsync();
@@ -445,7 +450,6 @@ describe('BaseRegistry', () => {
 			// Given
 			registry = createRegistry({ searchDirs: ['/test/dir'] });
 			registry.setParseFrontmatter(() => ({ name: 'item', value: 1 }));
-			mockExistsSync.mockReturnValue(true);
 			mockReaddir.mockResolvedValue([{ name: 'x.test.md', isFile: () => true }] as never);
 			mockReadFile.mockResolvedValueOnce('initial' as never);
 			await registry.discoverAsync();
@@ -481,7 +485,6 @@ describe('BaseRegistry', () => {
 			// Given
 			registry = createRegistry({ searchDirs: ['/test/dir'] });
 			registry.setParseFrontmatter(() => ({ name: 'shared', value: 1 }));
-			mockExistsSync.mockReturnValue(true);
 			mockReaddir.mockResolvedValue([{ name: 'shared.test.md', isFile: () => true }] as never);
 			const readStarted = deferred<void>();
 			const pendingRead = deferred<string>();
@@ -508,7 +511,6 @@ describe('BaseRegistry', () => {
 			registry = createRegistry({ searchDirs: ['/test/dir'] });
 			registry.add(makeItem('manual', 1));
 			registry.setParseFrontmatter(() => ({ name: 'filesystem', value: 3 }));
-			mockExistsSync.mockReturnValue(true);
 			mockReaddir.mockResolvedValue([{ name: 'item.test.md', isFile: () => true }] as never);
 			const readStarted = deferred<void>();
 			const pendingRead = deferred<string>();
@@ -535,7 +537,6 @@ describe('BaseRegistry', () => {
 			registry = createRegistry({ searchDirs: ['/test/dir'] });
 			registry.add(makeItem('shared', 7));
 			registry.setParseFrontmatter(() => ({ name: 'shared', value: 1 }));
-			mockExistsSync.mockReturnValue(true);
 			mockReaddir.mockResolvedValue([{ name: 'shared.test.md', isFile: () => true }] as never);
 			mockReadFile.mockResolvedValue('filesystem' as never);
 			expect(await registry.discoverAsync()).toBe(0);
@@ -556,7 +557,6 @@ describe('BaseRegistry', () => {
 			registry = createRegistry({ searchDirs: ['/test/dir'], cache });
 			registry.add(makeItem('shared', 7));
 			registry.setParseFrontmatter(() => ({ name: 'shared', value: 1 }));
-			mockExistsSync.mockReturnValue(true);
 			mockReaddir.mockResolvedValue([{ name: 'shared.test.md', isFile: () => true }] as never);
 			mockReadFile.mockResolvedValue('filesystem' as never);
 			expect(await registry.discoverAsync()).toBe(0);
@@ -587,9 +587,10 @@ describe('BaseRegistry', () => {
 				name: 'filesystem',
 				value: content === 'fresh' ? 2 : 1,
 			}));
-			mockExistsSync.mockReturnValue(true);
 			mockReaddir.mockResolvedValue([{ name: 'item.test.md', isFile: () => true }] as never);
-			mockReadFile.mockResolvedValueOnce('initial' as never).mockResolvedValueOnce('fresh' as never);
+			mockReadFile
+				.mockResolvedValueOnce('initial' as never)
+				.mockResolvedValueOnce('fresh' as never);
 			await registry.discoverAsync();
 			registry.update('filesystem', { name: 'renamed', value: 99 });
 
@@ -605,7 +606,6 @@ describe('BaseRegistry', () => {
 			// Given
 			registry = createRegistry({ searchDirs: ['/test/dir'] });
 			registry.setParseFrontmatter(() => ({ name: 'filesystem', value: 1 }));
-			mockExistsSync.mockReturnValue(true);
 			mockReaddir.mockResolvedValue([{ name: 'item.test.md', isFile: () => true }] as never);
 			mockReadFile.mockResolvedValue('content' as never);
 			await registry.discoverAsync();
@@ -632,7 +632,6 @@ describe('BaseRegistry', () => {
 			};
 			registry = createRegistry({ searchDirs: ['/test/dir'], cache, logger });
 			registry.setParseFrontmatter(() => ({ name: 'stale', value: 1 }));
-			mockExistsSync.mockReturnValue(true);
 			mockReaddir.mockResolvedValue([{ name: 'item.test.md', isFile: () => true }] as never);
 			const readStarted = deferred<void>();
 			const pendingRead = deferred<string>();
@@ -665,7 +664,6 @@ describe('BaseRegistry', () => {
 			// Given
 			registry = createRegistry({ searchDirs: ['/test/dir'] });
 			registry.setParseFrontmatter(() => ({ name: 'stale', value: 1 }));
-			mockExistsSync.mockReturnValue(true);
 			mockReaddir.mockResolvedValue([{ name: 'item.test.md', isFile: () => true }] as never);
 			const readStarted = deferred<void>();
 			const pendingRead = deferred<string>();
@@ -694,7 +692,6 @@ describe('BaseRegistry', () => {
 				name: content === 'fresh' ? 'fresh' : 'stale',
 				value: 1,
 			}));
-			mockExistsSync.mockReturnValue(true);
 			mockReaddir.mockResolvedValue([{ name: 'item.test.md', isFile: () => true }] as never);
 			const readStarted = deferred<void>();
 			const pendingRead = deferred<string>();
@@ -729,7 +726,6 @@ describe('BaseRegistry', () => {
 				name: content,
 				value: content === 'shared' ? 1 : 2,
 			}));
-			mockExistsSync.mockReturnValue(true);
 			mockReaddir.mockResolvedValue([
 				{ name: 'shared.test.md', isFile: () => true },
 				{ name: 'visible.test.md', isFile: () => true },
@@ -758,7 +754,6 @@ describe('BaseRegistry', () => {
 		it('handles empty directories', async () => {
 			registry = createRegistry({ searchDirs: ['/empty/dir'] });
 
-			mockExistsSync.mockReturnValue(true);
 			mockReaddir.mockResolvedValue([] as never);
 
 			const count = await registry.discoverAsync();
@@ -774,7 +769,6 @@ describe('BaseRegistry', () => {
 			const count = await concreteRegistry.discoverAsync();
 
 			expect(count).toBe(0);
-			expect(mockExistsSync).not.toHaveBeenCalled();
 			expect(mockReaddir).not.toHaveBeenCalled();
 			expect(mockReadFile).not.toHaveBeenCalled();
 		});
@@ -782,13 +776,13 @@ describe('BaseRegistry', () => {
 		it('uses the four ordered default roots for SkillRegistry discovery', async () => {
 			// Given
 			const skillRegistry = new SkillRegistry();
-			mockExistsSync.mockReturnValue(false);
+			mockReaddir.mockRejectedValue(fileSystemError('ENOENT'));
 
 			// When
 			await skillRegistry.discoverAsync();
 
 			// Then
-			expect(mockExistsSync.mock.calls.map(([directory]) => directory)).toEqual([
+			expect(mockReaddir.mock.calls.map(([directory]) => directory)).toEqual([
 				'.claude/skills',
 				join(homedir(), '.claude/skills'),
 				'.agents/skills',
@@ -797,18 +791,18 @@ describe('BaseRegistry', () => {
 		});
 
 		it('handles non-existent directories', async () => {
-			registry = createRegistry({ searchDirs: ['/no/such/dir'] });
-			mockExistsSync.mockReturnValue(false);
+			const logger = createLogger();
+			registry = createRegistry({ searchDirs: ['/no/such/dir'], logger });
+			mockReaddir.mockRejectedValue(fileSystemError('ENOENT'));
 
 			const count = await registry.discoverAsync();
 			expect(count).toBe(0);
-			expect(mockReaddir).not.toHaveBeenCalled();
+			expect(logger.warn).not.toHaveBeenCalled();
 		});
 
 		it('handles unreadable files gracefully', async () => {
 			registry = createRegistry({ searchDirs: ['/test/dir'] });
 
-			mockExistsSync.mockReturnValue(true);
 			mockReaddir.mockResolvedValue([{ name: 'bad.test.md', isFile: () => true }] as never);
 			mockReadFile.mockRejectedValue(new Error('Permission denied'));
 
@@ -820,7 +814,6 @@ describe('BaseRegistry', () => {
 			registry = createRegistry({ searchDirs: ['/test/dir'] });
 			registry.setParseFrontmatter(() => ({ name: 'should-not-add', value: 0 }));
 
-			mockExistsSync.mockReturnValue(true);
 			mockReaddir.mockResolvedValue([
 				{ name: 'readme.txt', isFile: () => true },
 				{ name: 'data.json', isFile: () => true },
@@ -836,7 +829,6 @@ describe('BaseRegistry', () => {
 			registry.setShouldSkipFile((name: string) => name.startsWith('skip-'));
 			registry.setParseFrontmatter(() => ({ name: 'item', value: 0 }));
 
-			mockExistsSync.mockReturnValue(true);
 			mockReaddir.mockResolvedValue([
 				{ name: 'skip-this.test.md', isFile: () => true },
 				{ name: 'keep.test.md', isFile: () => true },
@@ -851,7 +843,6 @@ describe('BaseRegistry', () => {
 			registry = createRegistry({ searchDirs: ['/test/dir'] });
 			registry.setParseFrontmatter(() => ({ _error: 'bad format' }));
 
-			mockExistsSync.mockReturnValue(true);
 			mockReaddir.mockResolvedValue([{ name: 'bad.test.md', isFile: () => true }] as never);
 			mockReadFile.mockResolvedValue('content' as never);
 
@@ -863,7 +854,6 @@ describe('BaseRegistry', () => {
 			registry = createRegistry({ searchDirs: ['/test/dir'] });
 			registry.setParseFrontmatter(() => ({ value: 42 }));
 
-			mockExistsSync.mockReturnValue(true);
 			mockReaddir.mockResolvedValue([{ name: 'noname.test.md', isFile: () => true }] as never);
 			mockReadFile.mockResolvedValue('content' as never);
 
@@ -875,7 +865,6 @@ describe('BaseRegistry', () => {
 			registry = createRegistry({ searchDirs: ['/dir1', '/dir2'] });
 			registry.setParseFrontmatter(() => ({ name: 'same', value: 1 }));
 
-			mockExistsSync.mockReturnValue(true);
 			mockReaddir.mockResolvedValue([{ name: 'item.test.md', isFile: () => true }] as never);
 			mockReadFile.mockResolvedValue('content' as never);
 
@@ -890,7 +879,6 @@ describe('BaseRegistry', () => {
 				name: 'shared',
 				value: content === 'first' ? 1 : 2,
 			}));
-			mockExistsSync.mockReturnValue(true);
 			mockReaddir.mockResolvedValue([{ name: 'shared.test.md', isFile: () => true }] as never);
 			mockReadFile.mockImplementation(
 				(path) => Promise.resolve(String(path).startsWith('/first') ? 'first' : 'second') as never
@@ -905,7 +893,6 @@ describe('BaseRegistry', () => {
 			registry = createRegistry({ searchDirs: ['/root'] });
 			registry.add(makeItem('shared', 7));
 			registry.setParseFrontmatter(() => ({ name: 'shared', value: 1 }));
-			mockExistsSync.mockReturnValue(true);
 			mockReaddir.mockResolvedValue([{ name: 'shared.test.md', isFile: () => true }] as never);
 			mockReadFile.mockResolvedValue('discovered' as never);
 
@@ -918,7 +905,6 @@ describe('BaseRegistry', () => {
 			registry = createRegistry({ searchDirs: ['/test/dir'] });
 			registry.setParseFrontmatter(() => ({ name: 'item', value: 0 }));
 
-			mockExistsSync.mockReturnValue(true);
 			mockReaddir.mockResolvedValue([
 				{ name: 'subdir.test.md', isFile: () => false },
 				{ name: 'file.test.md', isFile: () => true },
@@ -932,7 +918,6 @@ describe('BaseRegistry', () => {
 		it('handles readdir failure gracefully', async () => {
 			registry = createRegistry({ searchDirs: ['/fail/dir'] });
 
-			mockExistsSync.mockReturnValue(true);
 			mockReaddir.mockRejectedValue(new Error('EACCES'));
 
 			const count = await registry.discoverAsync();
@@ -950,12 +935,11 @@ describe('BaseRegistry', () => {
 				});
 			}
 
-			beforeEach(() => {
-				mockExistsSync.mockReturnValue(true);
-			});
-
-			function createNamedRegistry(searchDirs: string[]): TestRegistry {
-				const created = createRegistry({ searchDirs });
+			function createNamedRegistry(
+				searchDirs: string[],
+				logger: Logger = createLogger()
+			): TestRegistry {
+				const created = createRegistry({ searchDirs, logger });
 				created.setParseFrontmatter((content: string) => ({ name: content.replace('name:', '') }));
 				return created;
 			}
@@ -981,10 +965,11 @@ describe('BaseRegistry', () => {
 
 			it('drops the items of a directory that no longer exists', async () => {
 				// Given
-				registry = createNamedRegistry(['./skills']);
+				const logger = createLogger();
+				registry = createNamedRegistry(['./skills'], logger);
 				serveFiles(['alpha']);
 				expect(await registry.discoverAsync()).toBe(1);
-				mockExistsSync.mockReturnValue(false);
+				mockReaddir.mockRejectedValue(fileSystemError('ENOENT'));
 
 				// When
 				const count = await registry.refreshAsync();
@@ -992,16 +977,16 @@ describe('BaseRegistry', () => {
 				// Then
 				expect(count).toBe(0);
 				expect(registry.has('alpha')).toBe(false);
+				expect(logger.warn).not.toHaveBeenCalled();
 			});
 
 			it('returns zero for the first scan of a missing directory', async () => {
 				// Given
 				registry = createNamedRegistry(['./skills/']);
-				mockExistsSync.mockReturnValue(false);
+				mockReaddir.mockRejectedValue(fileSystemError('ENOENT'));
 
 				// When/Then
 				expect(await registry.discoverAsync()).toBe(0);
-				expect(mockReaddir).not.toHaveBeenCalled();
 			});
 
 			it('retains only the unreadable directory and rescans its healthy sibling', async () => {
@@ -1011,8 +996,11 @@ describe('BaseRegistry', () => {
 					Promise.resolve([
 						{ name: `${String(dir).includes('a') ? 'alpha' : 'beta'}.test.md`, isFile: () => true },
 					])) as never);
-				mockReadFile.mockImplementation((path: unknown) =>
-					Promise.resolve(`name:${String(path).split('/').pop()?.replace('.test.md', '')}`) as never
+				mockReadFile.mockImplementation(
+					(path: unknown) =>
+						Promise.resolve(
+							`name:${String(path).split('/').pop()?.replace('.test.md', '')}`
+						) as never
 				);
 				expect(await registry.discoverAsync()).toBe(2);
 				mockReaddir.mockImplementation(((dir: unknown) =>
@@ -1028,6 +1016,86 @@ describe('BaseRegistry', () => {
 				expect(registry.has('alpha')).toBe(true);
 				expect(registry.has('beta')).toBe(false);
 			});
+
+			it.each(['EACCES', 'EPERM', 'EIO', 'ENOTDIR', 'ESTALE', 'ETIMEDOUT', 'EMFILE'])(
+				'keeps the known items and warns once when reading the directory fails with %s',
+				async (code) => {
+					// Given
+					const logger = createLogger();
+					registry = createNamedRegistry(['./skills'], logger);
+					serveFiles(['alpha', 'beta']);
+					await registry.discoverAsync();
+					mockReaddir.mockRejectedValue(fileSystemError(code));
+
+					// When
+					const count = await registry.refreshAsync();
+
+					// Then
+					expect(count).toBe(2);
+					expect(registry.getNames()).toEqual(['alpha', 'beta']);
+					expect(logger.warn).toHaveBeenCalledTimes(1);
+					expect(logger.warn).toHaveBeenCalledWith('Failed to scan test directory', {
+						directory: './skills',
+						error: expect.stringContaining(code),
+					});
+				}
+			);
+
+			it('keeps the known items of a file that cannot be read', async () => {
+				// Given
+				const logger = createLogger();
+				registry = createNamedRegistry(['./skills'], logger);
+				serveFiles(['alpha']);
+				await registry.discoverAsync();
+				mockReadFile.mockRejectedValue(fileSystemError('EIO'));
+
+				// When/Then
+				expect(await registry.refreshAsync()).toBe(1);
+				expect(logger.warn).toHaveBeenCalledTimes(1);
+			});
+
+			it('removes a file that is deleted between listing and reading, without a warning', async () => {
+				// Given
+				const logger = createLogger();
+				registry = createNamedRegistry(['./skills'], logger);
+				serveFiles(['alpha']);
+				await registry.discoverAsync();
+				mockReadFile.mockRejectedValue(fileSystemError('ENOENT'));
+
+				// When/Then
+				expect(await registry.refreshAsync()).toBe(0);
+				expect(registry.has('alpha')).toBe(false);
+				expect(logger.warn).not.toHaveBeenCalled();
+			});
+
+			it('does not let a kept item hide a valid one from an earlier directory', async () => {
+				// Given: only the second directory has the item, and the third a lower-ranked copy
+				const logger = createLogger();
+				registry = createRegistry({ searchDirs: ['/one', '/two', '/three'], logger });
+				registry.setParseFrontmatter((content) => ({ name: 'shared', value: Number(content) }));
+				let failing = '';
+				let present = ['/two', '/three'];
+				mockReaddir.mockImplementation(((directory: string) => {
+					if (directory === failing) return Promise.reject(fileSystemError('EIO'));
+					const names = present.includes(directory) ? ['shared.test.md'] : [];
+					return Promise.resolve(names.map((name) => ({ name, isFile: () => true })));
+				}) as never);
+				mockReadFile.mockImplementation(((path: string) =>
+					Promise.resolve(String(['/one', '/two', '/three'].indexOf(dirname(path)) + 1))) as never);
+				await registry.discoverAsync();
+				expect(registry.get('shared')?.value).toBe(2);
+
+				// When/Then: the kept item stays ahead of the later directory
+				failing = '/two';
+				await registry.refreshAsync();
+				expect(registry.get('shared')?.value).toBe(2);
+
+				// When/Then: but not ahead of the earlier one
+				present = ['/one', '/two', '/three'];
+				await registry.refreshAsync();
+				expect(registry.get('shared')?.value).toBe(1);
+				expect(registry.size()).toBe(1);
+			});
 		});
 
 		it('handles _buildItem returning null', async () => {
@@ -1036,7 +1104,6 @@ describe('BaseRegistry', () => {
 			// Override _buildItem to simulate rejection
 			registry['_buildItem'] = () => null;
 
-			mockExistsSync.mockReturnValue(true);
 			mockReaddir.mockResolvedValue([{ name: 'x.test.md', isFile: () => true }] as never);
 			mockReadFile.mockResolvedValue('content' as never);
 
@@ -1140,7 +1207,6 @@ describe('BaseRegistry', () => {
 		beforeEach(() => {
 			mockReaddir.mockReset();
 			mockReadFile.mockReset();
-			mockExistsSync.mockReset();
 		});
 
 		it('discoverAsync retains the visible filesystem count when the cache is invalidated', async () => {
@@ -1148,7 +1214,6 @@ describe('BaseRegistry', () => {
 			registry = createRegistry({ searchDirs: ['/test/dir'], cache });
 			registry.setParseFrontmatter(() => ({ name: 'item', value: 1 }));
 
-			mockExistsSync.mockReturnValue(true);
 			mockReaddir.mockResolvedValue([{ name: 'x.test.md', isFile: () => true }] as never);
 			mockReadFile.mockResolvedValue('content' as never);
 
@@ -1165,7 +1230,6 @@ describe('BaseRegistry', () => {
 		it('handles non-Error thrown during file read', async () => {
 			registry = createRegistry({ searchDirs: ['/test/dir'] });
 
-			mockExistsSync.mockReturnValue(true);
 			mockReaddir.mockResolvedValue([{ name: 'bad.test.md', isFile: () => true }] as never);
 			// Throw a string (not an Error) to hit String(readError) branch
 			mockReadFile.mockRejectedValue('string error');
@@ -1177,7 +1241,6 @@ describe('BaseRegistry', () => {
 		it('handles non-Error thrown during readdir', async () => {
 			registry = createRegistry({ searchDirs: ['/fail/dir'] });
 
-			mockExistsSync.mockReturnValue(true);
 			// Throw a string (not an Error) to hit String(error) branch in directory scan
 			mockReaddir.mockRejectedValue('directory error string');
 

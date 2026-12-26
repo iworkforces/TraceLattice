@@ -9,14 +9,13 @@
  * @module registry
  */
 
-import { existsSync } from 'node:fs';
 import { readdir, readFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { parse as parseYaml } from 'yaml';
 import { DiscoveryCache } from '../cache/DiscoveryCache.js';
 import { NullLogger } from '../logger/NullLogger.js';
 import type { Logger } from '../logger/StructuredLogger.js';
-import { getErrorMessage } from '../errors.js';
+import { getErrorMessage, isFileNotFound } from '../errors.js';
 
 /**
  * Configuration options for creating a `BaseRegistry` instance.
@@ -399,13 +398,13 @@ export abstract class BaseRegistry<T extends { name: string }> {
 
 	private async _scanDirectory(directory: string, scan: DiscoveryScan<T>): Promise<void> {
 		try {
-			if (!existsSync(directory)) return;
 			const entries = await readdir(directory, { withFileTypes: true });
 			for (const entry of entries) {
 				if (!entry.isFile() || !this.readsFile(entry.name)) continue;
 				await this._scanFile(join(directory, entry.name), scan);
 			}
 		} catch (error) {
+			if (isFileNotFound(error)) return;
 			scan.warnings.push({
 				message: `Failed to scan ${this._entityName} directory`,
 				meta: { directory, error: getErrorMessage(error) },
@@ -422,13 +421,20 @@ export abstract class BaseRegistry<T extends { name: string }> {
 				this._retainLastKnownGood(filePath, parsed._error, scan);
 				return;
 			}
-			if (!parsed.name) return;
+			if (!parsed.name) {
+				// Not an item, unless it was one at the last scan and is being rewritten right now.
+				if (!scan.previousItemsByPath.has(filePath)) return;
+				this._retainLastKnownGood(filePath, 'Incomplete frontmatter', scan);
+				return;
+			}
 			const item = this._buildItem(parsed);
 			if (item && !scan.claimedNames.has(item.name)) {
 				scan.itemsByPath.set(filePath, item);
 				scan.claimedNames.add(item.name);
 			}
 		} catch (error) {
+			// Deleted after its directory was listed.
+			if (isFileNotFound(error)) return;
 			this._retainLastKnownGood(filePath, getErrorMessage(error), scan);
 		}
 	}

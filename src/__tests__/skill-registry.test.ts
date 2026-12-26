@@ -1,11 +1,19 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { mkdtempSync, writeFileSync, rmSync, mkdirSync } from 'node:fs';
+import { readdir, readFile } from 'node:fs/promises';
+import type * as FileSystem from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import type { Logger } from '../logger/StructuredLogger.js';
 import type { Skill } from '../types/skill.js';
 import { SkillRegistry } from '../registry/SkillRegistry.js';
 import { DiscoveryCache } from '../cache/DiscoveryCache.js';
 import { InvalidSkillError, DuplicateSkillError, SkillNotFoundError } from '../errors.js';
+
+vi.mock('node:fs/promises', async (importOriginal) => {
+	const actual = await importOriginal<typeof FileSystem>();
+	return { ...actual, readdir: vi.fn(actual.readdir), readFile: vi.fn(actual.readFile) };
+});
 
 /** Test-only interface to access private _extractFrontmatter method. */
 interface TestableWithExtractFrontmatter {
@@ -665,6 +673,89 @@ describe('SkillRegistry', () => {
 			const count = await registry.discoverAsync();
 
 			expect(count).toBe(1);
+		});
+	});
+
+	describe('Read errors', () => {
+		const alpha = (description: string): string => makeSkillFile({ name: 'alpha', description });
+		let logger: Logger;
+		let alphaPath: string;
+
+		beforeEach(async () => {
+			logger = {
+				info: vi.fn(),
+				warn: vi.fn(),
+				error: vi.fn(),
+				debug: vi.fn(),
+				setLevel: vi.fn(),
+				getLevel: vi.fn(() => 'info' as const),
+			};
+			alphaPath = join(tmpDir, 'alpha.md');
+			writeFileSync(alphaPath, alpha('first'));
+			writeFileSync(join(tmpDir, 'README.md'), '# How to use these skills');
+			registry = new SkillRegistry({ skillDirs: [tmpDir], logger });
+			await registry.discoverAsync();
+			expect(logger.warn).not.toHaveBeenCalled();
+		});
+
+		it.each([
+			['is empty', ''],
+			['ends inside the header', '---\nname: alpha\ndescr'],
+			['has no header yet', '# Alpha'],
+		])('keeps a known skill whose file %s until it is complete', async (_state, content) => {
+			// Given
+			writeFileSync(alphaPath, content);
+
+			// When/Then: two scans in a row, so the kept version is itself kept
+			for (let scan = 1; scan <= 2; scan++) {
+				expect(await registry.refreshAsync()).toBe(1);
+				expect(registry.get('alpha')?.description).toBe('first');
+				expect(logger.warn).toHaveBeenCalledTimes(scan);
+			}
+			expect(logger.warn).toHaveBeenLastCalledWith('Invalid skill discovery file', {
+				filePath: alphaPath,
+				reason: expect.any(String),
+				retainedLastKnownGood: true,
+			});
+
+			// When/Then: complete again
+			writeFileSync(alphaPath, alpha('second'));
+			expect(await registry.refreshAsync()).toBe(1);
+			expect(registry.get('alpha')?.description).toBe('second');
+			expect(logger.warn).toHaveBeenCalledTimes(2);
+		});
+
+		it.each(['EACCES', 'EIO', 'ETIMEDOUT'])(
+			'keeps known skills while their directory or file fails with %s',
+			async (code) => {
+				const fail = () => Promise.reject(Object.assign(new Error(`${code}: injected`), { code }));
+				for (const failNext of [
+					() => vi.mocked(readdir).mockImplementationOnce(fail),
+					() => vi.mocked(readFile).mockImplementationOnce(fail),
+				]) {
+					// Given
+					vi.mocked(logger.warn).mockClear();
+					failNext();
+
+					// When/Then
+					await registry.refreshAsync();
+					expect(registry.getNames()).toEqual(['alpha']);
+					expect(logger.warn).toHaveBeenCalledTimes(1);
+				}
+			}
+		);
+
+		it.each([
+			['file', (): void => rmSync(alphaPath)],
+			['directory', (): void => rmSync(tmpDir, { recursive: true })],
+		])('removes the skill of a deleted %s without a warning', async (_kind, remove) => {
+			// When
+			remove();
+
+			// Then
+			expect(await registry.refreshAsync()).toBe(0);
+			expect(registry.has('alpha')).toBe(false);
+			expect(logger.warn).not.toHaveBeenCalled();
 		});
 	});
 

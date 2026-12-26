@@ -233,6 +233,39 @@ describe('Discovery refresh integration', () => {
 		);
 	});
 
+	it('keeps a skill while its file is truncated and shows the completed version', async () => {
+		// Given
+		const skillDir = join(rootDir, 'skills');
+		const skillPath = join(skillDir, 'alpha.md');
+		await mkdir(skillDir, { recursive: true });
+		await writeFile(skillPath, skillDocument('alpha', 'stable'), 'utf8');
+		const logger = createLogger();
+		const registry = new SkillRegistry({ skillDirs: [skillDir], logger });
+		await registry.discoverAsync();
+		const watcher = new SkillWatcher(registry, logger, [skillDir]);
+		activeWatchers.push(watcher);
+		await withDeadline(watcher.ready(), 'truncated skill watcher readiness');
+		await registry.refreshAsync();
+		await awaitDelivery();
+		const nextRefresh = observeRefreshes(registry);
+
+		// When: an editor has written only the start of the new version
+		const truncated = nextRefresh(() => vi.mocked(logger.warn).mock.calls.length > 0);
+		await writeFile(skillPath, skillDocument('alpha', 'completed').slice(0, 12), 'utf8');
+		await withDeadline(truncated, 'truncated skill refresh');
+
+		// Then
+		expect(registry.get('alpha')?.description).toBe('stable');
+
+		// When: it writes the rest
+		const completed = nextRefresh(() => registry.get('alpha')?.description === 'completed');
+		await writeFile(skillPath, skillDocument('alpha', 'completed'), 'utf8');
+		await withDeadline(completed, 'completed skill refresh');
+
+		// Then
+		expect(registry.getNames()).toEqual(['alpha']);
+	});
+
 	it('reconciles real tool add, change, and unlink events without duplicates', async () => {
 		// Given
 		const toolDir = join(rootDir, 'tools');
