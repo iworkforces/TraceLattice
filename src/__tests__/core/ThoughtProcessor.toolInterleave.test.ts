@@ -5,6 +5,8 @@ import { InMemorySuspensionStore } from '../../core/tools/InMemorySuspensionStor
 import { SequentialStrategy } from '../../core/reasoning/strategies/SequentialStrategy.js';
 import { MockHistoryManager, createMockToolRegistry } from '../helpers/factories.js';
 import type { FeatureFlags } from '../../contracts/features.js';
+import { NullLogger } from '../../logger/NullLogger.js';
+import type { Logger } from '../../logger/StructuredLogger.js';
 import { asSessionId, asThoughtId, type SuspensionToken } from '../../contracts/ids.js';
 import { createDisabledThoughtEvaluator } from '../helpers/evaluator.js';
 
@@ -23,14 +25,15 @@ function makeFeatures(overrides: Partial<FeatureFlags> = {}): FeatureFlags {
 
 function makeProcessor(
 	store: InMemorySuspensionStore,
-	features: FeatureFlags = makeFeatures()
+	features: FeatureFlags = makeFeatures(),
+	logger?: Logger
 ): { processor: ThoughtProcessor; history: MockHistoryManager } {
 	const history = new MockHistoryManager();
 	const processor = new ThoughtProcessor(
 		history,
 		new ThoughtFormatter(),
 		createDisabledThoughtEvaluator(),
-		undefined,
+		logger,
 		new SequentialStrategy(),
 		undefined,
 		store,
@@ -321,7 +324,12 @@ describe('ThoughtProcessor — tool interleave', () => {
 	});
 
 	it('does not restore a consumed token when formatting fails after successful admission', async () => {
-		const { processor, history } = makeProcessor(store);
+		// Thoughts are formatted only while debug is active.
+		const { processor, history } = makeProcessor(
+			store,
+			makeFeatures(),
+			new NullLogger({ level: 'debug' })
+		);
 		const callResult = await processor.process({
 			thought: 'invoke',
 			thought_number: 1,

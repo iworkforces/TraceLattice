@@ -110,6 +110,12 @@ Set `TRACELATTICE_LOG_LEVEL` in the process environment to `debug`, `info`, `war
 TRACELATTICE_LOG_LEVEL=debug tracelattice
 ```
 
+At `info`, an accepted thought writes at most one line, with its session id, thought number and thought
+type; a suspended `tool_call` writes none. The text of thoughts, observations and recommendations is
+never written at `info`. At `debug`, the log adds the full formatted text of each of those thoughts and
+the messages for branch registration, session reset, and history and branch trimming, so treat a debug
+log as sensitive.
+
 Supported environment variables override values from configuration files. The defaults below describe
 `ServerConfig` when no file or environment override is present; `.example.env` contains explicit example
 overrides, not another set of defaults.

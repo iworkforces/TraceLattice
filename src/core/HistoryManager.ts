@@ -629,7 +629,7 @@ export class HistoryManager implements IHistoryManager {
 	): readonly BranchId[] {
 		if (session.thought_history.length > this._maxHistorySize) {
 			session.thought_history = session.thought_history.slice(-this._maxHistorySize);
-			this.log(`History trimmed to ${this._maxHistorySize} items`, {
+			this._logger.debug(`History trimmed to ${this._maxHistorySize} items`, {
 				maxSize: this._maxHistorySize,
 			});
 		}
@@ -778,7 +778,7 @@ export class HistoryManager implements IHistoryManager {
 			session.branchIdentities.delete(branchId);
 			if (session.branches[branchId] !== undefined) branchesToDelete.push(branchId);
 			delete session.branches[branchId];
-			this.log(`Removed old branch: ${branchId}`, { branchId });
+			this._logger.debug(`Removed old branch: ${branchId}`, { branchId });
 		}
 		return branchesToDelete;
 	}
@@ -788,7 +788,7 @@ export class HistoryManager implements IHistoryManager {
 		if (branch !== undefined && branch.length > this._maxBranchSize) {
 			const removed = branch.length - this._maxBranchSize;
 			session.branches[branchId] = branch.slice(-this._maxBranchSize);
-			this.log(`Trimmed branch '${branchId}': removed ${removed} old thoughts`, {
+			this._logger.debug(`Trimmed branch '${branchId}': removed ${removed} old thoughts`, {
 				branchId,
 				removed,
 			});
@@ -887,7 +887,7 @@ export class HistoryManager implements IHistoryManager {
 					this._edgeStore.edgesForSession(canonicalSessionId)
 				);
 			}
-			this.log('Registered branch', { branchId, sessionId });
+			this._logger.debug('Registered branch', { branchId, sessionId });
 		});
 	}
 

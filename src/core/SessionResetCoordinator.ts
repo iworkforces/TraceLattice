@@ -135,7 +135,7 @@ export class SessionResetCoordinator<SessionState> {
 		this._admitReplacement(sessionId, owner);
 		this._clearSessionStores(sessionId);
 		this._sessions.set(sessionId, this._createSessionState(owner));
-		this._logger.info('Session reset', { sessionId });
+		this._logger.debug('Session reset', { sessionId });
 	}
 
 	private _clearSessionStores(sessionId: SessionId): void {

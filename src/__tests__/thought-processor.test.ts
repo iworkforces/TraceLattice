@@ -12,7 +12,7 @@ import { ThoughtFormatter } from '../core/ThoughtFormatter.js';
 import { SessionLock } from '../core/SessionLock.js';
 import { SequentialStrategy } from '../core/reasoning/strategies/SequentialStrategy.js';
 import { StructuredLogger } from '../logger/StructuredLogger.js';
-import type { Logger } from '../logger/StructuredLogger.js';
+import type { Logger, LogLevel } from '../logger/StructuredLogger.js';
 import { MockHistoryManager } from './helpers/factories.js';
 import type { ThoughtData } from '../core/thought.js';
 import { asSessionId } from '../contracts/ids.js';
@@ -2011,6 +2011,195 @@ describe('ThoughtProcessor — uncovered branches', () => {
 			expect(parsed.warnings[0]).toContain('merge_from_thoughts');
 			expect(result.isError).toBeUndefined();
 		});
+	});
+});
+
+describe('ThoughtProcessor log levels', () => {
+	const SESSION = asSessionId('log-levels');
+	const histories: HistoryManager[] = [];
+
+	afterEach(async () => {
+		vi.restoreAllMocks();
+		for (const history of histories.splice(0)) await history.shutdown();
+	});
+
+	/** Real logger, history and formatter; the log is everything they write to stderr. */
+	function createLoggedHarness(level: LogLevel) {
+		const lines: Array<{ level: LogLevel; message: string; meta?: Record<string, unknown> }> = [];
+		vi.spyOn(console, 'error').mockImplementation((line: string) => {
+			lines.push(JSON.parse(line));
+		});
+		const logger = new StructuredLogger({ level, context: 'Test', pretty: false });
+		const history = new HistoryManager({
+			logger,
+			edgeStore: new EdgeStore(),
+			maxHistorySize: 2,
+			maxBranches: 1,
+			maxBranchSize: 1,
+		});
+		histories.push(history);
+		const formatter = new ThoughtFormatter();
+		const formatSpy = vi.spyOn(formatter, 'formatThought');
+		const suspensionStore = new InMemorySuspensionStore();
+		const processor = new ThoughtProcessor(
+			history,
+			formatter,
+			createEvaluator(),
+			logger,
+			new SequentialStrategy(),
+			undefined,
+			suspensionStore,
+			createMockToolRegistry(['search'])
+		);
+		return { history, processor, lines, formatSpy };
+	}
+
+	/** Every free-text field carries the marker, so a leak of any of them is visible in the log. */
+	function markedInput(thoughtNumber: number, fields: Record<string, unknown> = {}): ThoughtData {
+		return {
+			thought: `SECRET thought ${thoughtNumber}`,
+			meta_observation: 'SECRET observation',
+			current_step: {
+				step_description: 'SECRET step',
+				recommended_tools: [
+					{ tool_name: 'SECRET-tool', confidence: 0.9, rationale: 'SECRET rationale', priority: 1 },
+				],
+				recommended_skills: [
+					{
+						skill_name: 'SECRET-skill',
+						confidence: 0.9,
+						rationale: 'SECRET rationale',
+						priority: 1,
+					},
+				],
+				expected_outcome: 'SECRET outcome',
+			},
+			remaining_steps: ['SECRET remaining step'],
+			thought_number: thoughtNumber,
+			total_thoughts: 20,
+			next_thought_needed: true,
+			session_id: SESSION,
+			...fields,
+		} as unknown as ThoughtData;
+	}
+
+	/** Drives a session past `maxHistorySize`, `maxBranchSize` and `maxBranches`, then resets it. */
+	const LIMIT_SCRIPT: readonly ThoughtData[] = [
+		markedInput(1),
+		markedInput(2, { thought_type: 'hypothesis', hypothesis_id: 'H' }),
+		markedInput(3),
+		markedInput(4, { branch_id: 'first', branch_from_thought: 3 }),
+		markedInput(5, { branch_id: 'first', branch_from_thought: 3 }),
+		markedInput(6, { branch_id: 'second', branch_from_thought: 5 }),
+		markedInput(7, { register_branch_id: 'third' }),
+		markedInput(8, { reset_state: true }),
+	];
+
+	async function processAll(
+		processor: ThoughtProcessor,
+		inputs: readonly ThoughtData[]
+	): Promise<void> {
+		for (const input of inputs) {
+			const result = await processor.process(input);
+			expect(result.isError, result.content[0]?.text).not.toBe(true);
+		}
+	}
+
+	it('writes one short info line per accepted thought, also at every retention limit', async () => {
+		const { processor, lines } = createLoggedHarness('info');
+
+		for (const input of LIMIT_SCRIPT) {
+			lines.length = 0;
+			await processAll(processor, [input]);
+
+			expect(lines).toEqual([
+				expect.objectContaining({
+					level: 'info',
+					message: 'Thought accepted',
+					meta: {
+						sessionId: SESSION,
+						thought_number: input.thought_number,
+						thought_type: input.thought_type ?? 'regular',
+					},
+				}),
+			]);
+			expect(JSON.stringify(lines)).not.toContain('SECRET');
+		}
+	});
+
+	it('writes at most one info line for a suspended tool call and its observation', async () => {
+		const { processor, lines } = createLoggedHarness('info');
+		const suspended = await processor.process(
+			markedInput(1, { thought_type: 'tool_call', tool_name: 'search', tool_arguments: {} })
+		);
+		expect(suspended.isError).not.toBe(true);
+		expect(lines.length).toBeLessThanOrEqual(1);
+		expect(JSON.stringify(lines)).not.toContain('SECRET');
+
+		lines.length = 0;
+		const token = JSON.parse(suspended.content[0]!.text).continuation_token;
+		await processAll(processor, [
+			markedInput(2, { thought_type: 'tool_observation', continuation_token: token }),
+		]);
+
+		expect(lines.map((line) => line.meta)).toEqual([
+			{ sessionId: SESSION, thought_number: 2, thought_type: 'tool_observation' },
+		]);
+		expect(JSON.stringify(lines)).not.toContain('SECRET');
+	});
+
+	it.each(['info', 'warn', 'error'] as const)(
+		'never formats an accepted thought at %s',
+		async (level) => {
+			const { processor, formatSpy } = createLoggedHarness(level);
+
+			await processAll(processor, LIMIT_SCRIPT);
+
+			expect(formatSpy).not.toHaveBeenCalled();
+		}
+	);
+
+	it('writes nothing for accepted thoughts at warn', async () => {
+		const { processor, lines } = createLoggedHarness('warn');
+
+		await processAll(processor, LIMIT_SCRIPT);
+
+		expect(lines).toEqual([]);
+	});
+
+	it('writes the full formatted text and the retention messages at debug', async () => {
+		const { history, processor, lines, formatSpy } = createLoggedHarness('debug');
+
+		await processAll(processor, LIMIT_SCRIPT);
+
+		const debugMessages = lines
+			.filter((line) => line.level === 'debug')
+			.map((line) => line.message);
+		const formatted = formatSpy.mock.results.map((result) => result.value);
+		expect(formatted).toHaveLength(LIMIT_SCRIPT.length);
+		for (const [index, input] of LIMIT_SCRIPT.entries()) {
+			expect(formatted[index]).toContain(input.thought);
+			expect(debugMessages).toContain(formatted[index]);
+		}
+		expect(debugMessages).toEqual(
+			expect.arrayContaining([
+				'History trimmed to 2 items',
+				"Trimmed branch 'first': removed 1 old thoughts",
+				'Removed old branch: first',
+				'Registered branch',
+				'Session reset',
+				'State reset for session',
+			])
+		);
+		expect(history.getHistoryLength(SESSION)).toBe(1);
+	});
+
+	it('keeps the dropped-reference warning at warn', async () => {
+		const { processor, lines } = createLoggedHarness('warn');
+
+		await processAll(processor, [markedInput(1), markedInput(2, { merge_from_thoughts: [99] })]);
+
+		expect(lines.map((line) => line.level)).toEqual(['warn']);
 	});
 });
 

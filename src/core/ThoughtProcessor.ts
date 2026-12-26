@@ -193,14 +193,16 @@ export class ThoughtProcessor {
 		this._logger = logger ?? new NullLogger();
 	}
 
-	/**
-	 * Internal logging method.
-	 * @param message - The message to log
-	 * @param meta - Optional metadata
-	 * @private
-	 */
-	private log(message: string, meta?: Record<string, unknown>): void {
-		this._logger.info(message, meta);
+	/** Logs one short info line per accepted thought. Its text is formatted for debug only. */
+	private _logAcceptedThought(thought: ThoughtData): void {
+		const sessionId = thought.session_id;
+		this._logger.info('Thought accepted', {
+			sessionId,
+			thought_number: thought.thought_number,
+			thought_type: thought.thought_type,
+		});
+		if (this._logger.getLevel() !== 'debug') return;
+		this._logger.debug(this.thoughtFormatter.formatThought(thought), { sessionId });
 	}
 
 	/**
@@ -494,7 +496,7 @@ export class ThoughtProcessor {
 			await this.historyManager.resetSessionWithinExclusive(sessionId, () =>
 				this.clearSessionAuxiliaryState(sessionId)
 			);
-			this.log('State reset for session', { sessionId });
+			this._logger.debug('State reset for session', { sessionId });
 		}
 		this.historyManager.assertThoughtIdentityAvailable(checkedInput);
 		if (registerBranchId !== undefined) {
@@ -516,8 +518,7 @@ export class ThoughtProcessor {
 		}
 		this._recordVerificationOutcome(verificationOutcome, sessionId);
 
-		const formattedThought = this.thoughtFormatter.formatThought(checkedInput);
-		this.log(formattedThought, { sessionId });
+		this._logAcceptedThought(checkedInput);
 
 		const signals = this._collectReasoningSignals(checkedInput);
 
