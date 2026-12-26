@@ -399,6 +399,10 @@ export class ServerConfig {
 			);
 		}
 
+		for (const option of ['persistBranches', 'enableWAL'] as const) {
+			this.validateBoolean(value.options?.[option], true, `persistence.options.${option}`);
+		}
+
 		return {
 			enabled: this.validateBoolean(value.enabled, false, 'persistence.enabled'),
 			backend,

@@ -505,6 +505,26 @@ describe('ServerConfig', () => {
 			});
 		});
 
+		it.each(['persistBranches', 'enableWAL'] as const)(
+			'should accept only true and false for persistence.options.%s',
+			(option) => {
+				const configure = (value: unknown) =>
+					new ServerConfig({
+						persistence: { options: { [option]: value } },
+					} as ServerConfigOptions);
+
+				for (const value of ['false', 'true', '', 0, 1, {}]) {
+					expect(() => configure(value)).toThrow(ConfigurationError);
+					expect(() => configure(value)).toThrow(
+						`persistence.options.${option} must be true or false`
+					);
+				}
+				for (const value of [true, false, undefined]) {
+					expect(configure(value).persistence.options?.[option]).toBe(value);
+				}
+			}
+		);
+
 		it('should show the refused value with its type', () => {
 			expect(() => new ServerConfig(settings[0]![1]('false'))).toThrow(
 				'persistence.enabled must be true or false, got string false'

@@ -145,7 +145,7 @@ A `tool_result` may nest objects and arrays at most 256 levels deep, also a fixe
 
 Configuration files are loaded from the first valid path in this order: an explicit `ConfigLoader` path or `TRACELATTICE_CONFIG` replaces the search list; otherwise `.claude/config.json`, `.claude/config.yaml`, `.claude/config.yml`, then the same filenames under `~/.claude/`. An invalid file is logged and the next candidate is tried. A file named explicitly that does not exist is logged as an error on stderr too, while missing default files are skipped silently. With no valid file, the loader applies environment overrides to an empty object; `ServerConfig` supplies defaults. Only supported environment variables override file values. Logging (`logLevel` and `prettyLog`) is read from the loaded file/environment configuration separately from `ServerConfig`.
 
-`persistence.enabled` and the boolean feature flags accept only `true` and `false`, without quotes. Any other value, such as `"false"` or `0`, stops startup with an error that names the setting, before any storage is opened.
+`persistence.enabled`, `persistence.options.persistBranches`, `persistence.options.enableWAL` and the boolean feature flags accept only `true` and `false`, without quotes. Any other value, such as `"false"` or `0`, stops startup with an error that names the setting, before any storage is opened.
 
 ```yaml
 maxHistorySize: 10000

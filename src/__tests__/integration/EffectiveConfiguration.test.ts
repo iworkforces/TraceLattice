@@ -307,6 +307,10 @@ describe('effective runtime configuration', () => {
 
 	it.each([
 		['persistence.enabled', { persistence: { enabled: 'false' } }],
+		[
+			'persistence.options.persistBranches',
+			{ persistence: { enabled: true, options: { persistBranches: 'false' } } },
+		],
 		['features.dagEdges', { persistence: { enabled: true }, features: { dagEdges: 'false' } }],
 		['features.compression', { persistence: { enabled: true }, features: { compression: 0 } }],
 	])('refuses a mistyped %s before it opens storage', async (setting, settings) => {
@@ -314,11 +318,12 @@ describe('effective runtime configuration', () => {
 			const directory = await mkdtemp(join(tmpdir(), 'tracelattice-mistyped-'));
 			temporaryDirectories.add(directory);
 			const options = { dataDir: join(directory, 'data'), dbPath: join(directory, 'history.db') };
+			const given = 'options' in settings.persistence ? settings.persistence.options : {};
 			const file = {
 				skillDirs: [],
 				toolDirs: [],
 				...settings,
-				persistence: { ...settings.persistence, backend, options },
+				persistence: { ...settings.persistence, backend, options: { ...options, ...given } },
 			};
 			const refusal = {
 				code: 'CONFIGURATION_ERROR',
