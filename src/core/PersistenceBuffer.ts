@@ -18,6 +18,7 @@ import {
 	PersistenceWriteTimeoutError,
 } from './PersistenceBufferErrors.js';
 import { ServerStopTimeoutError } from '../errors.js';
+import { finishContext, runningContext, type ExpiringContext } from './ExpiringContext.js';
 import { callWithinDeadline, type PersistenceCallOutcome } from './PersistenceCallDeadline.js';
 import { SessionLifecycleClosedError } from './SessionErrors.js';
 import type { SessionFailurePhase } from './SessionLifecycleCoordinator.js';
@@ -171,6 +172,9 @@ type SessionBarrierState = {
 	resetting?: boolean;
 };
 
+/** One barrier that the current async chain runs under, inside the barrier it was opened in. */
+type BarrierOwnership = ExpiringContext<BarrierOwnership> & { readonly sessionId: SessionId };
+
 type DrainTermination =
 	{ readonly kind: 'result' } | { readonly kind: 'fault'; readonly fault: unknown };
 
@@ -207,7 +211,7 @@ export class PersistenceBuffer {
 	/** While closed, no backend call is dispatched: at most one call is ever in flight. */
 	private readonly _writeGate = new PersistenceWriteGate();
 	private readonly _sessionBarriers = new Map<SessionId, SessionBarrierState>();
-	private readonly _sessionBarrierOwnership = new AsyncLocalStorage<ReadonlySet<SessionId>>();
+	private readonly _sessionBarrierOwnership = new AsyncLocalStorage<BarrierOwnership>();
 	/** Barriers by the session they wait for; a global reset waits under `undefined`. */
 	private readonly _sessionProgressWaiters = new Map<SessionId | undefined, Set<() => void>>();
 	private readonly _quarantine = new PersistenceQuarantine();
@@ -553,12 +557,10 @@ export class PersistenceBuffer {
 		) {
 			return Promise.reject(new PersistenceSessionAdmissionClosedError(sessionId));
 		}
-		const currentOwnership = this._sessionBarrierOwnership.getStore();
-		if (currentOwnership?.has(sessionId) === true) {
+		const ownership = this._openBarrierOwnership(sessionId);
+		if (ownership === null) {
 			return Promise.reject(new PersistenceSessionBarrierReentrancyError(sessionId));
 		}
-		const operationOwnership = new Set(currentOwnership);
-		operationOwnership.add(sessionId);
 		const state = this._sessionBarriers.get(sessionId) ?? {
 			tail: Promise.resolve(),
 			pendingOwners: 0,
@@ -572,7 +574,7 @@ export class PersistenceBuffer {
 					sessionId,
 					options.retry === true ? 'background' : 'explicit'
 				);
-				const value = await this._sessionBarrierOwnership.run(operationOwnership, operation);
+				const value = await this._sessionBarrierOwnership.run(ownership, operation);
 				this._queue.forgetQuiescentSession(sessionId);
 				this._quarantine.liftEvictionFailure(sessionId);
 				return value;
@@ -580,6 +582,7 @@ export class PersistenceBuffer {
 				this._quarantine.addEvictionFailure(sessionId);
 				throw error;
 			} finally {
+				finishContext(ownership);
 				state.pendingOwners -= 1;
 				if (state.pendingOwners === 0) this._sessionBarriers.delete(sessionId);
 			}
@@ -622,12 +625,10 @@ export class PersistenceBuffer {
 	 * attempts to reacquire `sessionId`.
 	 */
 	public withSessionBarrier<T>(sessionId: SessionId, operation: () => Promise<T>): Promise<T> {
-		const currentOwnership = this._sessionBarrierOwnership.getStore();
-		if (currentOwnership?.has(sessionId) === true) {
+		const ownership = this._openBarrierOwnership(sessionId);
+		if (ownership === null) {
 			return Promise.reject(new PersistenceSessionBarrierReentrancyError(sessionId));
 		}
-		const operationOwnership = new Set(currentOwnership);
-		operationOwnership.add(sessionId);
 
 		const state = this._sessionBarriers.get(sessionId) ?? {
 			tail: Promise.resolve(),
@@ -639,8 +640,9 @@ export class PersistenceBuffer {
 		const result = state.tail.then(async () => {
 			try {
 				await this._awaitSessionQuiescence(sessionId);
-				return await this._sessionBarrierOwnership.run(operationOwnership, operation);
+				return await this._sessionBarrierOwnership.run(ownership, operation);
 			} finally {
+				finishContext(ownership);
 				state.pendingOwners -= 1;
 				if (state.pendingOwners === 0) this._sessionBarriers.delete(sessionId);
 			}
@@ -661,12 +663,10 @@ export class PersistenceBuffer {
 		if (this._globalResetOwners > 0 || this._globalQuarantined) {
 			return Promise.reject(new PersistenceSessionAdmissionClosedError(sessionId));
 		}
-		const currentOwnership = this._sessionBarrierOwnership.getStore();
-		if (currentOwnership?.has(sessionId) === true) {
+		const ownership = this._openBarrierOwnership(sessionId);
+		if (ownership === null) {
 			return Promise.reject(new PersistenceSessionBarrierReentrancyError(sessionId));
 		}
-		const operationOwnership = new Set(currentOwnership);
-		operationOwnership.add(sessionId);
 		const state = this._sessionBarriers.get(sessionId) ?? {
 			tail: Promise.resolve(),
 			pendingOwners: 0,
@@ -685,7 +685,7 @@ export class PersistenceBuffer {
 				}
 				return await this._runResetOperation(
 					sessionId,
-					() => this._sessionBarrierOwnership.run(operationOwnership, operation),
+					() => this._sessionBarrierOwnership.run(ownership, operation),
 					() => {
 						this._queue.discardSession(sessionId);
 						this._quarantine.lift(sessionId);
@@ -696,6 +696,7 @@ export class PersistenceBuffer {
 				throw error;
 			} finally {
 				state.resetting = false;
+				finishContext(ownership);
 				state.pendingOwners -= 1;
 				if (state.pendingOwners === 0) this._sessionBarriers.delete(sessionId);
 			}
@@ -705,6 +706,20 @@ export class PersistenceBuffer {
 			() => undefined
 		);
 		return result;
+	}
+
+	/**
+	 * Opens the ownership a new barrier runs under. It ends when the barrier is released, so code
+	 * that outlives the callback, like a timer it started, can acquire the session again.
+	 *
+	 * @returns null when the calling async chain still holds a barrier of `sessionId`.
+	 */
+	private _openBarrierOwnership(sessionId: SessionId): BarrierOwnership | null {
+		const outer = runningContext(this._sessionBarrierOwnership.getStore());
+		for (let held = outer; held !== undefined; held = runningContext(held.outer)) {
+			if (held.sessionId === sessionId) return null;
+		}
+		return { sessionId, outer, finished: false };
 	}
 
 	/** Runs a trusted global reset behind a global admission barrier. */

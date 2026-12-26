@@ -1,5 +1,7 @@
 // allow: SIZE_OK - Task 8's contract matrix is intentionally colocated in its one authorized test file.
 
+import { AsyncLocalStorage } from 'node:async_hooks';
+
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type {
 	PersistenceBackend,
@@ -4084,5 +4086,143 @@ describe('HistoryManager branch work in the drain', () => {
 			'backtrack:in-holder',
 			'branch:holder:marked',
 		]);
+	});
+});
+
+describe('PersistenceBuffer barrier ownership', () => {
+	const OWNED = asSessionId('owned-barrier');
+	const NESTED = asSessionId('nested-barrier');
+	const BARRIERS = [
+		'withSessionBarrier',
+		'withSessionEvictionBarrier',
+		'withSessionResetBarrier',
+	] as const;
+
+	it.each(BARRIERS)('ends with the release of %s and not before', async (barrier) => {
+		// Given
+		const { buffer } = createHarness({ persistence: new RecordingPersistence() });
+		const entered = vi.fn(async () => undefined);
+		let inherited = <T>(work: () => T): T => work();
+		let nested: PromiseOutcome | undefined;
+
+		// When
+		await buffer[barrier](OWNED, async () => {
+			inherited = AsyncLocalStorage.snapshot();
+			nested = await settle(buffer[barrier](OWNED, entered));
+		});
+
+		// Then
+		expect(nested).toEqual({
+			status: 'rejected',
+			reason: expect.any(PersistenceSessionBarrierReentrancyError),
+		});
+		expect(entered).not.toHaveBeenCalled();
+		for (const later of BARRIERS) await inherited(() => buffer[later](OWNED, entered));
+		expect(entered).toHaveBeenCalledTimes(BARRIERS.length);
+	});
+
+	it('ends for each nested barrier on its own', async () => {
+		// Given
+		const { buffer } = createHarness({ persistence: new RecordingPersistence() });
+		const entered: string[] = [];
+		let inherited = <T>(work: () => T): T => work();
+		const acquire = (sessionId: SessionId): Promise<PromiseOutcome> =>
+			inherited(() =>
+				settle(buffer.withSessionBarrier(sessionId, async () => void entered.push(sessionId)))
+			);
+		const outcomes: PromiseOutcome[] = [];
+
+		// When
+		await buffer.withSessionBarrier(OWNED, async () => {
+			await buffer.withSessionBarrier(NESTED, async () => {
+				inherited = AsyncLocalStorage.snapshot();
+				outcomes.push(await acquire(OWNED), await acquire(NESTED));
+			});
+			outcomes.push(await acquire(OWNED), await acquire(NESTED));
+		});
+		outcomes.push(await acquire(OWNED), await acquire(NESTED));
+
+		// Then
+		expect(outcomes.map((outcome) => outcome.status)).toEqual([
+			'rejected',
+			'rejected',
+			'rejected',
+			'fulfilled',
+			'fulfilled',
+			'fulfilled',
+		]);
+		expect(entered).toEqual([NESTED, OWNED, NESTED]);
+	});
+});
+
+describe('persistenceError listener of a finished thought', () => {
+	const SESSION = asSessionId('listener-session');
+	const managers = new Set<HistoryManager>();
+
+	afterEach(async () => {
+		await Promise.allSettled(Array.from(managers, (manager) => manager.shutdown()));
+		managers.clear();
+	});
+
+	/** The write of the first thought starts inside `addThought` and fails after it has returned. */
+	function failingFirstWrite(onError: (manager: HistoryManager) => Promise<void>) {
+		const reactions: Promise<void>[] = [];
+		const reacted = Promise.withResolvers<void>();
+		const cleared: SessionId[] = [];
+		const persistence = new RecordingPersistence({
+			thought: async ({ thought }) => {
+				if (thought.id === 'refused') throw new ExpectedWriteError('disk full');
+			},
+			clearSession: async (sessionId) => void cleared.push(sessionId),
+		});
+		const manager = new HistoryManager({
+			persistence,
+			persistenceMaxRetries: 0,
+			persistenceBufferSize: 1,
+			persistenceFlushInterval: 60_000,
+			eventEmitter: {
+				emit: () => {
+					reactions.push(onError(manager));
+					reacted.resolve(reactions[0]);
+					return true;
+				},
+			},
+		});
+		managers.add(manager);
+		manager.addThought(createTestThought({ id: 'refused', session_id: SESSION }));
+		return { cleared, manager, persistence, reacted: reacted.promise, reactions };
+	}
+
+	it('can reset the session, which then accepts and saves new thoughts', async () => {
+		// Given
+		const { cleared, manager, persistence, reacted, reactions } = failingFirstWrite((failed) =>
+			failed.resetSession(SESSION)
+		);
+
+		// When: the reset sends the write once more, and its second failure is reported as well
+		await reacted;
+		await Promise.all(reactions);
+
+		// Then
+		expect(new Set(cleared)).toEqual(new Set([SESSION]));
+		expect(manager.getHistory(SESSION)).toEqual([]);
+		manager.addThought(createTestThought({ id: 'accepted', session_id: SESSION }));
+		await manager.shutdown();
+		expect(persistence.thoughtWrites.map(({ thought }) => thought.id)).toEqual([
+			'refused',
+			'refused',
+			'accepted',
+		]);
+	});
+
+	it('can stop the manager, which reports the write it could not save', async () => {
+		// When
+		const { manager, reacted } = failingFirstWrite((failed) => failed.shutdown());
+
+		// Then
+		await expect(reacted).rejects.toMatchObject({ code: 'PERSISTENCE_DRAIN' });
+		expect(() =>
+			manager.addThought(createTestThought({ id: 'late', session_id: SESSION }))
+		).toThrow(expect.objectContaining({ code: 'SESSION_LIFECYCLE_CLOSED' }));
 	});
 });
