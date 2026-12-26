@@ -15,6 +15,7 @@ import {
 } from '../../contracts/ids.js';
 import type { Summary } from '../../core/compression/Summary.js';
 import type { Edge } from '../../core/graph/Edge.js';
+import { HistoryManager } from '../../core/HistoryManager.js';
 import {
 	PersistenceBuffer,
 	type PersistenceClock,
@@ -3992,5 +3993,96 @@ describe('PersistenceBuffer retry waits', () => {
 			'wait-c:t2',
 		]);
 		expect(harness.inFlight.most).toBe(1);
+	});
+});
+
+describe('HistoryManager branch work in the drain', () => {
+	const SESSION = asSessionId('branch-work');
+	const HOLDER = asBranchId('holder');
+	const FAILED = asBranchId('failed');
+	const SAVED = asBranchId('saved');
+	const managers = new Set<HistoryManager>();
+
+	afterEach(async () => {
+		for (const manager of managers) await manager.shutdown();
+		managers.clear();
+	});
+
+	/** One thought in each branch over a custom backend whose saves of `failing` branches fail. */
+	function branchedSession(failing: Set<BranchId>) {
+		const calls: string[] = [];
+		const persistence = new RecordingPersistence({
+			backtrack: async ({ targetThoughtId }) => void calls.push(`backtrack:${targetThoughtId}`),
+			branch: async ({ branchId, thoughts }) => {
+				const marks = thoughts.map((thought) => (thought.retracted === true ? 'marked' : 'plain'));
+				calls.push(`branch:${branchId}:${marks.join()}`);
+				if (failing.has(branchId)) throw new ExpectedWriteError(`save of ${branchId} failed`);
+			},
+		});
+		const manager = new HistoryManager({
+			persistence,
+			persistenceMaxRetries: 0,
+			persistenceBufferSize: 1_000,
+			persistenceFlushInterval: 60_000,
+		});
+		managers.add(manager);
+		const add = (id: string, number: number, fields: Partial<ThoughtData> = {}): void =>
+			manager.addThought(
+				createTestThought({ id, session_id: SESSION, thought_number: number, ...fields })
+			);
+		add('root', 1);
+		for (const [index, branchId] of [HOLDER, FAILED, SAVED].entries()) {
+			add(`in-${branchId}`, index + 2, { branch_id: branchId, branch_from_thought: 1 });
+		}
+		const backOut = (): void =>
+			add('back-out', 5, { thought_type: 'backtrack', backtrack_target: 2 });
+		return { backOut, calls, manager };
+	}
+
+	it('queues no branch for a backtrack once every branch is saved', async () => {
+		// Given
+		const { backOut, calls, manager } = branchedSession(new Set());
+		await manager._flushBuffer();
+		calls.length = 0;
+
+		// When
+		backOut();
+		await manager._flushBuffer();
+
+		// Then
+		expect(calls).toEqual(['backtrack:in-holder']);
+	});
+
+	it('replaces the failed snapshot of the holder only and keeps the other retry', async () => {
+		// Given
+		const failing = new Set([HOLDER, FAILED]);
+		const { backOut, calls, manager } = branchedSession(failing);
+		await expect(manager._flushBuffer()).rejects.toMatchObject({ code: 'PERSISTENCE_DRAIN' });
+		failing.clear();
+		calls.length = 0;
+
+		// When
+		backOut();
+		await manager._flushBuffer();
+
+		// Then: the untouched failure keeps its place in front of the backtrack.
+		expect(calls).toEqual(['branch:failed:plain', 'backtrack:in-holder', 'branch:holder:marked']);
+	});
+
+	it('replaces the queued snapshot of the holder and leaves the other ones queued', async () => {
+		// Given
+		const { backOut, calls, manager } = branchedSession(new Set());
+
+		// When
+		backOut();
+		await manager._flushBuffer();
+
+		// Then
+		expect(calls).toEqual([
+			'branch:failed:plain',
+			'branch:saved:plain',
+			'backtrack:in-holder',
+			'branch:holder:marked',
+		]);
 	});
 });

@@ -1,7 +1,7 @@
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { PersistenceBackend } from '../../contracts/PersistenceBackend.js';
 import { asBranchId, asSessionId, asThoughtId } from '../../contracts/ids.js';
 import { HistoryManager } from '../../core/HistoryManager.js';
@@ -258,6 +258,162 @@ describe.each(fixtures)(
 		});
 	}
 );
+
+describe.each(fixtures)('$name branch saves around a backtrack', ({ create }) => {
+	const TARGET = asThoughtId('second');
+	const other = asBranchId('other-branch');
+	const managers: HistoryManager[] = [];
+	const cleanups: (() => Promise<void>)[] = [];
+
+	afterEach(async () => {
+		for (const manager of managers.splice(0)) await manager.shutdown();
+		for (const cleanup of cleanups.splice(0)) await cleanup();
+	});
+
+	async function open() {
+		const fixture = await create();
+		cleanups.push(fixture.cleanup);
+		return fixture;
+	}
+
+	function manage(
+		persistence: PersistenceBackend,
+		limits: { readonly maxBranchSize?: number } = {}
+	): HistoryManager {
+		const manager = new HistoryManager({
+			persistence,
+			persistenceFlushInterval: 60_000,
+			persistenceMaxRetries: 0,
+			...limits,
+		});
+		managers.push(manager);
+		return manager;
+	}
+
+	function numbered(id: string, number: number, fields: Partial<ThoughtData> = {}): ThoughtData {
+		return createTestThought({ id, session_id: sessionId, thought_number: number, ...fields });
+	}
+
+	const backOut = (): ThoughtData =>
+		numbered('back-out', 3, { thought_type: 'backtrack', backtrack_target: 2 });
+	const marks = (thoughts: readonly ThoughtData[] | undefined) =>
+		thoughts?.map((thought) => [thought.id, thought.retracted === true]);
+
+	it.each([
+		{ snapshot: 'failed before', failedFlushes: 1 },
+		{ snapshot: 'was still queued at', failedFlushes: 0 },
+	])(
+		'keeps the flag when the branch save $snapshot the backtrack and is retried after it',
+		async ({ failedFlushes }) => {
+			// Given: the save of the branch that holds the target fails until after the backtrack.
+			const { backend, reopen } = await open();
+			const manager = manage(backend);
+			const saveBranch = vi.spyOn(backend, 'saveBranchForSession');
+			manager.addThought(numbered('first', 1));
+			manager.addThought(numbered('second', 2, { branch_id: branchId, branch_from_thought: 1 }));
+			for (let flush = 0; flush < failedFlushes; flush++) {
+				saveBranch.mockRejectedValueOnce(new Error('branch save failed'));
+				await expect(manager._flushBuffer()).rejects.toMatchObject({ code: 'PERSISTENCE_DRAIN' });
+			}
+
+			// When: the backtrack is saved, the branch save fails once more and is then retried.
+			manager.addThought(backOut());
+			saveBranch.mockRejectedValueOnce(new Error('branch save failed'));
+			await expect(manager._flushBuffer()).rejects.toMatchObject({ code: 'PERSISTENCE_DRAIN' });
+			expect(marks(await backend.loadHistoryForSession(sessionId))).toEqual([
+				['first', false],
+				['second', true],
+				['back-out', false],
+			]);
+			await manager._flushBuffer();
+
+			// Then
+			const reopened = await reopen();
+			expect(marks(await reopened.loadBranchForSession(sessionId, branchId))).toEqual([
+				['second', true],
+			]);
+		}
+	);
+
+	it('marks every copy in every saved branch without writing a branch', async () => {
+		// Given
+		const { backend, reopen } = await open();
+		const second = numbered('second', 2);
+		await backend.saveThoughtForSession(sessionId, numbered('first', 1));
+		await backend.saveThoughtForSession(sessionId, second);
+		await backend.saveBranchForSession(sessionId, branchId, [second]);
+		await backend.saveBranchForSession(sessionId, other, [second, numbered('unrelated', 4)]);
+		const manager = manage(backend);
+		await manager.loadFromPersistence();
+		const saveBranch = vi.spyOn(backend, 'saveBranchForSession');
+
+		// When
+		manager.addThought(backOut());
+		await manager._flushBuffer();
+
+		// Then
+		expect(saveBranch).not.toHaveBeenCalled();
+		const reopened = await reopen();
+		expect(marks(await reopened.loadHistoryForSession(sessionId))).toContainEqual([TARGET, true]);
+		expect(marks(await reopened.loadBranchForSession(sessionId, branchId))).toEqual([
+			['second', true],
+		]);
+		expect(marks(await reopened.loadBranchForSession(sessionId, other))).toEqual([
+			['second', true],
+			['unrelated', false],
+		]);
+	});
+
+	it.each([
+		{ copy: 'nowhere else', inHistory: false, inOther: false, written: [branchId] },
+		{ copy: 'in the history too', inHistory: true, inOther: false, written: [] },
+		{ copy: 'in another branch too', inHistory: false, inOther: true, written: [] },
+	])(
+		'settles a branch repaired and trimmed at restore whose unmarked target is stored $copy',
+		async ({ inHistory, inOther, written }) => {
+			// Given: an older version stored the backtrack without marking the copies.
+			const { backend, reopen } = await open();
+			const second = numbered('second', 2);
+			const unrelated = numbered('unrelated', 4);
+			await backend.saveThoughtForSession(sessionId, numbered('first', 1));
+			if (inHistory) await backend.saveThoughtForSession(sessionId, second);
+			await backend.saveBranchForSession(sessionId, branchId, [numbered('old', 5), second]);
+			await backend.saveBranchForSession(sessionId, other, inOther ? [second] : [unrelated]);
+			await backend.saveThoughtForSession(sessionId, backOut());
+
+			/** Restores, adds a thought to a branch of its own and saves everything. */
+			async function restart(persistence: PersistenceBackend, next: string) {
+				const saveBranch = vi.spyOn(persistence, 'saveBranchForSession');
+				const manager = manage(persistence, { maxBranchSize: 1 });
+				await manager.loadFromPersistence();
+				const restored = marks(manager.getBranch(branchId, sessionId));
+				await manager._flushBuffer();
+				const saved = saveBranch.mock.calls.map(([, savedBranchId]) => savedBranchId);
+				const fields = { branch_id: asBranchId(next), branch_from_thought: 1 };
+				manager.addThought(numbered(next, 6, fields));
+				await manager._flushBuffer();
+				saveBranch.mockRestore();
+				return { restored, saved };
+			}
+
+			// When
+			const first = await restart(backend, 'next');
+			const reopened = await reopen();
+			const stored = marks(await reopened.loadBranchForSession(sessionId, branchId));
+			const again = await restart(reopened, 'next-but-one');
+
+			// Then: every backend refuses a branch that contradicts another stored copy.
+			const repaired = [['second', true]];
+			const unchanged = [
+				['old', false],
+				['second', false],
+			];
+			expect(first).toEqual({ restored: repaired, saved: written });
+			expect(stored).toEqual(written.length > 0 ? repaired : unchanged);
+			expect(again).toEqual({ restored: repaired, saved: [] });
+		}
+	);
+});
 
 describe('HistoryManager atomic backtrack pipeline', () => {
 	it('corrects an already-flushed branch-only target without DAG storage', async () => {

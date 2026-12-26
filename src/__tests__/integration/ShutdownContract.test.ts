@@ -684,7 +684,6 @@ describe('server stop with one quarantined session', () => {
 		expect(backend.calls.filter((call) => call.includes(QUARANTINED))).toEqual([]);
 		expect(backend.calls.at(-1)).toBe('close');
 		expect(backend.calls.slice(0, -1).sort()).toEqual([
-			`branch:${HEALTHY_RESTORED}:${KEPT}`,
 			`delete:${HEALTHY_RESTORED}:${DROPPED}`,
 			`thought:${HEALTHY_RESTORED}`,
 			`thought:${HEALTHY_NEW}`,

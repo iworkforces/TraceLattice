@@ -545,7 +545,7 @@ describe('Task 10 partitioned startup restore', () => {
 			persistence.calls.filter(
 				(call) => call.startsWith('save-branch:') || call.startsWith('delete-branch:')
 			)
-		).toEqual([`save-branch:${sessionId}:${branchB}`, `delete-branch:${sessionId}:${branchA}`]);
+		).toEqual([`delete-branch:${sessionId}:${branchA}`]);
 		expect(await persistence.listBranchesForSession(sessionId)).toEqual([branchB]);
 	});
 
@@ -571,9 +571,75 @@ describe('Task 10 partitioned startup restore', () => {
 			persistence.calls.filter(
 				(call) => call.startsWith('save-branch:') || call.startsWith('delete-branch:')
 			)
-		).toEqual([`save-branch:${sessionId}:${retained}`, `delete-branch:${sessionId}:${excluded}`]);
+		).toEqual([`delete-branch:${sessionId}:${excluded}`]);
 		expect(await persistence.loadBranchForSession(sessionId, retained)).toEqual([]);
 		expect(await persistence.loadBranchForSession(sessionId, excluded)).toBeUndefined();
+	});
+
+	it.each([
+		{ first: 'accepted thought', writes: ['save-thought'] },
+		{ first: 'explicit flush', writes: [] },
+	])('writes every branch the restore changed once, with the first $first', async ({ writes }) => {
+		// Given: `a` is over the branch limit, `b` over the size limit, `c` lacks a retraction. The copy
+		// of its target in `a` lacks it as well, so `c` can be saved only once `a` is deleted.
+		const sessionId = asSessionId('changed-by-restore');
+		const [excluded, trimmed, repaired, untouched] = ['a', 'b', 'c', 'd'].map((name) =>
+			asBranchId(name)
+		) as [BranchId, BranchId, BranchId, BranchId];
+		const persistence = new RecordingPersistence();
+		await persistence.saveThoughtForSession(sessionId, thought(sessionId, 1));
+		for (const [branchId, numbers] of [
+			[excluded, [2, 6]],
+			[trimmed, [3, 4, 5]],
+			[repaired, [6]],
+			[untouched, [7]],
+		] as const) {
+			const branch = numbers.map((number) => thought(sessionId, number));
+			await persistence.saveBranchForSession(sessionId, branchId, branch);
+		}
+		await persistence.saveThoughtForSession(
+			sessionId,
+			thought(sessionId, 8, { thought_type: 'backtrack', backtrack_target: 6 })
+		);
+		const limits = { maxBranches: 3, maxBranchSize: 2 };
+		const mutations = (): string[] =>
+			persistence.calls
+				.splice(0)
+				.filter((call) => /^(save|delete|clear)/.test(call))
+				.map((call) => call.replace(`:${sessionId}`, ''));
+		const history = manager(persistence, limits);
+		mutations();
+
+		// When
+		await history.loadFromPersistence();
+		const afterRestore = mutations();
+		if (writes.length > 0) history.addThought(thought(sessionId, 9));
+		await history._flushBuffer();
+		const afterFirst = mutations();
+		history.addThought(thought(sessionId, 10));
+		await history._flushBuffer();
+		const afterSecond = mutations();
+		const live = structuredClone(history.inspectSession(sessionId).branches);
+
+		// Then
+		expect(afterRestore).toEqual([]);
+		expect(afterFirst.toSorted()).toEqual(
+			['delete-branch:a', 'save-branch:b', 'save-branch:c', ...writes].toSorted()
+		);
+		expect(afterSecond).toEqual(['save-thought']);
+		expect(live[trimmed]?.map((entry) => entry.thought_number)).toEqual([4, 5]);
+		expect(live[repaired]?.map((entry) => entry.retracted)).toEqual([true]);
+		expect(await persistence.listBranchesForSession(sessionId)).toEqual(['b', 'c', 'd']);
+		mutations();
+
+		// When
+		const restarted = manager(persistence, limits);
+		await restarted.loadFromPersistence();
+		await restarted._flushBuffer();
+
+		// Then
+		expect(restarted.inspectSession(sessionId).branches).toEqual(live);
+		expect(mutations()).toEqual([]);
 	});
 
 	it('flushes healthy sessions next to a quarantined one that is over its branch limit', async () => {
@@ -611,7 +677,6 @@ describe('Task 10 partitioned startup restore', () => {
 		});
 		expect(persistence.calls.toSorted()).toEqual([
 			`delete-branch:${restored}:${branchA}`,
-			`save-branch:${restored}:${branchB}`,
 			`save-thought:${fresh}`,
 		]);
 		expect(lifecycleCoordinator.phaseFor(quarantined)).toBe('reset_failed');
@@ -1056,6 +1121,8 @@ describe('Task 10 partitioned startup restore', () => {
 			expect(edgeStore.edgesForSession(sessionB)).toHaveLength(1);
 			expect(summaryStore.forSession(sessionA)).toHaveLength(1);
 			expect(await readFile(snapshotPath)).toEqual(before);
+			// The final flush writes the trimmed branch, so the backend closes after it.
+			await history.shutdown();
 			await reopened.close();
 		} finally {
 			await rm(root, { recursive: true, force: true });
