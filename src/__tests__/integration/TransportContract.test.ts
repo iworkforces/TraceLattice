@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import * as v from 'valibot';
+import type { ToolAwareSequentialThinkingServer } from '../../lib.js';
 import { HttpTransport } from '../../transport/HttpTransport.js';
 import { StreamableHttpTransport } from '../../transport/StreamableHttpTransport.js';
 import {
@@ -10,9 +11,11 @@ import {
 	ToolCallResultSchema,
 	ToolListResultSchema,
 	createProtocolServer,
+	createThoughtProtocolServer,
 	getListeningPort,
 	postJson,
 	postJsonChunks,
+	postThought,
 	type JsonRpcResponse,
 	type NetworkTransport,
 	type RequestId,
@@ -53,6 +56,20 @@ const ADAPTER_CASES = [
 				host: '127.0.0.1',
 				enableRateLimit: false,
 				stateful: true,
+				...(maxBodySize === undefined ? {} : { maxBodySize }),
+			}),
+	},
+	{
+		name: 'stateless Streamable HTTP',
+		path: '/mcp',
+		notificationStatus: 202,
+		stateful: false,
+		create: (maxBodySize) =>
+			new StreamableHttpTransport({
+				port: 0,
+				host: '127.0.0.1',
+				enableRateLimit: false,
+				stateful: false,
 				...(maxBodySize === undefined ? {} : { maxBodySize }),
 			}),
 	},
@@ -220,6 +237,73 @@ describe.each(ADAPTER_CASES)('$name initialized wire contract', (adapterCase) =>
 		}
 	});
 });
+
+async function withThoughtServer(
+	adapterCase: AdapterCase,
+	run: (endpoint: string, thinking: ToolAwareSequentialThinkingServer) => Promise<void>
+): Promise<void> {
+	const { server, thinking } = await createThoughtProtocolServer();
+	const transport = adapterCase.create();
+	try {
+		await transport.connect(server);
+		await run(`http://127.0.0.1:${getListeningPort(transport)}${adapterCase.path}`, thinking);
+	} finally {
+		await transport.stop(1_000);
+		await thinking.dispose();
+	}
+}
+
+async function openTransportSession(endpoint: string): Promise<Record<string, string>> {
+	const initialized = await postJson(endpoint, {
+		jsonrpc: '2.0',
+		id: 'open-session',
+		method: 'initialize',
+		params: INITIALIZE_PARAMS,
+	});
+	return sessionHeaders(initialized, true);
+}
+
+describe.each(ADAPTER_CASES.filter(({ stateful }) => !stateful))(
+	'$name thought sessions',
+	(adapterCase) => {
+		it('builds one history from two requests with the same session_id', async () => {
+			await withThoughtServer(adapterCase, async (endpoint, thinking) => {
+				const first = await postThought(endpoint, { sessionId: 'chain', number: 1 });
+				const second = await postThought(endpoint, { sessionId: 'chain', number: 2 });
+
+				expect(first).toMatchObject({ session_id: 'chain', thought_history_length: 1 });
+				expect(second).toMatchObject({ session_id: 'chain', thought_history_length: 2 });
+				expect(thinking.history.getHistory('chain')).toHaveLength(2);
+			});
+		});
+	}
+);
+
+describe.each(ADAPTER_CASES.filter(({ stateful }) => stateful))(
+	'$name thought sessions',
+	(adapterCase) => {
+		it('refuses a transport session that does not own the thought session', async () => {
+			await withThoughtServer(adapterCase, async (endpoint, thinking) => {
+				const owner = await openTransportSession(endpoint);
+				const other = await openTransportSession(endpoint);
+
+				await postThought(endpoint, { sessionId: 'owned', number: 1 }, owner);
+				const append = await postThought(endpoint, { sessionId: 'owned', number: 2 }, other);
+				const reset = await postThought(
+					endpoint,
+					{ sessionId: 'owned', number: 1, resetState: true },
+					other
+				);
+				const continued = await postThought(endpoint, { sessionId: 'owned', number: 2 }, owner);
+
+				expect(append).toMatchObject({ code: 'SESSION_ACCESS_DENIED', status: 'failed' });
+				expect(reset).toMatchObject({ code: 'SESSION_ACCESS_DENIED', status: 'failed' });
+				expect(continued).toMatchObject({ thought_history_length: 2 });
+				expect(thinking.history.getHistory('owned')).toHaveLength(2);
+			});
+		});
+	}
+);
 
 it('runs the initialized real stdio contract with preserved nested arguments', async () => {
 	await runStdioContract();

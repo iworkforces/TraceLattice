@@ -50,7 +50,7 @@ export function runWithContext<T>(ctx: RequestCtx, fn: () => T): T {
  * Get the current owner identifier from context.
  *
  * Returns undefined when called outside of a runWithContext() call or when
- * the context did not specify an owner (e.g. stdio transport).
+ * the context did not specify an owner (stdio, stateless HTTP requests).
  *
  * @returns The current owner or undefined
  */

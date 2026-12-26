@@ -368,9 +368,9 @@ export class HttpTransport extends BaseTransport implements ITransport {
 			}
 
 			req.off('aborted', onAborted);
-			const owner = randomUUID();
+			// No owner: a stateless request carries no identity the server could trust.
 			const acceptedWork = this._acceptedWork.transfer(lease, () =>
-				runWithContext({ requestId: randomUUID(), owner }, () =>
+				runWithContext({ requestId: randomUUID() }, () =>
 					this._requireMcpServer().receive(jsonRpcRequest, {
 						sessionInfo: {},
 					})

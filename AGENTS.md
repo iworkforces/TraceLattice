@@ -75,7 +75,7 @@ Refs = production `.ts` files containing the identifier (tests excluded). LSP is
 - **Contracts hub**: cross-module types via `src/contracts/`. Exceptions: `IHistoryManager` + `ThoughtData` stay in `core/`.
 - **Branded IDs**: `asSessionId()` validates and rejects the retired `__global__` value. Other `asX()` are unchecked casts. Never `as SessionId`. Every thought path carries an explicit named `SessionId`; there is no default session.
 - **Feature flags** (7): `dagEdges`, `reasoningStrategy` (`sequential`\|`tot`), `calibration`, `compression`, `toolInterleave`, `newThoughtTypes`, `outcomeRecording`. `DEFAULT_FLAGS` / `validateFeatures()` booleans **on**. Flags gate **writes**; stores stay in DI except `suspensionStore` (registered only if `toolInterleave`).
-- **Session ownership**: `getOwner()` from ALS. Stdio (no owner) unrestricted. Cross-owner → `SessionAccessDeniedError`. Restored sessions deny owner-aware access.
+- **Session ownership**: `getOwner()` from ALS. Stdio and stateless HTTP requests (no owner) unrestricted. Cross-owner → `SessionAccessDeniedError`. Restored sessions deny owner-aware access.
 - **Strategy purity**: `decide(ctx)` over `buildActiveEvidenceProjection`. No I/O, no graph mutation.
 - **`override` + `_` private prefix**. `noImplicitOverride`, unused args `^_`.
 

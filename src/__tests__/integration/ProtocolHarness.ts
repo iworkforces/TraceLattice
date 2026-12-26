@@ -2,6 +2,8 @@ import { request, Server } from 'node:http';
 import { McpServer } from 'tmcp';
 import { ValibotJsonSchemaAdapter } from '@tmcp/adapter-valibot';
 import * as v from 'valibot';
+import { createServer, type ToolAwareSequentialThinkingServer } from '../../lib.js';
+import { SequentialThinkingSchema } from '../../schema.js';
 import type { HttpTransport } from '../../transport/HttpTransport.js';
 import type { StreamableHttpTransport } from '../../transport/StreamableHttpTransport.js';
 
@@ -113,6 +115,68 @@ export function createProtocolServer(): {
 	);
 
 	return { server, calls };
+}
+
+/** The thought tool on a real server, registered the way the CLI registers it. */
+export async function createThoughtProtocolServer(): Promise<{
+	readonly server: McpServer;
+	readonly thinking: ToolAwareSequentialThinkingServer;
+}> {
+	const thinking = await createServer({ autoDiscover: false, loadFromPersistence: false });
+	const server = new McpServer(
+		{ name: 'thought-contract', version: '1.0.0' },
+		{
+			adapter: new ValibotJsonSchemaAdapter(),
+			capabilities: { tools: { listChanged: true } },
+		}
+	);
+	server.tool(
+		{
+			name: 'sequentialthinking_tools',
+			description: 'Record one thought',
+			schema: SequentialThinkingSchema,
+		},
+		async (input) => thinking.processThought(input)
+	);
+	return { server, thinking };
+}
+
+export type ThoughtCall = {
+	readonly sessionId: string;
+	readonly number: number;
+	readonly resetState?: boolean;
+	readonly meta?: Readonly<Record<string, unknown>>;
+};
+
+/** Sends one thought and returns the tool result's JSON payload. */
+export async function postThought(
+	url: string,
+	call: ThoughtCall,
+	headers: Readonly<Record<string, string>> = {}
+): Promise<Record<string, unknown>> {
+	const response = await postJson(
+		url,
+		{
+			jsonrpc: '2.0',
+			id: call.number,
+			method: 'tools/call',
+			params: {
+				name: 'sequentialthinking_tools',
+				arguments: {
+					thought: `Thought ${call.number}`,
+					thought_number: call.number,
+					total_thoughts: 3,
+					next_thought_needed: true,
+					session_id: call.sessionId,
+					...(call.resetState === undefined ? {} : { reset_state: call.resetState }),
+				},
+				...(call.meta === undefined ? {} : { _meta: call.meta }),
+			},
+		},
+		headers
+	);
+	const result = v.parse(ToolCallResultSchema, response.body?.result);
+	return v.parse(v.record(v.string(), v.unknown()), JSON.parse(result.content[0]?.text ?? ''));
 }
 
 export function getListeningPort(transport: NetworkTransport): number {

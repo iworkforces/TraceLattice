@@ -62,7 +62,8 @@ export interface StreamableHttpTransportOptions extends TransportOptions {
 	/**
 	 * Enable stateful session-based mode.
 	 * When true, sessions are tracked via Mcp-Session-Id header.
-	 * When false, each request is processed independently (stateless).
+	 * When false, each request is processed independently (stateless) and has no owner, so any
+	 * client that knows a thought `session_id` can use it.
 	 * @default true
 	 */
 	stateful?: boolean;
@@ -621,12 +622,23 @@ export class StreamableHttpTransport extends BaseTransport implements ITransport
 		return { id: session.id, state: session.state };
 	}
 
+	/**
+	 * Owner of the thought sessions one request may touch.
+	 *
+	 * Stateful requests act as their transport session, or as a one-off owner when they have none.
+	 * Stateless requests have no owner: nothing they carry identifies a client the server can trust.
+	 */
+	private _requestOwner(sessionId: string | undefined): string | undefined {
+		if (!this._stateful) return undefined;
+		return sessionId ?? randomUUID();
+	}
+
 	private async _receiveAndFinalize(
 		jsonRpcRequest: Parameters<McpServer['receive']>[0],
 		sessionId: string | undefined,
 		responseFinalizer: ResponseFinalizer
 	): Promise<void> {
-		const owner = this._stateful ? (sessionId ?? randomUUID()) : randomUUID();
+		const owner = this._requestOwner(sessionId);
 		const response = await runWithContext({ requestId: randomUUID(), owner }, () =>
 			this._requireMcpServer().receive(jsonRpcRequest, { sessionInfo: {} })
 		);
