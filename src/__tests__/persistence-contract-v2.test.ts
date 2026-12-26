@@ -11,7 +11,7 @@ import { parseFileSnapshotV2 } from '../persistence/FileSnapshotV2.js';
 import { parseThoughtData } from '../persistence/PersistenceCodec.js';
 import { SqlitePersistence } from '../persistence/SqlitePersistence.js';
 import { ServerConfig } from '../ServerConfig.js';
-import { createTestThought } from './helpers/factories.js';
+import { cleanServerOptions, createTestDirectory, createTestThought } from './helpers/factories.js';
 
 const SNAPSHOT_SOURCE_PATH = '/data/snapshot.json';
 const TEST_SESSION_ID = asSessionId('test-session');
@@ -842,6 +842,83 @@ describe('non-finite numbers and storage', () => {
 				await server.stop();
 				await rm(dataDir, { recursive: true, force: true });
 			}
+		}
+	);
+
+	it.each(
+		(['file', 'sqlite'] as const).flatMap((backend) => [
+			{ backend, value: 'a negative zero', tool_result: { x: JSON.parse('-0') }, stored: { x: 0 } },
+			{ backend, value: 'an infinite number', tool_result: { x: Infinity }, stored: { x: null } },
+			{ backend, value: 'an undefined field', tool_result: { x: undefined }, stored: {} },
+		])
+	)(
+		'saves the branch of a thought whose tool result holds $value in $backend',
+		async ({ backend, tool_result, stored }) => {
+			// Given
+			const dataDir = createTestDirectory('tracelattice-json-form-');
+			const persistence = {
+				enabled: true,
+				backend,
+				options: { dataDir, dbPath: join(dataDir, 'history.db') },
+			};
+			const open = () => createServer(cleanServerOptions({ persistence }));
+			const branchId = asBranchId('observed');
+			const server = await open();
+			server.tools.add({ name: 'probe', description: 'Probe', inputSchema: {} });
+			await server.processThought(createTestThought({ id: 'first' }));
+			const call = await server.processThought(
+				createTestThought({
+					id: 'call',
+					thought_number: 2,
+					thought_type: 'tool_call',
+					tool_name: 'probe',
+					tool_arguments: {},
+				})
+			);
+			const { continuation_token } = JSON.parse(call.content[0]?.text ?? '{}');
+
+			// When
+			const observed = await server.processThought(
+				createTestThought({
+					id: 'observation',
+					thought_number: 3,
+					thought_type: 'tool_observation',
+					continuation_token,
+					tool_result,
+					branch_id: branchId,
+					branch_from_thought: 1,
+				})
+			);
+			expect(observed.isError).toBeUndefined();
+			await server.stop();
+
+			// Then
+			const reopened = await open();
+			const [thought] = reopened.history.getBranch(branchId, TEST_SESSION_ID) ?? [];
+			await reopened.stop();
+			expect(thought?.id).toBe('observation');
+			expect(thought?.tool_result).toEqual(stored);
+		}
+	);
+
+	it.each(['file', 'sqlite'] as const)(
+		'still refuses a different thought with a stored id in %s',
+		async (backend) => {
+			const dataDir = createTestDirectory('tracelattice-json-conflict-');
+			const store =
+				backend === 'file'
+					? await FilePersistence.create({ dataDir })
+					: await SqlitePersistence.create({ dbPath: join(dataDir, 'history.db') });
+			const branchId = asBranchId('observed');
+			const fields = { id: 'same', branch_id: branchId, tool_result: { x: 1 } };
+			await store.saveThoughtForSession(TEST_SESSION_ID, createTestThought(fields));
+
+			await expect(
+				store.saveBranchForSession(TEST_SESSION_ID, branchId, [
+					createTestThought({ ...fields, tool_result: { x: '1' } }),
+				])
+			).rejects.toMatchObject({ code: 'PERSISTENCE_COMPATIBILITY' });
+			await store.close();
 		}
 	);
 });

@@ -42,11 +42,21 @@ export function assertPersistableThoughts(
 	}
 }
 
+/** What a backend gives back after a save: `-0` as `0`, `Infinity` as `null`, no `undefined` field. */
+function storedForm(thought: ThoughtData): unknown {
+	return JSON.parse(JSON.stringify(thought));
+}
+
+/** Compares the stored forms, because only one of the two may have been read back from storage. */
+function isSameThought(left: ThoughtData, right: ThoughtData): boolean {
+	return isDeepStrictEqual(left, right) || isDeepStrictEqual(storedForm(left), storedForm(right));
+}
+
 /**
  * Enforces thought identity across session-tagged persisted arrays.
  *
- * Each array must contain unique IDs. Reuse between arrays is valid only for deeply equal
- * payloads in the same session; equal identifiers in different sessions are independent.
+ * Each array must contain unique IDs. Reuse between arrays is valid only for payloads with
+ * the same stored form in the same session; equal identifiers in different sessions are independent.
  *
  * @param collections - History and branch arrays tagged with their owning session.
  * @param sourcePath - Persistence location included in compatibility errors.
@@ -67,7 +77,7 @@ export function assertPersistableThoughtCollections(
 		for (const thought of collection.thoughts) {
 			const identifier = thought.id;
 			const existing = sessionPayloads.get(identifier);
-			if (existing !== undefined && !isDeepStrictEqual(existing, thought)) {
+			if (existing !== undefined && !isSameThought(existing, thought)) {
 				throw new PersistenceCompatibilityError(
 					sourcePath,
 					`conflicting thought id '${identifier}'`
