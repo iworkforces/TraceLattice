@@ -1,4 +1,10 @@
-import { createServer, request as httpRequest, type ClientRequest } from 'node:http';
+import {
+	createServer,
+	request as httpRequest,
+	type ClientRequest,
+	type IncomingMessage,
+} from 'node:http';
+import { text } from 'node:stream/consumers';
 import type { McpServer } from 'tmcp';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { asSessionId, type SessionId } from '../../contracts/ids.js';
@@ -1388,11 +1394,21 @@ describe.each(LIFECYCLE_CASES)('$name readiness from persistence state', (transp
 		const transport = transportCase.create({ healthChecker });
 		transports.push(transport);
 		await transport.connect(createProtocolServer().server);
-		const ready = async (): Promise<{ status: number; body: HealthCheckResult }> => {
-			const response = await fetch(`http://127.0.0.1:${getListeningPort(transport)}/ready`, {
+		const ready = async (): Promise<{ status: number | undefined; body: HealthCheckResult }> => {
+			// Not `fetch`: some versions reuse a connection only after a timer, which a fake clock stops.
+			const answered = Promise.withResolvers<IncomingMessage>();
+			httpRequest({
+				host: '127.0.0.1',
+				port: getListeningPort(transport),
+				path: '/ready',
+				agent: false,
 				signal: AbortSignal.timeout(5_000),
-			});
-			return { status: response.status, body: JSON.parse(await response.text()) };
+			})
+				.once('response', answered.resolve)
+				.once('error', answered.reject)
+				.end();
+			const response = await answered.promise;
+			return { status: response.statusCode, body: JSON.parse(await text(response)) };
 		};
 		return { history, ready };
 	}
