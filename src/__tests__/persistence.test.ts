@@ -819,6 +819,22 @@ describe('FilePersistence', () => {
 			await target.close();
 		});
 
+		it('refuses a thought of another session that the history limit would drop', async () => {
+			const target = new FilePersistence({ dataDir: testDir, maxHistorySize: 1 });
+			const foreign = createTestThought({ id: 'b', session_id: 'other' });
+
+			await expect(
+				target.saveThoughtsForSession(TEST_SESSION_ID, [
+					...thoughts('a'),
+					foreign,
+					...thoughts('c'),
+				])
+			).rejects.toMatchObject({ code: 'PERSISTENCE_SCOPE_MISMATCH' });
+
+			expect(existsSync(join(testDir, 'snapshot.json'))).toBe(false);
+			await target.close();
+		});
+
 		it('writes nothing for no thoughts', async () => {
 			await backend.saveThoughtsForSession(TEST_SESSION_ID, []);
 			expect(existsSync(join(testDir, 'snapshot.json'))).toBe(false);
