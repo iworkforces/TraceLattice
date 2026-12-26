@@ -2777,3 +2777,531 @@ describe('PersistenceBuffer eviction retry after a failed eviction', () => {
 		});
 	});
 });
+
+describe('PersistenceBuffer recorded backend call order', () => {
+	const ORDER_SESSIONS = [asSessionId('a'), asSessionId('b'), asSessionId('c')] as const;
+	const ORDER_FLUSH_MS = 100;
+
+	type AcceptStep = 'thought' | 'backtrack' | 'branch' | 'branchDelete' | 'edges' | 'summaries';
+	type Step = AcceptStep | 'advance' | 'drain' | 'barrier' | 'reset' | 'resetAll';
+
+	interface Script {
+		readonly seed: number;
+		readonly steps: number;
+		readonly weights: Readonly<Partial<Record<Step, number>>>;
+		readonly maxRetries?: number;
+		readonly timer?: boolean;
+		/** What a backend call does while it is in flight. */
+		readonly inFlight?: 'accept' | 'joinExplicitDrain';
+	}
+
+	const ACCEPT_WEIGHTS: Readonly<Record<AcceptStep, number>> = {
+		thought: 8,
+		backtrack: 1,
+		branch: 3,
+		branchDelete: 1,
+		edges: 2,
+		summaries: 2,
+	};
+
+	/** Mulberry32: one seed always scripts the same sequence. */
+	function seededRandom(seed: number): () => number {
+		let state = seed;
+		return () => {
+			state = (state + 0x6d2b79f5) | 0;
+			let mixed = Math.imul(state ^ (state >>> 15), 1 | state);
+			mixed = (mixed + Math.imul(mixed ^ (mixed >>> 7), 61 | mixed)) ^ mixed;
+			return ((mixed ^ (mixed >>> 14)) >>> 0) / 4_294_967_296;
+		};
+	}
+
+	/**
+	 * Plays a seeded script against a buffer and records every backend call as `session:write`, with
+	 * `!` for a call that failed. Writes are named by kind (t thought, k backtrack, x and y branches,
+	 * e edges, s summaries) and the number of the accept step, so a replaced snapshot shows which
+	 * version was sent. Failures belong to the accepted write, never to the position of a call.
+	 */
+	class SequenceRecorder {
+		public readonly calls: string[] = [];
+		private readonly _random: () => number;
+		private readonly _failuresLeft = new Map<string, number>();
+		private readonly _persistence: RecordingPersistence;
+		private readonly _harness: Harness;
+		private _accepted = 0;
+
+		public constructor(private readonly _script: Script) {
+			this._random = seededRandom(_script.seed);
+			const branchLabel = (write: BranchDelete, version: string): string =>
+				`${write.sessionId}:${write.branchId}${version}`;
+			this._persistence = new RecordingPersistence({
+				thought: ({ sessionId, thought }) => this._call(`${sessionId}:t${thought.thought_number}`),
+				backtrack: ({ sessionId, thought }) =>
+					this._call(`${sessionId}:k${thought.thought_number}`),
+				branch: (write) =>
+					this._call(branchLabel(write, `${write.thoughts[0]?.thought_number ?? 0}`)),
+				branchDelete: (write) => this._call(branchLabel(write, '-')),
+				edges: ({ sessionId, snapshot }) => this._call(`${sessionId}:e${snapshot[0]?.createdAt}`),
+				summaries: ({ sessionId, snapshot }) =>
+					this._call(`${sessionId}:s${snapshot[0]?.createdAt}`),
+				clearSession: (sessionId) => this._call(`${sessionId}:clear`),
+			});
+			this._harness = createHarness({
+				persistence: this._persistence,
+				maxRetries: _script.maxRetries ?? 0,
+				flushInterval: ORDER_FLUSH_MS,
+			});
+		}
+
+		public async play(): Promise<readonly string[]> {
+			const { buffer } = this._harness;
+			if (this._script.timer === true) buffer.startFlushTimer();
+			for (let step = 0; step < this._script.steps; step += 1) await this._run(this._pickStep());
+			buffer.stopFlushTimer();
+			await this._finish(buffer.drain());
+			return this.calls;
+		}
+
+		private _pick<T>(items: readonly T[]): T {
+			const item = items[Math.floor(this._random() * items.length)];
+			if (item === undefined) throw new Error('nothing to pick from');
+			return item;
+		}
+
+		private _pickStep(): Step {
+			const weights = { ...ACCEPT_WEIGHTS, ...this._script.weights };
+			const steps: Step[] = [];
+			for (const [step, weight] of Object.entries(weights) as [Step, number][]) {
+				steps.push(...Array<Step>(weight).fill(step));
+			}
+			return this._pick(steps);
+		}
+
+		private async _run(step: Step): Promise<void> {
+			const { buffer } = this._harness;
+			const sessionId = this._pick(ORDER_SESSIONS);
+			switch (step) {
+				case 'advance':
+					await vi.advanceTimersByTimeAsync(20 + Math.floor(this._random() * 200));
+					return;
+				case 'drain':
+					return this._finish(buffer.drain());
+				case 'barrier':
+					return this._finish(buffer.withSessionBarrier(sessionId, async () => undefined));
+				case 'reset':
+					return this._finish(
+						buffer.withSessionResetBarrier(sessionId, () =>
+							this._persistence.clearSession(sessionId)
+						)
+					);
+				case 'resetAll':
+					return this._finish(buffer.withGlobalResetBarrier(() => this._call('all:clear')));
+				default:
+					this._accept(step, sessionId);
+			}
+		}
+
+		/** Runs one operation to its end, moving fake time only while it waits for a retry delay. */
+		private async _finish(operation: Promise<void>): Promise<void> {
+			const settled = settlementProbe(operation);
+			await flushMicrotasks();
+			for (let waits = 0; !settled() && waits < 1_000; waits += 1) {
+				await vi.advanceTimersByTimeAsync((this._script.maxRetries ?? 0) > 0 ? 50 : 0);
+			}
+			expect(settled()).toBe(true);
+		}
+
+		private _accept(step: AcceptStep, sessionId: SessionId): void {
+			const { buffer } = this._harness;
+			this._accepted += 1;
+			const number = this._accepted;
+			const thought = createTestThought({
+				id: `${sessionId}-${number}`,
+				session_id: sessionId,
+				thought_number: number,
+			});
+			const branch = this._pick(['x', 'y']);
+			const failures = this._pick([0, 0, 0, 0, 0, 0, 1, 1, 2, 3]);
+			const fail = (write: string): Map<string, number> =>
+				this._failuresLeft.set(`${sessionId}:${write}`, failures);
+			switch (step) {
+				case 'thought':
+					fail(`t${number}`);
+					return buffer.bufferThought(sessionId, thought);
+				case 'backtrack':
+					fail(`k${number}`);
+					return buffer.bufferBacktrack(sessionId, thought, asThoughtId('target'));
+				case 'branch':
+					fail(`${branch}${number}`);
+					return buffer.bufferBranch(sessionId, asBranchId(branch), [thought]);
+				case 'branchDelete':
+					fail(`${branch}-`);
+					return buffer.deleteBranch(sessionId, asBranchId(branch));
+				case 'edges':
+					fail(`e${number}`);
+					return buffer.bufferEdges(sessionId, [edge(sessionId, `${number}`, number)]);
+				case 'summaries':
+					fail(`s${number}`);
+					return buffer.bufferSummaries(sessionId, [
+						{ ...summary(sessionId, `${number}`), createdAt: number },
+					]);
+			}
+		}
+
+		private async _call(write: string): Promise<void> {
+			const failuresLeft = this._failuresLeft.get(write) ?? 0;
+			this._failuresLeft.set(write, Math.max(0, failuresLeft - 1));
+			this.calls.push(failuresLeft > 0 ? `${write}!` : write);
+			this._actInFlight();
+			if (failuresLeft > 0) throw new ExpectedWriteError(write);
+		}
+
+		private _actInFlight(): void {
+			const { inFlight } = this._script;
+			if (inFlight === undefined || this._random() < 0.5) return;
+			if (inFlight === 'joinExplicitDrain') {
+				void settle(this._harness.buffer.drain());
+			} else {
+				this._accept(
+					this._pick(['thought', 'branch', 'branchDelete', 'edges', 'summaries']),
+					this._pick(ORDER_SESSIONS)
+				);
+			}
+		}
+	}
+
+	/** Recorded from the queue that scanned every entry for each write. */
+	const RECORDED_ORDERS: readonly (Script & { name: string; calls: readonly string[] })[] = [
+		{
+			name: 'explicit drains',
+			seed: 11,
+			steps: 60,
+			weights: { drain: 2 },
+			calls: [
+				'b:s2 c:t4 a:t5 a:y6 c:t7! b:t8 a:s11! a:t12! b:k15 b:k16! c:t7 c:e9 a:s11! a:t12!',
+				'b:k16 c:t17 c:t18 b:x19 c:t20! b:t22! a:s11 a:t12 c:t20 c:t21 b:t22! a:t32! c:y34',
+				'c:e37! b:t22 b:t23 b:t27! a:t32! c:t44!',
+			],
+		},
+		{
+			name: 'time-based retry',
+			seed: 12,
+			steps: 60,
+			weights: { advance: 5 },
+			timer: true,
+			calls: [
+				'a:t1! c:x-! b:t4! c:t6 c:t14 c:y- c:e19! c:t20! a:t1! b:t4 b:t13! c:t20! b:t13!',
+				'a:t1! c:t20 c:x31 c:e32! c:s41 c:t43! b:t13 b:t16 b:t28 b:t30 c:e32! b:e36! b:y39!',
+				'b:t42 c:t43 b:t45 b:s46! b:x47 b:e36 b:y39 b:s46! c:e32 b:e49 a:t1 a:t2! b:s46 b:t50',
+				'b:t52!',
+			],
+		},
+		{
+			name: 'accepted while in flight',
+			seed: 13,
+			steps: 50,
+			weights: { drain: 2 },
+			inFlight: 'accept',
+			calls: [
+				'a:t2 c:y3! a:t4 b:x5! b:k6 b:e7 a:t8! c:t9 c:t10 c:t13 c:t14! b:t15! b:x5 a:t8!',
+				'c:t14 b:t15 c:s17 c:e19! c:x20! c:t27 b:t31! c:y34 c:e35 a:t8! b:t31 b:s37 c:e38',
+				'b:t39! c:x41 c:y44 c:t50! a:t8 a:t11 a:t12 a:t16! b:t39 b:e42 b:x43! b:t49 c:t50!',
+				'b:t51 b:s59 a:t16 a:t21 a:t22 a:t25 a:t29! b:x43! c:t50! b:e60 b:x62 a:t29! c:t50',
+				'c:s52 c:t54! b:x64! a:t29! c:t54 c:t55 c:t57 c:x58 b:x64 b:t66 b:e69! b:s71! a:t29',
+				'a:e36 a:t48 a:x-! a:t63! b:e69 b:s71 b:x- b:y- c:e77 b:t78 b:s80',
+			],
+		},
+		{
+			name: 'barrier and reset',
+			seed: 14,
+			steps: 70,
+			weights: { drain: 2, barrier: 1, reset: 2, resetAll: 1 },
+			calls: [
+				'b:y1 c:clear b:t2 a:k3 b:t4! c:y6! a:t7! c:t9! b:t4! a:t7 a:t8 c:t9 c:y11 a:y12',
+				'a:s16 b:t4! a:x- b:clear c:e18 c:x19 c:clear a:e20 b:k21 b:t22! a:t23! b:t22 a:t23!',
+				'all:clear c:x- all:clear a:t25! a:t25! b:t26 c:t27! c:clear a:t25 a:t28 c:t29! a:t30',
+				'b:e33! b:y-! b:clear c:t29 c:e31! c:t35 b:e36 c:x37 a:t38 a:e39 a:t40! c:t41 a:clear',
+				'c:s42 c:e31 a:t43! b:x44 a:t43! b:t45! a:t43 b:t45 b:t46! a:t47 a:y50 all:clear',
+				'all:clear',
+			],
+		},
+		{
+			name: 'joined background drain',
+			seed: 15,
+			steps: 60,
+			weights: { advance: 5 },
+			timer: true,
+			inFlight: 'joinExplicitDrain',
+			calls: [
+				'b:t1 b:t2 b:t3 c:t4 c:t5! a:t6 a:k7 a:t10! b:e11 b:s13 c:t5! a:t10 b:y- a:t18 b:t20!',
+				'c:t5 c:t9 c:y15 c:s16 c:x19 a:x21 b:t20! a:x23 a:t24! a:t24! b:t20! c:t26 c:x28',
+				'a:t24! c:y29 c:t30! c:t30! b:t20 b:s22 a:t24 a:x- c:t30 b:k31 a:t32 c:x33 c:e34',
+				'c:t35! b:e36 b:t37! c:t35! b:t37 b:t38! b:t38 c:t35 c:x39! c:x39 b:s40 b:e41! a:t42',
+				'a:k43 b:e41',
+			],
+		},
+		{
+			name: 'explicit retry wait',
+			seed: 16,
+			steps: 50,
+			weights: { drain: 2 },
+			maxRetries: 1,
+			calls: [
+				'a:y1 a:t2 c:t3 b:t4! b:t4! a:e6! a:e6 a:t8 b:t4 b:t5 b:y7! b:y7 c:s12 a:t13 a:x14',
+				'b:t15 b:t16! b:t16 b:t17 b:t18 b:t20! b:t20! c:e23 c:t24 c:t26 c:x-! c:x- a:t29',
+				'a:t30 c:y31 a:t32! a:t32! b:t20! b:t20 b:e25! b:e25 a:t32! a:t32 b:k33 c:s34! c:s34',
+				'b:s35! b:s35! c:t36! c:t36! b:e40! b:e40! a:s42 b:t43! b:t43! a:y44! a:y44! a:t46',
+			],
+		},
+		{
+			name: 'background retry wait',
+			seed: 17,
+			steps: 50,
+			weights: { advance: 5 },
+			timer: true,
+			maxRetries: 1,
+			calls: [
+				'c:t2 c:t3 a:t4! a:t4 b:t5! b:t5 a:t7 b:y8 c:t9! c:t9! a:t10 a:t13 a:s14! a:s14!',
+				'a:e16! a:e16 b:e17! b:e17! b:s18! b:s18 b:t20 b:x21 a:t22 b:t23 b:y- a:k26 a:t28',
+				'a:e29! a:e29 c:t9! c:t9 c:k11! c:k11 c:t12 a:s14! a:s14 b:x30! b:x30! b:t31 a:y32!',
+				'a:y32! b:e33 a:k34 a:t35 c:y36 c:t37! c:t37 a:x38 a:t39 c:x- c:t41 a:t42! a:t42!',
+			],
+		},
+	];
+
+	it.each(RECORDED_ORDERS)('sends the $name sequence in the recorded order', async (recorded) => {
+		const sent = await new SequenceRecorder(recorded).play();
+
+		expect(sent.join(' ')).toBe(recorded.calls.join(' '));
+	});
+
+	it('sends a replaced snapshot from the back of the accepted order', async () => {
+		// Given: edges accepted first, then a thought and the edges of another session
+		const calls: string[] = [];
+		const persistence = new RecordingPersistence({
+			thought: async ({ thought }) => void calls.push(`t${thought.thought_number}`),
+			edges: async ({ snapshot }) => void calls.push(`e${snapshot[0]?.createdAt}`),
+		});
+		const harness = createHarness({ persistence });
+		const [first, second] = ORDER_SESSIONS;
+		acceptEdges(harness, first, [edge(first, 'old', 1)]);
+		acceptThought(harness, first, 2);
+		acceptEdges(harness, second, [edge(second, 'other', 3)]);
+
+		// When: the oldest snapshot is replaced before the drain
+		acceptEdges(harness, first, [edge(first, 'new', 4)]);
+		await settle(drain(harness.buffer));
+
+		// Then: only the replacement is sent, behind everything accepted before it
+		expect(calls).toEqual(['t2', 'e3', 'e4']);
+	});
+});
+
+describe('PersistenceBuffer queue bookkeeping', () => {
+	const SMALL_QUEUE = 20;
+	const LARGE_QUEUE = 400;
+	const TARGET = asSessionId('target');
+
+	/** Counts every read of accepted work, because an entry cannot be inspected without one. */
+	function countWorkReads(): { total: number } {
+		const counter = { total: 0 };
+		const freeze = Object.freeze;
+		vi.spyOn(Object, 'freeze').mockImplementation(<T>(value: T): Readonly<T> => {
+			const frozen = freeze(value);
+			if (typeof frozen !== 'object' || frozen === null) return frozen;
+			if (!('token' in frozen) || 'attempts' in frozen) return frozen;
+			return new Proxy(frozen, {
+				get: (target, key) => {
+					counter.total += 1;
+					return Reflect.get(target, key);
+				},
+			});
+		});
+		return counter;
+	}
+
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
+
+	interface Workload {
+		readonly name: string;
+		/** Writes that the backend refuses. */
+		readonly refuses?: (write: { sessionId: SessionId }) => boolean;
+		/** Fills the queue with `size` entries; may drain to retain failures. */
+		readonly fill: (harness: Harness, size: number) => Promise<void>;
+	}
+
+	const sessionAt = (index: number): SessionId => asSessionId(`session-${index}`);
+	const WORKLOADS: readonly Workload[] = [
+		{
+			name: 'one session',
+			fill: async (harness, size) => {
+				for (let n = 1; n <= size; n += 1) acceptThought(harness, TARGET, n);
+			},
+		},
+		{
+			name: 'many sessions',
+			fill: async (harness, size) => {
+				for (let n = 1; n <= size; n += 1) acceptThought(harness, sessionAt(n), n);
+			},
+		},
+		{
+			name: 'a session held behind a retained failure',
+			refuses: ({ sessionId }) => sessionId !== TARGET,
+			fill: async (harness, size) => {
+				for (let n = 1; n <= size; n += 1) acceptThought(harness, sessionAt(1), n);
+				await settle(drain(harness.buffer));
+				await settle(drain(harness.buffer));
+				for (let n = 1; n <= 10; n += 1) acceptThought(harness, TARGET, n);
+			},
+		},
+		{
+			name: 'many sessions with retained failures',
+			refuses: ({ sessionId }) => sessionId !== TARGET,
+			fill: async (harness, size) => {
+				for (let n = 1; n <= size; n += 1) {
+					acceptEdges(harness, sessionAt(n), [edge(sessionAt(n), `${n}`, n)]);
+				}
+				await settle(drain(harness.buffer));
+				await settle(drain(harness.buffer));
+				for (let n = 1; n <= 10; n += 1) acceptThought(harness, TARGET, n);
+			},
+		},
+		{
+			name: 'one session with many failing branches',
+			refuses: () => true,
+			fill: async (harness, size) => {
+				for (let n = 1; n <= size; n += 1) {
+					acceptBranch(harness.buffer, TARGET, asBranchId(`branch-${n}`), [
+						createTestThought({ session_id: TARGET, thought_number: n }),
+					]);
+				}
+			},
+		},
+	];
+
+	/** @returns The most work reads between two consecutive backend calls of one drain. */
+	async function readsPerWrite(
+		workload: Workload,
+		size: number,
+		start: 'explicit' | 'background'
+	): Promise<number> {
+		const counter = countWorkReads();
+		const reads: number[] = [];
+		const record = async (write: { sessionId: SessionId }): Promise<void> => {
+			reads.push(counter.total);
+			if (workload.refuses?.(write) === true) throw new ExpectedWriteError('refused');
+		};
+		const persistence = new RecordingPersistence({
+			thought: record,
+			branch: record,
+			edges: record,
+		});
+		const { buffer } = createHarness({ persistence, bufferSize: 100_000, flushInterval: 100 });
+		await workload.fill({ buffer }, size);
+		reads.length = 0;
+
+		if (start === 'explicit') {
+			await settle(drain(buffer));
+		} else {
+			buffer.startFlushTimer();
+			await vi.advanceTimersByTimeAsync(99);
+			expect(reads).toEqual([]);
+			await vi.advanceTimersByTimeAsync(1);
+			buffer.stopFlushTimer();
+			for (let turn = 0; buffer.isFlushing && turn < 1_000; turn += 1) {
+				await vi.advanceTimersByTimeAsync(0);
+			}
+			expect(buffer.isFlushing).toBe(false);
+		}
+		vi.restoreAllMocks();
+		expect(reads.length).toBeGreaterThanOrEqual(10);
+		return Math.max(...reads.slice(1).map((total, index) => total - (reads[index] ?? 0)));
+	}
+
+	it.each(WORKLOADS)(
+		'inspects as many entries per write in a large queue as in a small one: $name',
+		async (workload) => {
+			for (const start of ['explicit', 'background'] as const) {
+				const small = await readsPerWrite(workload, SMALL_QUEUE, start);
+				const large = await readsPerWrite(workload, LARGE_QUEUE, start);
+
+				expect({ start, reads: large }).toEqual({ start, reads: small });
+			}
+		}
+	);
+
+	it('answers questions about one session without inspecting the entries of others', () => {
+		const readsFor = (others: number): Record<string, number> => {
+			const counter = countWorkReads();
+			const queue = new PersistenceWorkQueue();
+			const acceptOthers = (first: number): void => {
+				for (let n = first; n < others; n += 2) {
+					queue.enqueueThought(sessionAt(n % 7), createTestThought({ thought_number: n + 1 }));
+					queue.replaceEdges(asSessionId(`edges-${n}`), []);
+				}
+			};
+			acceptOthers(0);
+			const failed = queue.enqueueThought(TARGET, createTestThought({ session_id: TARGET }));
+			queue.replaceEdges(TARGET, [edge(TARGET, 'target', 1)]);
+			acceptOthers(1);
+			const { token, sessionId } = failed;
+			const failure = { kind: 'thought', token, sessionId, attempts: 1, cause: 'down' } as const;
+			queue.acknowledgeFailure(failed, failure);
+			const questions: Record<string, () => unknown> = {
+				hasSessionWork: () => queue.hasSessionWork(TARGET),
+				currentFailures: () => queue.currentFailures(undefined, TARGET).length === 1,
+				hasSessionTerminalFailure: () => queue.hasSessionTerminalFailure(TARGET),
+				blockingFailure: () => queue.blockingFailure(TARGET)?.token === token,
+				hasEligibleWork: () => queue.hasEligibleWork(new Set(), 'explicit', TARGET),
+				nothingEligible: () => !queue.hasEligibleWork(new Set([token]), 'explicit', TARGET),
+				discardSession: () => {
+					queue.discardSession(TARGET);
+					return !queue.hasSessionWork(TARGET);
+				},
+			};
+			const reads = Object.entries(questions).map(([name, ask]) => {
+				const before = counter.total;
+				expect({ name, answer: ask() }).toEqual({ name, answer: true });
+				return [name, counter.total - before] as const;
+			});
+			vi.restoreAllMocks();
+			return Object.fromEntries(reads);
+		};
+
+		expect(readsFor(LARGE_QUEUE)).toEqual(readsFor(SMALL_QUEUE));
+	});
+
+	it('keeps no entry for a session after acknowledge, discard and reset', async () => {
+		// Given: one session of each way to leave the queue
+		const [acknowledged, discarded, reset] = ['acknowledged', 'discarded', 'reset'].map(
+			asSessionId
+		);
+		if (!acknowledged || !discarded || !reset) throw new Error('three sessions expected');
+		const persistence = new RecordingPersistence({
+			edges: async ({ sessionId }) => {
+				if (sessionId !== acknowledged) throw new ExpectedWriteError('refused');
+			},
+		});
+		const { buffer } = createHarness({ persistence });
+		const queue = buffer['_queue'];
+		for (const sessionId of [acknowledged, discarded, reset]) {
+			acceptThought({ buffer }, sessionId, 1);
+			acceptEdges({ buffer }, sessionId, [edge(sessionId, sessionId, 1)]);
+			acceptBranch(buffer, sessionId, asBranchId('branch'), [createTestThought()]);
+			acceptSummaries(buffer, sessionId, [summary(sessionId, sessionId)]);
+		}
+
+		// When: everything but two edge snapshots is written, then those two are given up
+		await settle(drain(buffer));
+		expect([...queue['_sessions'].keys()]).toEqual([discarded, reset]);
+		queue.discardSession(discarded);
+		expect([...queue['_sessions'].keys()]).toEqual([reset]);
+		await buffer.withSessionResetBarrier(reset, async () => undefined);
+
+		// Then
+		expect(queue['_sessions'].size).toBe(0);
+		expect(queue.pendingWorkCount).toBe(0);
+		expect(queue.pendingThoughtCount).toBe(0);
+	});
+});

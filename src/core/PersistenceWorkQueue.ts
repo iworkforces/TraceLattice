@@ -21,6 +21,8 @@ import {
 	normalizeDurableHistoryRetention,
 } from './DurableThoughtIdentityIndex.js';
 import type { Edge } from './graph/Edge.js';
+import { LinkedSet } from './LinkedSet.js';
+import { MinHeap } from './MinHeap.js';
 import type { ThoughtData } from './thought.js';
 
 /** Selects whether retained terminal failures are eligible for a generation. */
@@ -47,25 +49,47 @@ type RetryState = {
 	readonly retryAfter: number;
 };
 
-type QueueEntry<K extends WorkKind> = {
+/** Heap that offers an entry to the next selection. */
+type Listing = 'ready' | 'backoff';
+
+type QueueEntry = {
 	readonly acceptedSequence: number;
-	readonly work: WorkOf<K>;
+	readonly work: PersistenceWork;
 	terminalFailure: PersistenceWorkFailure | undefined;
 	/** Set together with `terminalFailure`; dropped with the entry on success or discard. */
 	retry?: RetryState;
+	/** The one heap that lists this entry; `undefined` once a selection took it or passed it over. */
+	listing?: Listing;
 };
 
-type ThoughtEntry = QueueEntry<'thought'>;
-type BacktrackEntry = QueueEntry<'backtrack'>;
-type BranchEntry = QueueEntry<'branch'>;
-type EdgeEntry = QueueEntry<'edge'>;
-type SummaryEntry = QueueEntry<'summary'>;
-type AnyQueueEntry = ThoughtEntry | BacktrackEntry | BranchEntry | EdgeEntry | SummaryEntry;
+/** Everything one session has queued. The record exists only while it holds an entry. */
+type SessionEntries = {
+	/** Entries that never failed, in accepted order. */
+	readonly fresh: LinkedSet<QueueEntry>;
+	/** Entries with a retained terminal failure. */
+	readonly failed: Set<QueueEntry>;
+	/** Current entry of each coalesced snapshot. */
+	readonly snapshots: Map<string, QueueEntry>;
+	pendingThoughts: number;
+	/** Oldest retained thought or backtrack failure: everything accepted after it waits. */
+	hold: QueueEntry | undefined;
+};
 
 type Acceptance = {
 	readonly token: PersistenceWorkToken;
 	readonly sequence: number;
 };
+
+/** Thoughts and backtracks queue one by one, and a retained failure of one holds its session. */
+function isThoughtWork(work: PersistenceWork): boolean {
+	return work.kind === 'thought' || work.kind === 'backtrack';
+}
+
+/** @returns The coordinate at which a snapshot replaces an earlier one, within its session. */
+function snapshotCoordinate(work: PersistenceWork): string | undefined {
+	if (isThoughtWork(work)) return undefined;
+	return work.kind === 'branch' ? `branch:${work.key}` : work.kind;
+}
 
 /**
  * Stores accepted persistence work independently from live session state.
@@ -75,6 +99,13 @@ type Acceptance = {
  * Generation state remains caller-owned in a `Set` passed to selection methods.
  * A retained thought or backtrack failure holds every entry its session accepted after it,
  * of every kind, until that write succeeds or the session is discarded.
+ *
+ * Entries are indexed by token and by session, so a question about one session reads only that
+ * session's entries. For a selection across sessions, `_ready` lists by accepted order the oldest
+ * fresh entry of each session and every failure that may be retried, and `_backoff` lists the other
+ * failures by the time they are due. A heap entry is only a candidate: a selection drops one that
+ * is gone, held, in backoff or already selected, and the event that makes it sendable again lists
+ * it again.
  *
  * @example
  * ```ts
@@ -86,14 +117,21 @@ type Acceptance = {
  * ```
  */
 export class PersistenceWorkQueue {
-	private readonly _thoughts: Array<ThoughtEntry | BacktrackEntry> = [];
+	private readonly _entries = new Map<PersistenceWorkToken, QueueEntry>();
+	private readonly _sessions = new Map<SessionId, SessionEntries>();
+	private readonly _ready = new MinHeap<QueueEntry>();
+	private readonly _backoff = new MinHeap<QueueEntry>();
+	/** Token set of the generation that selected last. */
+	private _selection: ReadonlySet<PersistenceWorkToken> = new Set();
+	/** Entries `_selection` contains that no heap lists; the next generation may select them. */
+	private readonly _passedOver = new Set<QueueEntry>();
+	/** Whether `_selection` already moved every retained failure to `_ready`. */
+	private _backoffWaived = false;
+	private _pendingThoughts = 0;
+	private _retainedFailures = 0;
 	private readonly _thoughtIdentities = new Map<SessionId, Map<ThoughtId, number>>();
-	private readonly _pendingThoughtsBySession = new Map<SessionId, number>();
 	private readonly _durableThoughtIdentities: DurableThoughtIdentityIndex;
 	private readonly _persistBranches: boolean;
-	private readonly _branches = new Map<SessionId, Map<BranchId, BranchEntry>>();
-	private readonly _edges = new Map<SessionId, EdgeEntry>();
-	private readonly _summaries = new Map<SessionId, SummaryEntry>();
 
 	private readonly _branchVersions = new Map<SessionId, Map<BranchId, number>>();
 	private readonly _edgeVersions = new Map<SessionId, number>();
@@ -128,12 +166,7 @@ export class PersistenceWorkQueue {
 			sessionId,
 			thought: this._freezeClone(thought),
 		});
-		this._thoughts.push({
-			acceptedSequence: acceptance.sequence,
-			work,
-			terminalFailure: undefined,
-		});
-		this._incrementPendingThoughts(sessionId);
+		this._insert(work, acceptance.sequence);
 		if (thought.id !== undefined) this._addThoughtIdentity(sessionId, thought.id);
 		return work;
 	}
@@ -151,12 +184,7 @@ export class PersistenceWorkQueue {
 			thought: this._freezeClone(thought),
 			targetThoughtId,
 		});
-		this._thoughts.push({
-			acceptedSequence: acceptance.sequence,
-			work,
-			terminalFailure: undefined,
-		});
-		this._incrementPendingThoughts(sessionId);
+		this._insert(work, acceptance.sequence);
 		if (thought.id !== undefined) this._addThoughtIdentity(sessionId, thought.id);
 		return work;
 	}
@@ -200,13 +228,7 @@ export class PersistenceWorkQueue {
 			version,
 			snapshot: this._freezeClone(thoughts),
 		});
-		const branchMap = this._branches.get(sessionId) ?? new Map<BranchId, BranchEntry>();
-		this._branches.set(sessionId, branchMap);
-		branchMap.set(branchId, {
-			acceptedSequence: acceptance.sequence,
-			work,
-			terminalFailure: undefined,
-		});
+		this._insert(work, acceptance.sequence);
 		return work;
 	}
 
@@ -230,13 +252,7 @@ export class PersistenceWorkQueue {
 			key: branchId,
 			version,
 		});
-		const branchMap = this._branches.get(sessionId) ?? new Map<BranchId, BranchEntry>();
-		this._branches.set(sessionId, branchMap);
-		branchMap.set(branchId, {
-			acceptedSequence: acceptance.sequence,
-			work,
-			terminalFailure: undefined,
-		});
+		this._insert(work, acceptance.sequence);
 		return work;
 	}
 
@@ -259,11 +275,7 @@ export class PersistenceWorkQueue {
 			version,
 			snapshot: this._freezeClone(edges),
 		});
-		this._edges.set(sessionId, {
-			acceptedSequence: acceptance.sequence,
-			work,
-			terminalFailure: undefined,
-		});
+		this._insert(work, acceptance.sequence);
 		return work;
 	}
 
@@ -286,11 +298,7 @@ export class PersistenceWorkQueue {
 			version,
 			snapshot: this._freezeClone(summaries),
 		});
-		this._summaries.set(sessionId, {
-			acceptedSequence: acceptance.sequence,
-			work,
-			terminalFailure: undefined,
-		});
+		this._insert(work, acceptance.sequence);
 		return work;
 	}
 
@@ -328,6 +336,7 @@ export class PersistenceWorkQueue {
 		const entry = this._findEligible(selectedTokens, mode, sessionId);
 		if (entry === undefined) return undefined;
 		selectedTokens.add(entry.work.token);
+		if (sessionId === undefined) this._passOverReady();
 		return entry.work;
 	}
 
@@ -339,33 +348,16 @@ export class PersistenceWorkQueue {
 	public acknowledgeSuccess(work: PersistenceWork): void {
 		const entry = this._currentEntry(work);
 		if (entry === undefined) return;
+		this._remove(entry);
 		switch (work.kind) {
-			case 'thought': {
-				const index = this._thoughts.findIndex((candidate) => candidate === entry);
-				if (index >= 0) {
-					this._thoughts.splice(index, 1);
-					this._decrementPendingThoughts(work.sessionId);
-					if (work.thought.id !== undefined) {
-						this._removeThoughtIdentity(work.sessionId, work.thought.id);
-					}
-					this._durableThoughtIdentities.appendThought(work.sessionId, work.thought);
+			case 'thought':
+			case 'backtrack':
+				if (work.thought.id !== undefined) {
+					this._removeThoughtIdentity(work.sessionId, work.thought.id);
 				}
+				this._durableThoughtIdentities.appendThought(work.sessionId, work.thought);
 				return;
-			}
-			case 'backtrack': {
-				const index = this._thoughts.findIndex((candidate) => candidate === entry);
-				if (index >= 0) {
-					this._thoughts.splice(index, 1);
-					this._decrementPendingThoughts(work.sessionId);
-					if (work.thought.id !== undefined) {
-						this._removeThoughtIdentity(work.sessionId, work.thought.id);
-					}
-					this._durableThoughtIdentities.appendThought(work.sessionId, work.thought);
-				}
-				return;
-			}
 			case 'branch':
-				this._branches.get(work.sessionId)?.delete(work.key);
 				if (!this._persistBranches) return;
 				if (work.operation === 'save') {
 					this._durableThoughtIdentities.replaceBranch(work.sessionId, work.key, work.snapshot);
@@ -374,10 +366,7 @@ export class PersistenceWorkQueue {
 				}
 				return;
 			case 'edge':
-				this._edges.delete(work.key);
-				return;
 			case 'summary':
-				this._summaries.delete(work.key);
 				return;
 			default:
 				assertNever(work);
@@ -395,16 +384,24 @@ export class PersistenceWorkQueue {
 	public acknowledgeFailure(work: PersistenceWork, failure: PersistenceWorkFailure): boolean {
 		if (!this._matchesFailure(work, failure)) return false;
 		const entry = this._currentEntry(work);
-		if (entry === undefined) return false;
+		const session = this._sessions.get(work.sessionId);
+		if (entry === undefined || session === undefined) return false;
 		const failures = (entry.retry?.failures ?? 0) + 1;
 		entry.terminalFailure = Object.freeze({ ...failure });
 		entry.retry = {
 			failures,
 			retryAfter: this._retrySchedule.now() + this._retrySchedule.backoffAfter(failures),
 		};
+		if (session.fresh.delete(entry)) {
+			session.failed.add(entry);
+			this._retainedFailures += 1;
+		}
+		if (isThoughtWork(work) && !this._isHeld(entry, session)) session.hold = entry;
+		this._passedOver.delete(entry);
+		this._list(entry, this._selection.has(work.token) ? 'backoff' : 'ready');
+		this._listOldestFresh(session);
 		return failures === 1;
 	}
-
 	/**
 	 * @param work - Previously selected work handle.
 	 * @returns Whether `work` is still current and holds a retained terminal failure.
@@ -437,18 +434,12 @@ export class PersistenceWorkQueue {
 		selectedTokens?: ReadonlySet<PersistenceWorkToken>,
 		sessionId?: SessionId
 	): readonly PersistenceWorkFailure[] {
-		const failures = this._entries()
-			.filter(
-				(entry) =>
-					entry.terminalFailure !== undefined &&
-					(selectedTokens === undefined || selectedTokens.has(entry.work.token)) &&
-					(sessionId === undefined || entry.work.sessionId === sessionId)
-			)
+		const failures = this._failedEntries(selectedTokens, sessionId)
+			.filter((entry) => selectedTokens?.has(entry.work.token) !== false)
 			.sort((left, right) => left.acceptedSequence - right.acceptedSequence)
 			.flatMap((entry) => (entry.terminalFailure === undefined ? [] : [entry.terminalFailure]));
 		return Object.freeze(failures);
 	}
-
 	/**
 	 * Captures the current immutable result for a generation or session projection.
 	 *
@@ -465,7 +456,7 @@ export class PersistenceWorkQueue {
 
 	/** @returns Number of accepted thought writes not yet acknowledged successful. */
 	public get pendingThoughtCount(): number {
-		return this._thoughts.length;
+		return this._pendingThoughts;
 	}
 
 	/**
@@ -474,29 +465,34 @@ export class PersistenceWorkQueue {
 	 * included. Coalesced branch, edge and summary entries are not counted.
 	 */
 	public pendingThoughtCountForSession(sessionId: SessionId): number {
-		return this._pendingThoughtsBySession.get(sessionId) ?? 0;
+		return this._sessions.get(sessionId)?.pendingThoughts ?? 0;
 	}
 
 	/** @returns Number of all current thought and coalesced auxiliary entries. */
 	public get pendingWorkCount(): number {
-		let branchCount = 0;
-		for (const branches of this._branches.values()) branchCount += branches.size;
-		return this._thoughts.length + branchCount + this._edges.size + this._summaries.size;
+		return this._entries.size;
+	}
+
+	/** @returns Number of current entries of all kinds that hold a retained terminal failure. */
+	public get retainedFailureCount(): number {
+		return this._retainedFailures;
 	}
 
 	/** @returns Whether any accepted work remains for a session across all work kinds. */
 	public hasSessionWork(sessionId: SessionId): boolean {
-		return this._entries().some((entry) => entry.work.sessionId === sessionId);
+		return this._sessions.has(sessionId);
 	}
 
 	/** @returns Whether current retained work for a session owns a terminal failure. */
 	public hasSessionTerminalFailure(sessionId: SessionId): boolean {
-		return this.currentFailures(undefined, sessionId).length > 0;
+		return (this._sessions.get(sessionId)?.failed.size ?? 0) > 0;
 	}
 
 	/** @returns Number of sessions whose later writes are held behind a retained failure. */
 	public get blockedSessionCount(): number {
-		return this._sessionHolds().size;
+		let blocked = 0;
+		for (const session of this._sessions.values()) if (session.hold !== undefined) blocked += 1;
+		return blocked;
 	}
 
 	/**
@@ -504,9 +500,7 @@ export class PersistenceWorkQueue {
 	 * @returns The failure that holds the session's later writes, or `undefined`.
 	 */
 	public blockingFailure(sessionId: SessionId): PersistenceWorkFailure | undefined {
-		return this._thoughts.find(
-			(entry) => entry.work.sessionId === sessionId && entry.terminalFailure !== undefined
-		)?.terminalFailure;
+		return this._sessions.get(sessionId)?.hold?.terminalFailure;
 	}
 
 	/**
@@ -516,47 +510,126 @@ export class PersistenceWorkQueue {
 	 */
 	public forgetQuiescentSession(sessionId: SessionId): boolean {
 		if (this.hasSessionWork(sessionId)) return false;
-		this._branches.delete(sessionId);
-		this._branchVersions.delete(sessionId);
-		this._edgeVersions.delete(sessionId);
-		this._summaryVersions.delete(sessionId);
+		this._forgetVersions(sessionId);
 		return true;
 	}
 
 	/** Discards every retained work item and version coordinate for one deleted session. */
 	public discardSession(sessionId: SessionId): void {
-		for (let index = this._thoughts.length - 1; index >= 0; index -= 1) {
-			if (this._thoughts[index]?.work.sessionId === sessionId) this._thoughts.splice(index, 1);
+		const session = this._sessions.get(sessionId);
+		if (session !== undefined) {
+			for (const entry of [...session.fresh, ...session.failed]) this._detach(entry, session);
+			this._sessions.delete(sessionId);
 		}
-		this._pendingThoughtsBySession.delete(sessionId);
 		this._thoughtIdentities.delete(sessionId);
 		this._durableThoughtIdentities.clearSession(sessionId);
-		this._branches.delete(sessionId);
-		this._edges.delete(sessionId);
-		this._summaries.delete(sessionId);
-		this._branchVersions.delete(sessionId);
-		this._edgeVersions.delete(sessionId);
-		this._summaryVersions.delete(sessionId);
+		this._forgetVersions(sessionId);
 	}
 
 	/** Discards all retained work after a successful durable global reset. */
 	public discardAll(): void {
-		this._thoughts.length = 0;
-		this._pendingThoughtsBySession.clear();
+		this._entries.clear();
+		this._sessions.clear();
+		this._ready.clear();
+		this._backoff.clear();
+		this._passedOver.clear();
+		this._pendingThoughts = 0;
+		this._retainedFailures = 0;
 		this._thoughtIdentities.clear();
 		this._durableThoughtIdentities.clearAll();
-		this._branches.clear();
-		this._edges.clear();
-		this._summaries.clear();
 		this._branchVersions.clear();
 		this._edgeVersions.clear();
 		this._summaryVersions.clear();
+	}
+
+	private _forgetVersions(sessionId: SessionId): void {
+		this._branchVersions.delete(sessionId);
+		this._edgeVersions.delete(sessionId);
+		this._summaryVersions.delete(sessionId);
 	}
 
 	private _accept(): Acceptance {
 		const sequence = this._nextSequence;
 		this._nextSequence += 1;
 		return { token: `persistence-work-${sequence}`, sequence };
+	}
+
+	/** Queues accepted work behind everything else, in place of an older snapshot it replaces. */
+	private _insert(work: PersistenceWork, acceptedSequence: number): void {
+		const entry: QueueEntry = { acceptedSequence, work, terminalFailure: undefined };
+		const session = this._sessions.get(work.sessionId) ?? {
+			fresh: new LinkedSet(),
+			failed: new Set(),
+			snapshots: new Map(),
+			pendingThoughts: 0,
+			hold: undefined,
+		};
+		this._sessions.set(work.sessionId, session);
+		const coordinate = snapshotCoordinate(work);
+		if (coordinate === undefined) {
+			session.pendingThoughts += 1;
+			this._pendingThoughts += 1;
+		} else {
+			const replaced = session.snapshots.get(coordinate);
+			if (replaced !== undefined) this._detach(replaced, session);
+			session.snapshots.set(coordinate, entry);
+		}
+		this._entries.set(work.token, entry);
+		session.fresh.add(entry);
+		this._listOldestFresh(session);
+	}
+
+	/** Removes a written entry and lists what its session may send next. */
+	private _remove(entry: QueueEntry): void {
+		const { sessionId } = entry.work;
+		const session = this._sessions.get(sessionId);
+		if (session === undefined) return;
+		this._detach(entry, session);
+		if (session.fresh.size + session.failed.size === 0) {
+			this._sessions.delete(sessionId);
+			return;
+		}
+		if (session.hold === entry) this._releaseHold(session);
+		this._listOldestFresh(session);
+	}
+
+	/** Takes an entry out of the indexes. A heap that still lists it drops it when it comes up. */
+	private _detach(entry: QueueEntry, session: SessionEntries): void {
+		this._entries.delete(entry.work.token);
+		this._passedOver.delete(entry);
+		session.fresh.delete(entry);
+		if (session.failed.delete(entry)) this._retainedFailures -= 1;
+		const coordinate = snapshotCoordinate(entry.work);
+		if (coordinate !== undefined) {
+			session.snapshots.delete(coordinate);
+			return;
+		}
+		session.pendingThoughts -= 1;
+		this._pendingThoughts -= 1;
+	}
+
+	/** Moves the hold to the session's next retained thought failure, if it has one. */
+	private _releaseHold(session: SessionEntries): void {
+		session.hold = undefined;
+		for (const entry of session.failed) {
+			this._list(entry, 'ready');
+			if (isThoughtWork(entry.work) && !this._isHeld(entry, session)) session.hold = entry;
+		}
+	}
+
+	private _list(entry: QueueEntry, listing: Listing): void {
+		if (entry.listing !== undefined) return;
+		entry.listing = listing;
+		if (listing === 'ready') this._ready.push(entry.acceptedSequence, entry);
+		else this._backoff.push(entry.retry?.retryAfter ?? 0, entry);
+	}
+
+	/** Later fresh entries follow one by one, so a long queue lists one entry per session. */
+	private _listOldestFresh(session: SessionEntries): void {
+		for (const entry of session.fresh) {
+			if (!this._selection.has(entry.work.token)) return this._list(entry, 'ready');
+			this._passedOver.add(entry);
+		}
 	}
 
 	private _freezeClone<T>(value: T): T {
@@ -570,19 +643,6 @@ export class PersistenceWorkQueue {
 			Object.freeze(value);
 		}
 		return value;
-	}
-
-	private _incrementPendingThoughts(sessionId: SessionId): void {
-		this._pendingThoughtsBySession.set(
-			sessionId,
-			this.pendingThoughtCountForSession(sessionId) + 1
-		);
-	}
-
-	private _decrementPendingThoughts(sessionId: SessionId): void {
-		const remaining = this.pendingThoughtCountForSession(sessionId) - 1;
-		if (remaining > 0) this._pendingThoughtsBySession.set(sessionId, remaining);
-		else this._pendingThoughtsBySession.delete(sessionId);
 	}
 
 	private _addThoughtIdentity(sessionId: SessionId, thoughtId: ThoughtId): void {
@@ -600,48 +660,119 @@ export class PersistenceWorkQueue {
 		if (identities.size === 0) this._thoughtIdentities.delete(sessionId);
 	}
 
-	private _entries(): AnyQueueEntry[] {
-		const entries: AnyQueueEntry[] = [...this._thoughts];
-		for (const branches of this._branches.values()) entries.push(...branches.values());
-		entries.push(...this._edges.values(), ...this._summaries.values());
-		return entries;
+	private _failedEntries(
+		selectedTokens: ReadonlySet<PersistenceWorkToken> | undefined,
+		sessionId: SessionId | undefined
+	): QueueEntry[] {
+		if (sessionId !== undefined) return [...(this._sessions.get(sessionId)?.failed ?? [])];
+		if (selectedTokens === undefined) {
+			return Array.from(this._sessions.values(), (session) => [...session.failed]).flat();
+		}
+		return [...selectedTokens].flatMap((token) => {
+			const entry = this._entries.get(token);
+			return entry?.terminalFailure === undefined ? [] : [entry];
+		});
 	}
 
 	private _findEligible(
 		selectedTokens: ReadonlySet<PersistenceWorkToken>,
 		mode: PersistenceSelectionMode,
 		sessionId?: SessionId
-	): AnyQueueEntry | undefined {
-		const holds = this._sessionHolds();
+	): QueueEntry | undefined {
 		const now = this._retrySchedule.now();
-		let oldest: AnyQueueEntry | undefined;
-		for (const entry of this._entries()) {
+		if (sessionId !== undefined) {
+			return this._oldestEligibleOf(sessionId, selectedTokens, mode, now);
+		}
+		if (selectedTokens !== this._selection) this._beginSelection(selectedTokens);
+		this._listDueRetries(mode, now);
+		return this._oldestReady(mode, now);
+	}
+
+	/** Reads one session's entries only; leaves the heaps as they are. */
+	private _oldestEligibleOf(
+		sessionId: SessionId,
+		selectedTokens: ReadonlySet<PersistenceWorkToken>,
+		mode: PersistenceSelectionMode,
+		now: number
+	): QueueEntry | undefined {
+		const session = this._sessions.get(sessionId);
+		if (session === undefined) return undefined;
+		let oldest: QueueEntry | undefined;
+		for (const entry of session.fresh) {
+			if (this._isHeld(entry, session)) break;
 			if (selectedTokens.has(entry.work.token)) continue;
-			if (sessionId !== undefined && entry.work.sessionId !== sessionId) continue;
-			if (this._isHeld(entry, holds)) continue;
-			if (!this._modeAllows(mode, entry, now)) continue;
-			if (oldest === undefined || entry.acceptedSequence < oldest.acceptedSequence) oldest = entry;
+			oldest = entry;
+			break;
+		}
+		for (const entry of session.failed) {
+			if (oldest !== undefined && oldest.acceptedSequence < entry.acceptedSequence) continue;
+			if (this._isHeld(entry, session) || selectedTokens.has(entry.work.token)) continue;
+			if (this._modeAllows(mode, entry, now)) oldest = entry;
 		}
 		return oldest;
 	}
 
-	/** @returns Accepted sequence of each session's oldest retained thought or backtrack failure. */
-	private _sessionHolds(): Map<SessionId, number> {
-		const holds = new Map<SessionId, number>();
-		for (const entry of this._thoughts) {
-			if (entry.terminalFailure !== undefined && !holds.has(entry.work.sessionId)) {
-				holds.set(entry.work.sessionId, entry.acceptedSequence);
-			}
+	/** A new generation may select again what the previous one selected and left in the queue. */
+	private _beginSelection(selectedTokens: ReadonlySet<PersistenceWorkToken>): void {
+		const passedOver = [...this._passedOver];
+		this._selection = selectedTokens;
+		this._backoffWaived = false;
+		this._passedOver.clear();
+		for (const entry of passedOver) this._list(entry, 'ready');
+	}
+
+	/** Lists failures whose backoff has elapsed, or every one, once, for an explicit generation. */
+	private _listDueRetries(mode: PersistenceSelectionMode, now: number): void {
+		const waive = mode === 'explicit';
+		if (waive && this._backoffWaived) return;
+		this._backoffWaived = waive;
+		while ((this._backoff.minKey ?? Number.NaN) <= (waive ? Number.POSITIVE_INFINITY : now)) {
+			const entry = this._backoff.pop();
+			if (entry === undefined) return;
+			entry.listing = undefined;
+			if (this._entries.has(entry.work.token)) this._list(entry, 'ready');
 		}
-		return holds;
 	}
 
-	private _isHeld(entry: AnyQueueEntry, holds: ReadonlyMap<SessionId, number>): boolean {
-		const hold = holds.get(entry.work.sessionId);
-		return hold !== undefined && entry.acceptedSequence > hold;
+	private _oldestReady(mode: PersistenceSelectionMode, now: number): QueueEntry | undefined {
+		for (let entry = this._ready.peek(); entry !== undefined; entry = this._ready.peek()) {
+			const session = this._sessions.get(entry.work.sessionId);
+			if (session === undefined || !this._entries.has(entry.work.token)) {
+				this._takeReady();
+				continue;
+			}
+			if (this._selection.has(entry.work.token)) {
+				this._passOverReady();
+				continue;
+			}
+			const held = this._isHeld(entry, session);
+			if (!held && this._modeAllows(mode, entry, now)) return entry;
+			this._takeReady();
+			if (!held) this._list(entry, 'backoff');
+		}
+		return undefined;
 	}
 
-	private _modeAllows(mode: PersistenceSelectionMode, entry: AnyQueueEntry, now: number): boolean {
+	private _takeReady(): QueueEntry | undefined {
+		const entry = this._ready.pop();
+		if (entry !== undefined) entry.listing = undefined;
+		return entry;
+	}
+
+	/** Leaves the front entry, which `_selection` contains, for the next generation. */
+	private _passOverReady(): void {
+		const entry = this._takeReady();
+		if (entry === undefined) return;
+		this._passedOver.add(entry);
+		const session = this._sessions.get(entry.work.sessionId);
+		if (session !== undefined) this._listOldestFresh(session);
+	}
+
+	private _isHeld(entry: QueueEntry, session: SessionEntries): boolean {
+		return session.hold !== undefined && entry.acceptedSequence > session.hold.acceptedSequence;
+	}
+
+	private _modeAllows(mode: PersistenceSelectionMode, entry: QueueEntry, now: number): boolean {
 		switch (mode) {
 			case 'explicit':
 				return true;
@@ -652,28 +783,10 @@ export class PersistenceWorkQueue {
 		}
 	}
 
-	private _currentEntry(work: PersistenceWork): AnyQueueEntry | undefined {
-		let entry: AnyQueueEntry | undefined;
-		switch (work.kind) {
-			case 'thought':
-			case 'backtrack':
-				entry = this._thoughts.find((candidate) => candidate.work.token === work.token);
-				break;
-			case 'branch':
-				entry = this._branches.get(work.sessionId)?.get(work.key);
-				break;
-			case 'edge':
-				entry = this._edges.get(work.key);
-				break;
-			case 'summary':
-				entry = this._summaries.get(work.key);
-				break;
-			default:
-				return assertNever(work);
-		}
+	private _currentEntry(work: PersistenceWork): QueueEntry | undefined {
+		const entry = this._entries.get(work.token);
 		return entry !== undefined && this._matchesWork(entry.work, work) ? entry : undefined;
 	}
-
 	private _matchesWork(current: PersistenceWork, selected: PersistenceWork): boolean {
 		if (
 			current.kind !== selected.kind ||

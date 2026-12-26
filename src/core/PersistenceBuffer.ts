@@ -689,7 +689,7 @@ export class PersistenceBuffer {
 			quarantinedSessionCount: this._quarantine.resetFailedCount,
 			evictionRetrySessionCount: this._quarantine.evictionRetryCount,
 			blockedSessionCount: this._queue.blockedSessionCount,
-			retainedFailureCount: this._queue.currentFailures().length,
+			retainedFailureCount: this._queue.retainedFailureCount,
 			pendingThoughtCount: this._queue.pendingThoughtCount,
 		});
 	}
