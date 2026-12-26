@@ -30,6 +30,14 @@ export interface SessionManagerConfig {
 	readonly logger?: Logger;
 }
 
+/** Room for one session that a running reset has yet to install. */
+export interface HeldSlot {
+	readonly owner: string | undefined;
+}
+
+/** One counted live session as capacity sees it. */
+type Occupant = { readonly owner?: string; readonly eligible: boolean };
+
 type Candidate<S extends SessionLike> = {
 	readonly sessionId: SessionId;
 	readonly session: S;
@@ -50,6 +58,7 @@ export class SessionManager<S extends SessionLike> {
 	private readonly _getMaxSessions: () => number;
 	private readonly _maxSessionsPerOwner: number;
 	private readonly _logger: Logger;
+	private readonly _heldSlots = new Set<HeldSlot>();
 	private _cleanupTimer: ReturnType<typeof setInterval> | null = null;
 
 	public constructor(config: SessionManagerConfig) {
@@ -105,12 +114,17 @@ export class SessionManager<S extends SessionLike> {
 	 *
 	 * Owner quota need is selected first. Those victims also satisfy global need, then
 	 * oldest globally eligible alternatives fill any remainder. `undefined` means no
-	 * complete eligible set exists; the input map is never modified.
+	 * complete eligible set exists, or that the admission would leave no room for a held slot; the
+	 * input map is never modified.
+	 *
+	 * @param staysEligible - Whether the new session can itself be evicted for a held slot. False
+	 * for a session that starts with work in progress.
 	 */
 	public planProspectiveAdmission(
 		sessions: ReadonlyMap<SessionId, S>,
 		owner: string | undefined,
-		isEligible: SessionEligibility<S>
+		isEligible: SessionEligibility<S>,
+		staysEligible = false
 	): readonly SessionId[] | undefined {
 		const live = this._orderedLiveCandidates(sessions);
 		const selected: Candidate<S>[] = [];
@@ -138,7 +152,56 @@ export class SessionManager<S extends SessionLike> {
 		);
 		if (alternatives.length < remainingNeed) return undefined;
 		selected.push(...alternatives.slice(0, remainingNeed));
+		if (this._heldSlots.size > 0) {
+			const victims = new Set(selected);
+			const occupants: Occupant[] = live
+				.filter((candidate) => !victims.has(candidate))
+				.map((candidate) => this._occupant(candidate, isEligible));
+			occupants.push({ owner, eligible: staysEligible });
+			if (!this._slotsFit(occupants, this._heldSlots)) return undefined;
+		}
 		return selected.map((candidate) => candidate.sessionId);
+	}
+
+	/** Number of slots held by running resets. */
+	public get heldSlotCount(): number {
+		return this._heldSlots.size;
+	}
+
+	/**
+	 * Holds room for one session of `owner` until it is released. Nothing is evicted yet: planning
+	 * only admits what leaves enough eligible sessions to evict for every held slot.
+	 *
+	 * @returns The slot, or `undefined` when the eligible sessions cannot make room for it.
+	 */
+	public holdSlot(
+		sessions: ReadonlyMap<SessionId, S>,
+		owner: string | undefined,
+		isEligible: SessionEligibility<S>
+	): HeldSlot | undefined {
+		const slot: HeldSlot = { owner };
+		const occupants = this._occupants(sessions, isEligible);
+		if (!this._slotsFit(occupants, new Set([...this._heldSlots, slot]))) return undefined;
+		this._heldSlots.add(slot);
+		return slot;
+	}
+
+	/** Gives a held slot back; a slot that was already released is ignored. */
+	public releaseSlot(slot: HeldSlot): void {
+		this._heldSlots.delete(slot);
+	}
+
+	/** Gives every held slot back. */
+	public releaseAllSlots(): void {
+		this._heldSlots.clear();
+	}
+
+	/** @returns Whether evicting eligible sessions can still make room for every held slot. */
+	public heldSlotsFit(
+		sessions: ReadonlyMap<SessionId, S>,
+		isEligible: SessionEligibility<S>
+	): boolean {
+		return this._slotsFit(this._occupants(sessions, isEligible), this._heldSlots);
 	}
 
 	/** Returns stable oldest-first TTL candidates under the same eligibility rules. */
@@ -154,6 +217,40 @@ export class SessionManager<S extends SessionLike> {
 					isEligible(candidate.sessionId, candidate.session)
 			)
 			.map((candidate) => candidate.sessionId);
+	}
+
+	private _occupants(
+		sessions: ReadonlyMap<SessionId, S>,
+		isEligible: SessionEligibility<S>
+	): readonly Occupant[] {
+		return this._orderedLiveCandidates(sessions).map((candidate) =>
+			this._occupant(candidate, isEligible)
+		);
+	}
+
+	private _occupant(candidate: Candidate<S>, isEligible: SessionEligibility<S>): Occupant {
+		return {
+			owner: candidate.session.owner,
+			eligible: isEligible(candidate.sessionId, candidate.session),
+		};
+	}
+
+	/**
+	 * Checks every owner quota and the global limit with all `slots` installed. Evicting any
+	 * eligible session lowers need and supply alike, so the order of evictions does not matter.
+	 */
+	private _slotsFit(occupants: readonly Occupant[], slots: ReadonlySet<HeldSlot>): boolean {
+		const heldByOwner = new Map<string, number>();
+		for (const { owner } of slots) {
+			if (owner !== undefined) heldByOwner.set(owner, (heldByOwner.get(owner) ?? 0) + 1);
+		}
+		for (const [owner, held] of heldByOwner) {
+			const owned = occupants.filter((occupant) => occupant.owner === owner);
+			const need = owned.length + held - this._maxSessionsPerOwner;
+			if (owned.filter((occupant) => occupant.eligible).length < need) return false;
+		}
+		const globalNeed = occupants.length + slots.size - this._getMaxSessions();
+		return occupants.filter((occupant) => occupant.eligible).length >= globalNeed;
 	}
 
 	private _orderedLiveCandidates(sessions: ReadonlyMap<SessionId, S>): Candidate<S>[] {

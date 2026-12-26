@@ -14,13 +14,24 @@ interface ResetBarrier {
 	withGlobalResetBarrier(operation: () => Promise<void>): Promise<void>;
 }
 
+/** Room for the replacement session, held from before the first delete until the reset ends. */
+export interface ReplacementSlot {
+	/** Turns the held room into a free place, just before the replacement goes live. */
+	claim(): void;
+	/** Gives the room back; no effect after `claim` or an earlier `release`. */
+	release(): void;
+}
+
 interface SessionResetCoordinatorBaseConfig<SessionState> {
 	readonly edgeStore?: IEdgeStore;
 	readonly summaryStore?: ISummaryStore;
 	readonly sessions: Map<SessionId, SessionState>;
 	readonly createSessionState: (owner: string | undefined) => SessionState;
-	readonly assertReplacementCapacity: (sessionId: SessionId, owner: string | undefined) => void;
-	readonly admitReplacement: (sessionId: SessionId, owner: string | undefined) => void;
+	/** Holds room for the replacement; throws when there is none, before anything is deleted. */
+	readonly holdReplacementSlot: (
+		sessionId: SessionId,
+		owner: string | undefined
+	) => ReplacementSlot;
 	readonly logger: Logger;
 	/** Deadline for `clearSession` / `clearAll` in milliseconds; `undefined` waits without one. */
 	readonly persistenceWriteTimeout?: number;
@@ -54,8 +65,7 @@ export class SessionResetCoordinator<SessionState> {
 	private readonly _logger: Logger;
 	private readonly _clearTimeoutMs: number | undefined;
 	private readonly _runLiveReplacement: (sessionId: SessionId, replace: () => void) => void;
-	private readonly _assertReplacementCapacity: SessionResetCoordinatorBaseConfig<SessionState>['assertReplacementCapacity'];
-	private readonly _admitReplacement: SessionResetCoordinatorBaseConfig<SessionState>['admitReplacement'];
+	private readonly _holdReplacementSlot: SessionResetCoordinatorBaseConfig<SessionState>['holdReplacementSlot'];
 
 	constructor(config: SessionResetCoordinatorConfig<SessionState>) {
 		this._durability = config;
@@ -66,8 +76,7 @@ export class SessionResetCoordinator<SessionState> {
 		this._logger = config.logger;
 		this._clearTimeoutMs = config.persistenceWriteTimeout;
 		this._runLiveReplacement = config.runLiveReplacement ?? replaceDirectly;
-		this._assertReplacementCapacity = config.assertReplacementCapacity;
-		this._admitReplacement = config.admitReplacement;
+		this._holdReplacementSlot = config.holdReplacementSlot;
 	}
 
 	async resetSession(
@@ -75,22 +84,27 @@ export class SessionResetCoordinator<SessionState> {
 		preservedOwner: string | undefined,
 		clearAuxiliaryState?: () => void
 	): Promise<void> {
-		this._assertReplacementCapacity(sessionId, preservedOwner);
+		const slot = this._holdReplacementSlot(sessionId, preservedOwner);
 		const replace = (): void => {
+			slot.claim();
 			this._replaceLiveSession(sessionId, preservedOwner);
 			clearAuxiliaryState?.();
 		};
 		const durability = this._durability;
-		if (durability.persistence === null) {
-			this._runLiveReplacement(sessionId, replace);
-			return;
+		try {
+			if (durability.persistence === null) {
+				this._runLiveReplacement(sessionId, replace);
+				return;
+			}
+			await durability.barrier.withSessionResetBarrier(sessionId, async () => {
+				await this._clearWithinDeadline({ kind: 'clearSession', sessionId }, () =>
+					durability.persistence.clearSession(sessionId)
+				);
+				this._runLiveReplacement(sessionId, replace);
+			});
+		} finally {
+			slot.release();
 		}
-		await durability.barrier.withSessionResetBarrier(sessionId, async () => {
-			await this._clearWithinDeadline({ kind: 'clearSession', sessionId }, () =>
-				durability.persistence.clearSession(sessionId)
-			);
-			this._runLiveReplacement(sessionId, replace);
-		});
 	}
 
 	async resetAll(clearAuxiliaryState?: () => void): Promise<void> {
@@ -132,7 +146,6 @@ export class SessionResetCoordinator<SessionState> {
 	}
 
 	private _replaceLiveSession(sessionId: SessionId, owner: string | undefined): void {
-		this._admitReplacement(sessionId, owner);
 		this._clearSessionStores(sessionId);
 		this._sessions.set(sessionId, this._createSessionState(owner));
 		this._logger.debug('Session reset', { sessionId });

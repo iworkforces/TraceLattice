@@ -1,20 +1,27 @@
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
 
-import { asSessionId, type SessionId } from '../../contracts/ids.js';
+import { asBranchId, asSessionId, asThoughtId, type SessionId } from '../../contracts/ids.js';
 import { InMemorySummaryStore } from '../../core/compression/InMemorySummaryStore.js';
 import { EdgeStore } from '../../core/graph/EdgeStore.js';
+import type { HistoryManager, HistoryManagerConfig } from '../../core/HistoryManager.js';
 import { PersistenceBuffer } from '../../core/PersistenceBuffer.js';
 import {
 	PersistenceDrainError,
 	PersistenceWriteTimeoutError,
 } from '../../core/PersistenceBufferErrors.js';
-import { SessionResetCoordinator } from '../../core/SessionResetCoordinator.js';
+import type { SessionLifecycleCoordinator } from '../../core/SessionLifecycleCoordinator.js';
+import type { SessionLike, SessionManager } from '../../core/SessionManager.js';
+import {
+	SessionResetCoordinator,
+	type ReplacementSlot,
+} from '../../core/SessionResetCoordinator.js';
 import type { ThoughtData } from '../../core/thought.js';
 import { NullLogger } from '../../logger/NullLogger.js';
 import { MemoryPersistence } from '../../persistence/MemoryPersistence.js';
 import { createTestThought } from '../helpers/factories.js';
 import { StallingPersistence } from '../helpers/StallingPersistence.js';
 import { advanceTimeAsync, useFakeTimers, useRealTimers } from '../helpers/timers.js';
+import { expiryHarness, owned, responseBody, seed } from '../integration/SessionExpiryHarness.js';
 
 interface TestSessionState {
 	readonly owner: string | undefined;
@@ -25,7 +32,11 @@ type CoordinatorOptions = {
 	readonly runLiveReplacement?: (sessionId: SessionId, replace: () => void) => void;
 	readonly edgeStore?: EdgeStore;
 	readonly summaryStore?: InMemorySummaryStore;
+	readonly holdReplacementSlot?: () => ReplacementSlot;
+	readonly barrierError?: Error;
 };
+
+const FREE_SLOT: ReplacementSlot = { claim: () => undefined, release: () => undefined };
 
 function createCoordinator(options: CoordinatorOptions = {}): {
 	coordinator: SessionResetCoordinator<TestSessionState>;
@@ -35,8 +46,10 @@ function createCoordinator(options: CoordinatorOptions = {}): {
 	const persistence = new MemoryPersistence();
 	const sessions = new Map<ReturnType<typeof asSessionId>, TestSessionState>();
 	const barrier = {
-		withSessionResetBarrier: async (_sessionId: SessionId, operation: () => Promise<void>) =>
-			await operation(),
+		withSessionResetBarrier: async (_sessionId: SessionId, operation: () => Promise<void>) => {
+			if (options.barrierError !== undefined) throw options.barrierError;
+			await operation();
+		},
 		withGlobalResetBarrier: async (operation: () => Promise<void>) => await operation(),
 	};
 	const durability =
@@ -48,8 +61,7 @@ function createCoordinator(options: CoordinatorOptions = {}): {
 		summaryStore: options.summaryStore,
 		sessions,
 		createSessionState: (owner) => ({ owner }),
-		assertReplacementCapacity: () => undefined,
-		admitReplacement: () => undefined,
+		holdReplacementSlot: options.holdReplacementSlot ?? (() => FREE_SLOT),
 		logger: new NullLogger(),
 	});
 	return { coordinator, persistence, sessions };
@@ -103,6 +115,92 @@ describe('SessionResetCoordinator', () => {
 			expect(clearAuxiliaryState).not.toHaveBeenCalled();
 		}
 	);
+
+	const abandonedReset = new Error('reset abandoned');
+	it.each([
+		{ exit: 'success', during: ['hold', 'clear'], after: ['claim', 'release'] },
+		{
+			exit: 'success without persistence',
+			durable: false,
+			during: ['hold', 'claim', 'release'],
+			after: [],
+		},
+		{
+			exit: 'a refused barrier',
+			barrierError: new Error('barrier refused'),
+			during: ['hold'],
+			after: ['release'],
+		},
+		{
+			exit: 'a failed clear',
+			clearError: new Error('clear failed'),
+			during: ['hold', 'clear'],
+			after: ['release'],
+		},
+		{
+			exit: 'an abandoned shutdown',
+			runLiveReplacement: () => {
+				throw abandonedReset;
+			},
+			during: ['hold', 'clear'],
+			after: ['release'],
+		},
+	])(
+		'holds the replacement slot from before the delete until $exit',
+		async ({ during, after, clearError, barrierError, ...options }) => {
+			// Given
+			const seen: string[] = [];
+			const settled = Promise.withResolvers<void>();
+			const { coordinator, persistence } = createCoordinator({
+				...options,
+				barrierError,
+				holdReplacementSlot: () => {
+					seen.push('hold');
+					return { claim: () => seen.push('claim'), release: () => seen.push('release') };
+				},
+			});
+			vi.spyOn(persistence, 'clearSession').mockImplementation(async () => {
+				seen.push('clear');
+				await settled.promise;
+				if (clearError !== undefined) throw clearError;
+			});
+
+			// When
+			const reset = coordinator.resetSession(asSessionId('session-a'), undefined);
+			const beforeSettling = [...seen];
+			settled.resolve();
+			const [outcome] = await Promise.allSettled([reset]);
+
+			// Then
+			expect(beforeSettling).toEqual(during);
+			expect(seen).toEqual([...during, ...after]);
+			const failure = barrierError ?? clearError ?? (options.runLiveReplacement && abandonedReset);
+			expect(outcome).toEqual(
+				failure === undefined
+					? { status: 'fulfilled', value: undefined }
+					: { status: 'rejected', reason: failure }
+			);
+		}
+	);
+
+	it('deletes nothing when no slot can be held', async () => {
+		// Given
+		const full = new Error('no slot');
+		const { coordinator, persistence, sessions } = createCoordinator({
+			holdReplacementSlot: () => {
+				throw full;
+			},
+		});
+		const clearSession = vi.spyOn(persistence, 'clearSession');
+
+		// When
+		const reset = coordinator.resetSession(asSessionId('session-a'), undefined);
+
+		// Then
+		await expect(reset).rejects.toBe(full);
+		expect(clearSession).not.toHaveBeenCalled();
+		expect(sessions).toHaveLength(0);
+	});
 
 	it('clears all persistent and live state through the durable barrier', async () => {
 		const { coordinator, persistence, sessions } = createCoordinator();
@@ -159,8 +257,7 @@ function createDeadlineHarness(
 		persistenceWriteTimeout: timeoutMs,
 		sessions,
 		createSessionState: (owner) => ({ owner }),
-		assertReplacementCapacity: () => undefined,
-		admitReplacement: () => undefined,
+		holdReplacementSlot: () => FREE_SLOT,
 		logger,
 	});
 	const harness = { coordinator, persistence, buffer, sessions, warn };
@@ -653,5 +750,390 @@ describe('SessionResetCoordinator clear deadline', () => {
 		expect(harness.persistence.thoughtAttempts).toBe(2);
 		expect(await harness.persistence.loadHistoryForSession(SESSION_A)).toHaveLength(1);
 		expect(harness.persistence.maxConcurrentCalls).toBe(1);
+	});
+});
+
+describe('reset slot held across the delete', () => {
+	const ABSENT = asSessionId('absent');
+	const LIVE = asSessionId('live');
+	const refused = expect.objectContaining({ code: 'MAX_SESSIONS_REACHED' });
+	const openHistories = new Set<HistoryManager>();
+	/** Lets held clears and held session work settle, so that a failed test can still shut down. */
+	const releases = new Set<() => void>();
+
+	afterEach(async () => {
+		vi.restoreAllMocks();
+		useRealTimers();
+		for (const release of releases) release();
+		releases.clear();
+		const histories = [...openHistories];
+		openHistories.clear();
+		for (const history of histories) await history.shutdown();
+	});
+
+	function slotHarness(config: HistoryManagerConfig = {}) {
+		const backend = new MemoryPersistence();
+		const harness = expiryHarness({ persistence: backend, maxSessionsPerOwner: 1, ...config });
+		openHistories.add(harness.history);
+		return { ...harness, backend };
+	}
+
+	/** Holds the next `clearSession` until `finish` is called; only then does it delete. */
+	function holdClear(backend: MemoryPersistence) {
+		const started = Promise.withResolvers<void>();
+		const settled = Promise.withResolvers<void>();
+		const deleteSession = backend.clearSession.bind(backend);
+		const clear = vi.spyOn(backend, 'clearSession').mockImplementationOnce(async (sessionId) => {
+			started.resolve();
+			await settled.promise;
+			await deleteSession(sessionId);
+		});
+		releases.add(settled.resolve);
+		return { clear, started: started.promise, finish: settled.resolve, fail: settled.reject };
+	}
+
+	/** Keeps `sessionId` busy with an admitted operation until the returned callback is called. */
+	function holdWork(lifecycle: SessionLifecycleCoordinator, sessionId: SessionId): () => void {
+		const work = Promise.withResolvers<void>();
+		void lifecycle.runOperation(sessionId, () => work.promise);
+		releases.add(work.resolve);
+		return work.resolve;
+	}
+
+	function thrownBy(action: () => void): unknown {
+		try {
+			action();
+		} catch (error) {
+			return error;
+		}
+		return undefined;
+	}
+
+	function request(sessionId: SessionId, overrides: Partial<ThoughtData> = {}): ThoughtData {
+		return createTestThought({
+			session_id: sessionId,
+			id: `request-${sessionId}`,
+			thought_number: 4,
+			total_thoughts: 20,
+			next_thought_needed: true,
+			...overrides,
+		});
+	}
+
+	type Harness = ReturnType<typeof slotHarness>;
+	async function processed(harness: Harness, thoughtInput: ThoughtData): Promise<void> {
+		const result = await harness.processor.process(thoughtInput);
+		if (result.isError === true) throw responseBody(result);
+	}
+
+	const resets: readonly (readonly [name: string, reset: (harness: Harness) => Promise<void>])[] = [
+		['history.resetSession', async ({ history }) => await history.resetSession(ABSENT)],
+		['processor.resetSession', async ({ processor }) => await processor.resetSession(ABSENT)],
+		[
+			'reset_state: true',
+			async (harness) => await processed(harness, request(ABSENT, { reset_state: true })),
+		],
+	];
+
+	it.each(resets)(
+		'%s ends open and empty when others try to fill the owner limit during its delete',
+		async (_name, reset) => {
+			// Given: one of two places is taken by a session with work in progress.
+			const harness = slotHarness({ maxSessionsPerOwner: 2 });
+			const { history, lifecycle, backend } = harness;
+			await backend.saveThoughtForSession(ABSENT, request(ABSENT, { id: asThoughtId('stored') }));
+			owned('alice', () => seed(history, LIVE));
+			await history.drainSession(LIVE);
+			holdWork(lifecycle, LIVE);
+			const clear = holdClear(backend);
+
+			// When
+			const resetting = owned('alice', () => reset(harness));
+			await clear.started;
+			const filler = asSessionId('filler');
+			const added = thrownBy(() => owned('alice', () => seed(history, filler)));
+			const processing = await owned('alice', () =>
+				harness.processor.process(request(asSessionId('processed-filler')))
+			);
+			const ofBob = thrownBy(() => owned('bob', () => seed(history, asSessionId('of-bob'))));
+			clear.finish();
+
+			// Then
+			await expect(resetting).resolves.toBeUndefined();
+			expect(added).toEqual(refused);
+			expect(responseBody(processing)).toEqual(refused);
+			expect(ofBob).toBeUndefined();
+			expect(history.getSessionIds()).toEqual([LIVE, 'of-bob', ABSENT]);
+			expect(lifecycle.phaseFor(ABSENT)).toBe('open');
+			expect(await backend.loadHistoryForSession(ABSENT)).not.toContainEqual(
+				expect.objectContaining({ id: 'stored' })
+			);
+			expect(history.getHistory(ABSENT).map((entry) => entry.id)).not.toContain('stored');
+			owned('alice', () => history.addThought(request(ABSENT, { id: asThoughtId('after-reset') })));
+			expect(history.getHistory(ABSENT).at(-1)?.id).toBe('after-reset');
+		}
+	);
+
+	it('ends open and empty when others try to fill the global limit during its delete', async () => {
+		// Given: 99 of 100 places are taken by sessions with work in progress.
+		const { history, lifecycle, backend } = slotHarness();
+		for (let index = 0; index < 99; index++) {
+			seed(history, asSessionId(`busy-${index}`));
+			holdWork(lifecycle, asSessionId(`busy-${index}`));
+		}
+		const clear = holdClear(backend);
+
+		// When
+		const resetting = history.resetSession(ABSENT);
+		await clear.started;
+		const added = thrownBy(() => seed(history, asSessionId('filler')));
+		clear.finish();
+
+		// Then
+		await expect(resetting).resolves.toBeUndefined();
+		expect(added).toEqual(refused);
+		expect(history.getSessionCount()).toBe(100);
+		expect(history.getHistory(ABSENT)).toEqual([]);
+		expect(lifecycle.phaseFor(ABSENT)).toBe('open');
+	});
+
+	const busyRequests: readonly (readonly [
+		name: string,
+		run: (harness: Harness) => Promise<void> | void,
+	])[] = [
+		['addThought', ({ history }) => history.addThought(request(LIVE))],
+		['a processed thought', async (harness) => await processed(harness, request(LIVE))],
+		[
+			'reset_state: true',
+			async (harness) => await processed(harness, request(LIVE, { reset_state: true })),
+		],
+		['processor.resetSession', async ({ processor }) => await processor.resetSession(LIVE)],
+		['history.resetSession', async ({ history }) => await history.resetSession(LIVE)],
+		[
+			'registerBranch that drops a stored branch',
+			({ history }) => history.registerBranch(LIVE, asBranchId('second')),
+		],
+	];
+
+	it.each(busyRequests)(
+		'refuses %s on the only session the reset can still evict',
+		async (_name, run) => {
+			// Given
+			const harness = slotHarness({ maxBranches: 1 });
+			const { history, lifecycle, backend } = harness;
+			const branched = { id: asThoughtId('branched'), branch_id: asBranchId('first') };
+			owned('alice', () => seed(history, LIVE));
+			owned('alice', () =>
+				history.addThought(request(LIVE, { ...branched, branch_from_thought: 3 }))
+			);
+			await history.drainSession(LIVE);
+			const clear = holdClear(backend);
+			const resetting = owned('alice', () => harness.history.resetSession(ABSENT));
+			await clear.started;
+
+			// When
+			const outcome = owned('alice', async () => await run(harness));
+
+			// Then
+			await expect(outcome).rejects.toEqual(refused);
+			expect(lifecycle.phaseFor(LIVE)).toBe('open');
+			expect(owned('alice', () => history.getBranchIds(LIVE))).toEqual(['first']);
+			expect(owned('alice', () => history.getHistoryLength(LIVE))).toBe(2);
+			expect(clear.clear).toHaveBeenCalledOnce();
+			clear.finish();
+			await resetting;
+			expect(history.getSessionIds()).toEqual([ABSENT]);
+		}
+	);
+
+	it('lets a session work during the delete while another one can still be evicted', async () => {
+		// Given
+		const { history, backend } = slotHarness({ maxSessionsPerOwner: 2 });
+		const spare = asSessionId('spare');
+		owned('alice', () => seed(history, LIVE));
+		owned('alice', () => seed(history, spare));
+		await history.drainSession(LIVE);
+		const clear = holdClear(backend);
+		const resetting = owned('alice', () => history.resetSession(ABSENT));
+		await clear.started;
+
+		// When
+		owned('alice', () => history.addThought(request(LIVE)));
+		expect(() => owned('alice', () => history.addThought(request(spare)))).toThrowError(refused);
+		clear.finish();
+		await resetting;
+
+		// Then
+		expect(history.getSessionIds()).toEqual([LIVE, ABSENT]);
+		expect(history.getHistoryLength(LIVE)).toBe(2);
+	});
+
+	it('holds a place for a restored session too, whose replacement counts as a live one', async () => {
+		// Given: 99 of 100 places are taken, and a restored session counts for none of them.
+		useFakeTimers();
+		const restored = asSessionId('restored');
+		const { history, processor, lifecycle, backend } = slotHarness();
+		await backend.saveThoughtForSession(restored, request(restored));
+		await history.loadFromPersistence();
+		for (let index = 0; index < 99; index++) {
+			seed(history, asSessionId(`busy-${index}`));
+			holdWork(lifecycle, asSessionId(`busy-${index}`));
+		}
+		const clear = holdClear(backend);
+
+		// When
+		const replacing = processor.process(request(restored, { reset_state: true }));
+		await clear.started;
+		const second = track(history.resetSession(ABSENT));
+		await advanceTimeAsync(0);
+		clear.finish();
+		const replaced = await replacing;
+		await advanceTimeAsync(0);
+
+		// Then
+		expect(replaced.isError).not.toBe(true);
+		expect(reasonOf(second())).toEqual(refused);
+		expect(clear.clear).toHaveBeenCalledExactlyOnceWith(restored);
+		expect(history.getSessionCount()).toBe(100);
+	});
+
+	it('refuses a second reset without a place of its own before it deletes anything', async () => {
+		// Given
+		const { history, backend } = slotHarness();
+		owned('alice', () => seed(history, LIVE));
+		await history.drainSession(LIVE);
+		const clear = holdClear(backend);
+		const first = owned('alice', () => history.resetSession(ABSENT));
+		await clear.started;
+
+		// When
+		const second = owned('alice', () => history.resetSession('also-absent'));
+
+		// Then
+		await expect(second).rejects.toEqual(refused);
+		clear.finish();
+		await first;
+		expect(clear.clear).toHaveBeenCalledExactlyOnceWith(ABSENT);
+		expect(history.getSessionIds()).toEqual([ABSENT]);
+	});
+
+	it('refuses to bind a busy shared session to the owner whose place the reset holds', async () => {
+		// Given
+		const { history, lifecycle, backend } = slotHarness();
+		seed(history, LIVE);
+		await history.drainSession(LIVE);
+		holdWork(lifecycle, LIVE);
+		const clear = holdClear(backend);
+		const resetting = owned('alice', () => history.resetSession(ABSENT));
+		await clear.started;
+
+		// When
+		expect(() => owned('alice', () => history.getHistory(LIVE))).toThrowError(refused);
+
+		// Then
+		expect(history.getHistoryLength(LIVE)).toBe(1);
+		clear.finish();
+		await resetting;
+		expect(history.getSessionIds()).toEqual([LIVE, ABSENT]);
+		expect(() => owned('bob', () => history.getHistory(LIVE))).not.toThrow();
+	});
+
+	it.each([
+		['resetAll', (history: HistoryManager) => history.resetAll()],
+		['shutdown', (history: HistoryManager) => history.shutdown()],
+	])('finishes when %s closes admission during the delete', async (_name, close) => {
+		// Given
+		const { history, backend } = slotHarness();
+		owned('alice', () => seed(history, LIVE));
+		await history.drainSession(LIVE);
+		const clear = holdClear(backend);
+		const resetting = owned('alice', () => history.resetSession(ABSENT));
+		await clear.started;
+
+		// When
+		const closing = close(history);
+		clear.finish();
+
+		// Then
+		await expect(resetting).resolves.toBeUndefined();
+		await expect(closing).resolves.toBeUndefined();
+		expect(history.getSessionIds()).toEqual([]);
+	});
+
+	it('gives the whole capacity back after a success and after a failed clear', async () => {
+		// Given
+		const { history, backend } = slotHarness();
+		const next = asSessionId('next');
+
+		// When
+		const failing = holdClear(backend);
+		const failed = owned('alice', () => history.resetSession(ABSENT));
+		await failing.started;
+		failing.fail(new Error('clear failed'));
+		await expect(failed).rejects.toThrow('clear failed');
+		owned('alice', () => seed(history, next));
+		await history.drainSession(next);
+		await owned('alice', () => history.resetSession(ABSENT));
+
+		// Then
+		expect(history.getSessionIds()).toEqual([ABSENT]);
+		owned('alice', () => seed(history, asSessionId('another')));
+		expect(history.getSessionIds()).toEqual(['another']);
+	});
+
+	it('gives the whole capacity back after a timed-out clear and a refused barrier', async () => {
+		// Given
+		useFakeTimers();
+		const { history, backend } = slotHarness({ persistenceWriteTimeout: TIMEOUT_MS });
+		const clear = holdClear(backend);
+
+		// When
+		const timedOut = track(owned('alice', () => history.resetSession(ABSENT)));
+		await advanceTimeAsync(TIMEOUT_MS);
+		const barred = track(owned('alice', () => history.resetSession('also-absent')));
+		await advanceTimeAsync(0);
+
+		// Then
+		expect(reasonOf(timedOut())).toBeInstanceOf(PersistenceWriteTimeoutError);
+		expect(reasonOf(barred())).toBeInstanceOf(PersistenceWriteTimeoutError);
+		expect(clear.clear).toHaveBeenCalledOnce();
+		owned('alice', () => seed(history, asSessionId('next')));
+		expect(history.getSessionIds()).toEqual(['next']);
+		clear.finish();
+		await advanceTimeAsync(0);
+	});
+
+	it('gives the slot up when a shutdown stops waiting for a clear that never settles', async () => {
+		// Given
+		useFakeTimers();
+		const { history, lifecycle, backend } = slotHarness();
+		const slots = (history as unknown as { _sessionManager: SessionManager<SessionLike> })
+			._sessionManager;
+		const clear = holdClear(backend);
+		const resetting = track(owned('alice', () => history.resetSession(ABSENT)));
+		await advanceTimeAsync(0);
+		const heldDuringDelete = slots.heldSlotCount;
+
+		// When
+		const stopped = track(
+			lifecycle.shutdown(() => history.shutdownWithinLifecycle(TIMEOUT_MS), {
+				idleTimeoutMs: TIMEOUT_MS,
+			})
+		);
+		await advanceTimeAsync(2 * TIMEOUT_MS);
+		const heldAfterShutdown = slots.heldSlotCount;
+		const whileAbandoned = resetting();
+		clear.finish();
+		await advanceTimeAsync(0);
+
+		// Then
+		expect(heldDuringDelete).toBe(1);
+		expect(stopped().status).toBe('rejected');
+		expect(whileAbandoned.status).toBe('pending');
+		expect(heldAfterShutdown).toBe(0);
+		expect(reasonOf(resetting())).toMatchObject({ code: 'SESSION_LIFECYCLE_CLOSED' });
+		expect(slots.heldSlotCount).toBe(0);
+		expect(history.getSessionIds()).toEqual([]);
+		openHistories.clear();
 	});
 });

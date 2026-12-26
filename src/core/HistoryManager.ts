@@ -42,7 +42,7 @@ import type {
 } from './IHistoryManager.js';
 import { PersistenceBuffer, type PersistenceEventEmitter } from './PersistenceBuffer.js';
 import { SessionManager } from './SessionManager.js';
-import { SessionResetCoordinator } from './SessionResetCoordinator.js';
+import { SessionResetCoordinator, type ReplacementSlot } from './SessionResetCoordinator.js';
 import { stagePersistenceRestore, type RestoredSession } from './PersistenceRestore.js';
 import type { ThoughtData } from './thought.js';
 import { getOwner } from '../context/RequestContext.js';
@@ -214,12 +214,7 @@ export class HistoryManager implements IHistoryManager {
 			summaryStore: this._summaryStore,
 			sessions: this._sessions,
 			createSessionState: (owner) => this._createSessionState(owner),
-			assertReplacementCapacity: (sessionId, owner) => {
-				if (!this._sessions.has(sessionId)) this._planCapacityForSession(owner);
-			},
-			admitReplacement: (sessionId, owner) => {
-				if (!this._sessions.has(sessionId)) this._makeCapacityForSession(owner);
-			},
+			holdReplacementSlot: (sessionId, owner) => this._holdReplacementSlot(sessionId, owner),
 			logger: this._logger,
 		});
 
@@ -327,12 +322,17 @@ export class HistoryManager implements IHistoryManager {
 		return existing;
 	}
 
-	/** Gets or creates session state for an admitted write; updates lastAccessedAt. */
-	private _getOrCreateSession(key: SessionId, owner?: string): SessionState {
+	/**
+	 * Gets or creates session state for an admitted write; updates lastAccessedAt.
+	 *
+	 * @param staysIdle - Whether the write leaves a new session idle and saved, so that a running
+	 * reset may still evict it.
+	 */
+	private _getOrCreateSession(key: SessionId, owner?: string, staysIdle = false): SessionState {
 		this._authorizeExistingSession(key, owner);
 		let session = this._sessions.get(key);
 		if (!session) {
-			this._makeCapacityForSession(owner);
+			this._makeCapacityForSession(owner, staysIdle);
 			session = this._createSessionState(owner);
 			this._sessions.set(key, session);
 		} else {
@@ -354,21 +354,69 @@ export class HistoryManager implements IHistoryManager {
 		if (session.owner !== undefined && session.owner !== owner) {
 			throw new SessionAccessDeniedError(sessionId, session.owner, owner);
 		}
-		if (session.owner === undefined) session.owner = owner;
+		if (session.owner === undefined) {
+			if (this._sessionManager.heldSlotCount > 0) {
+				this._assertHeldSlotsFit(new Map(this._sessions).set(sessionId, { ...session, owner }));
+			}
+			session.owner = owner;
+		}
 	}
 
-	private _planCapacityForSession(owner: string | undefined): readonly SessionId[] {
+	/**
+	 * Holds the room a reset needs to install a session that is not live, so that its delete
+	 * cannot be followed by a capacity error. A live session already has its place, except a
+	 * restored one: it counts for no limit, but its replacement does.
+	 */
+	private _holdReplacementSlot(sessionId: SessionId, owner: string | undefined): ReplacementSlot {
+		const live = this._sessions.get(sessionId);
+		if (live !== undefined && live.provenance !== 'restored') {
+			return { claim: () => undefined, release: () => undefined };
+		}
+		const slot = this._sessionManager.holdSlot(this._sessions, owner, (candidate) =>
+			this._isCapacityEvictionEligible(candidate)
+		);
+		if (slot === undefined) throw new MaxSessionsReachedError(HistoryManager.MAX_SESSIONS);
+		const release = (): void => this._sessionManager.releaseSlot(slot);
+		return {
+			release,
+			claim: () => {
+				release();
+				// A global reset or shutdown that waits for this reset admits nothing until it has
+				// cleared every live session, so there is no room to make.
+				if (this._lifecycle.globalPhase === 'open') this._makeCapacityForSession(owner);
+			},
+		};
+	}
+
+	/**
+	 * Refuses new work on an idle session while a running reset has no other session to evict for
+	 * the slot it holds.
+	 */
+	private _assertMayBecomeBusy(sessionId: SessionId): void {
+		if (this._sessionManager.heldSlotCount === 0) return;
+		if (!this._sessions.has(sessionId) || !this._isCapacityEvictionEligible(sessionId)) return;
+		this._assertHeldSlotsFit(this._sessions, sessionId);
+	}
+
+	private _assertHeldSlotsFit(
+		sessions: ReadonlyMap<SessionId, SessionState>,
+		busySessionId?: SessionId
+	): void {
+		const fits = this._sessionManager.heldSlotsFit(
+			sessions,
+			(sessionId) => sessionId !== busySessionId && this._isCapacityEvictionEligible(sessionId)
+		);
+		if (!fits) throw new MaxSessionsReachedError(HistoryManager.MAX_SESSIONS);
+	}
+
+	private _makeCapacityForSession(owner: string | undefined, staysIdle = false): void {
 		const victims = this._sessionManager.planProspectiveAdmission(
 			this._sessions,
 			owner,
-			(sessionId) => this._isCapacityEvictionEligible(sessionId)
+			(sessionId) => this._isCapacityEvictionEligible(sessionId),
+			staysIdle
 		);
 		if (victims === undefined) throw new MaxSessionsReachedError(HistoryManager.MAX_SESSIONS);
-		return victims;
-	}
-
-	private _makeCapacityForSession(owner: string | undefined): void {
-		const victims = this._planCapacityForSession(owner);
 		if (victims.length === 0) return;
 		const evicted = this._lifecycle.tryEvictIdleSessions(victims, (sessionIds) => {
 			if (sessionIds.some((sessionId) => !this._isPersistenceQuiescent(sessionId))) {
@@ -494,7 +542,9 @@ export class HistoryManager implements IHistoryManager {
 	}
 
 	public assertSessionResetAuthorized(sessionId: string): void {
-		this._authorizeSessionReset(asSessionId(sessionId), this._getCurrentOwner());
+		const canonicalSessionId = asSessionId(sessionId);
+		this._authorizeSessionReset(canonicalSessionId, this._getCurrentOwner());
+		this._assertMayBecomeBusy(canonicalSessionId);
 	}
 
 	private _assertOwnerlessResetAll(): void {
@@ -517,6 +567,7 @@ export class HistoryManager implements IHistoryManager {
 	public addThought(thought: ThoughtData, context?: ThoughtAdmissionContext): void {
 		const sessionId = asSessionId(thought.session_id);
 		this._authorizeExistingSession(sessionId, this._getCurrentOwner());
+		this._assertMayBecomeBusy(sessionId);
 		this._lifecycle.runMutation(sessionId, () =>
 			this._addThoughtWithinOperation(sessionId, thought, context)
 		);
@@ -889,7 +940,9 @@ export class HistoryManager implements IHistoryManager {
 	}
 
 	public assertSessionAccessible(sessionId: string): void {
-		this._authorizeExistingSession(asSessionId(sessionId), this._getCurrentOwner());
+		const canonicalSessionId = asSessionId(sessionId);
+		this._authorizeExistingSession(canonicalSessionId, this._getCurrentOwner());
+		this._assertMayBecomeBusy(canonicalSessionId);
 	}
 
 	public getVerificationTargets(sessionId: string): ReadonlyMap<ThoughtId, ThoughtId> {
@@ -903,9 +956,17 @@ export class HistoryManager implements IHistoryManager {
 			throw new ValidationError('branch_id', 'branch_id must be a non-empty string');
 		}
 		const canonicalSessionId = asSessionId(sessionId);
+		const registered = this._sessions.get(canonicalSessionId)?.branchIdentities.size ?? 0;
+		// Past the limit an old branch is dropped, the only case that can queue a write.
+		if (registered >= this._maxBranches) this._assertMayBecomeBusy(canonicalSessionId);
+		const staysIdle = this._lifecycle.isIdle(canonicalSessionId);
 		this._lifecycle.runMutation(canonicalSessionId, () => {
 			this._persistenceBuffer?.assertSessionAdmissionOpen(canonicalSessionId);
-			const session = this._getOrCreateSession(canonicalSessionId, this._getCurrentOwner());
+			const session = this._getOrCreateSession(
+				canonicalSessionId,
+				this._getCurrentOwner(),
+				staysIdle
+			);
 			if (session.branchIdentities.has(branchId)) {
 				throw new ValidationError('branch_id', `Branch already exists: ${branchId}`);
 			}
@@ -1125,6 +1186,8 @@ export class HistoryManager implements IHistoryManager {
 	public async shutdownWithinLifecycle(flushTimeoutMs?: number): Promise<void> {
 		this._stopFlushTimer();
 		this._sessionManager.stopCleanupTimer();
+		// Only a reset this shutdown stopped waiting for can still hold one.
+		this._sessionManager.releaseAllSlots();
 		const stagingFailures = this._stageAllRestoreBranchReconciliation();
 		const drained = this._persistenceBuffer?.closeForShutdown(flushTimeoutMs) ?? Promise.resolve();
 		if (stagingFailures.length === 0) await drained;
