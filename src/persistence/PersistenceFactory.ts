@@ -1,4 +1,10 @@
 import type { PersistenceBackend, PersistenceConfig } from '../contracts/PersistenceBackend.js';
+import type { Logger } from '../logger/StructuredLogger.js';
+
+/** What the server lends a backend. Configuration cannot set or replace any of it. */
+export interface PersistenceBackendServices {
+	readonly logger?: Logger;
+}
 
 /**
  * Create a persistence backend based on the provided configuration.
@@ -7,6 +13,7 @@ import type { PersistenceBackend, PersistenceConfig } from '../contracts/Persist
  * keeping the factory decoupled from concrete implementations.
  *
  * @param config - Persistence configuration
+ * @param services - Server services the backend reports to
  * @returns A configured persistence backend, or null if disabled
  *
  * @example
@@ -19,7 +26,8 @@ import type { PersistenceBackend, PersistenceConfig } from '../contracts/Persist
  * ```
  */
 export async function createPersistenceBackend(
-	config: PersistenceConfig
+	config: PersistenceConfig,
+	services: PersistenceBackendServices = {}
 ): Promise<PersistenceBackend | null> {
 	if (!config.enabled) {
 		return null;
@@ -28,7 +36,7 @@ export async function createPersistenceBackend(
 	switch (config.backend) {
 		case 'file': {
 			const { FilePersistence } = await import('./FilePersistence.js');
-			return await FilePersistence.create(config.options);
+			return await FilePersistence.create({ ...config.options, logger: services.logger });
 		}
 
 		case 'sqlite': {

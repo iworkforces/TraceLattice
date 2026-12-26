@@ -468,7 +468,7 @@ export class ToolAwareSequentialThinkingServer
 	 * This method contains all common initialization logic between sync and async paths.
 	 */
 	private static _createContainerCore(
-		options: ServerOptions,
+		options: ServerOptions & { readonly logger: StructuredLogger },
 		fileConfig: ConfigFileOptions | null,
 		persistence: PersistenceBackend | null
 	): Container {
@@ -479,16 +479,8 @@ export class ToolAwareSequentialThinkingServer
 
 		const config = ToolAwareSequentialThinkingServer._resolveEffectiveConfig(options, fileConfig);
 
-		// Initialize logger
-		const logger =
-			options.logger ??
-			new StructuredLogger({
-				level: fileConfig?.logLevel ?? 'info',
-				context: 'SequentialThinking',
-				pretty: fileConfig?.prettyLog ?? true,
-			});
-
 		// Register all services in the container
+		const { logger } = options;
 		container.registerInstance('Logger', logger);
 		container.registerInstance('Config', config);
 		container.registerInstance('FileConfig', fileConfig || {});
@@ -715,12 +707,21 @@ export class ToolAwareSequentialThinkingServer
 			config = ToolAwareSequentialThinkingServer._resolveEffectiveConfig(options, fileConfig);
 		}
 
+		const logger =
+			options.logger ??
+			new StructuredLogger({
+				level: fileConfig?.logLevel ?? 'info',
+				context: 'SequentialThinking',
+				pretty: fileConfig?.prettyLog ?? true,
+			});
+
 		let persistence: PersistenceBackend | null = null;
 		try {
 			persistence =
-				options.persistenceBackend ?? (await createPersistenceBackend(config.persistence));
+				options.persistenceBackend ??
+				(await createPersistenceBackend(config.persistence, { logger }));
 			return ToolAwareSequentialThinkingServer._createContainerCore(
-				{ ...options, config },
+				{ ...options, config, logger },
 				fileConfig,
 				persistence
 			);

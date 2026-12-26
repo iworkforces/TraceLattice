@@ -13,6 +13,7 @@ import type { Summary } from '../core/compression/Summary.js';
 import type { Edge } from '../core/graph/Edge.js';
 import type { ThoughtData } from '../core/thought.js';
 import { PersistenceCompatibilityError } from '../errors.js';
+import type { Logger } from '../logger/StructuredLogger.js';
 import {
 	EMPTY_FILE_SNAPSHOT_V2,
 	parseFileSnapshotV2,
@@ -35,6 +36,7 @@ import {
 } from './PersistenceScope.js';
 
 type FilePersistenceOptions = NonNullable<PersistenceConfig['options']> & {
+	readonly logger?: Logger;
 	readonly metrics?: IMetrics;
 	readonly writerOperations?: FileWriterOperations;
 };
@@ -56,7 +58,12 @@ export class FilePersistence implements PersistenceBackend {
 		this._maxHistorySize = options?.maxHistorySize ?? 10000;
 		this._persistBranches = options?.persistBranches ?? true;
 		this._metrics = options?.metrics;
-		this._writer = new FileWriter(this._dataDir, options?.writerOperations, SNAPSHOT_NAME);
+		this._writer = new FileWriter(
+			this._dataDir,
+			options?.writerOperations,
+			SNAPSHOT_NAME,
+			options?.logger
+		);
 	}
 
 	public static async create(options?: FilePersistenceOptions): Promise<FilePersistence> {

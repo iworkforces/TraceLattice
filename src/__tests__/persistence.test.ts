@@ -1,18 +1,24 @@
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { existsSync, readdirSync, writeFileSync } from 'node:fs';
+import { describe, it, expect, beforeEach, afterEach, onTestFinished, vi } from 'vitest';
+import { existsSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import {
+	cleanServerOptions,
 	createTestDirectory,
 	createTestThought as createBaseTestThought,
 } from './helpers/factories.js';
 import { asBranchId } from '../contracts/ids.js';
 import { MemoryPersistence } from '../persistence/MemoryPersistence.js';
 import { FilePersistence } from '../persistence/FilePersistence.js';
+import { nodeFileWriterOperations, type FileWriterOperations } from '../persistence/FileWriter.js';
 import { createPersistenceBackend } from '../persistence/PersistenceFactory.js';
 import type { PersistenceConfig } from '../contracts/PersistenceBackend.js';
 import type { IMetrics } from '../contracts/interfaces.js';
+import type { Summary } from '../core/compression/Summary.js';
 import type { Edge } from '../core/graph/Edge.js';
+import { createServer } from '../lib.js';
+import { NullLogger } from '../logger/NullLogger.js';
+import { StructuredLogger } from '../logger/StructuredLogger.js';
 import {
 	asEdgeId,
 	asSessionId,
@@ -714,6 +720,104 @@ describe('FilePersistence', () => {
 		});
 	});
 
+	describe('snapshot publication', () => {
+		const branchId = asBranchId('published-branch');
+		const edge: Edge = {
+			id: asEdgeId('published-edge'),
+			from: asThoughtId('target'),
+			to: asThoughtId('next'),
+			kind: 'sequence',
+			sessionId: TEST_SESSION_ID,
+			createdAt: 1,
+		};
+		const summary: Summary = {
+			id: 'published-summary',
+			sessionId: TEST_SESSION_ID,
+			rootThoughtId: asThoughtId('target'),
+			coveredIds: [asThoughtId('target')],
+			coveredRange: [1, 1],
+			topics: ['publication'],
+			aggregateConfidence: 0.5,
+			createdAt: 1,
+		};
+
+		/** Records every change of the data directory, with paths relative to it. */
+		function recordingOperations(calls: string[]): FileWriterOperations {
+			const root = realpathSync(testDir);
+			const name = (path: string) =>
+				relative(root, path).replace(/^\.snapshot\.json\..*\.tmp$/, 'temporary') || 'directory';
+			return {
+				...nodeFileWriterOperations,
+				writeExclusiveUtf8: async (path, content) => {
+					calls.push(`write ${name(path)}`);
+					await nodeFileWriterOperations.writeExclusiveUtf8(path, content);
+				},
+				syncFile: async (path) => {
+					calls.push(`sync ${name(path)}`);
+					await nodeFileWriterOperations.syncFile(path);
+				},
+				rename: async (source, destination) => {
+					calls.push(`rename ${name(source)} to ${name(destination)}`);
+					await nodeFileWriterOperations.rename(source, destination);
+				},
+				syncDirectory: async (path) => {
+					calls.push(`sync ${name(path)}`);
+					await nodeFileWriterOperations.syncDirectory(path);
+				},
+				unlink: async (path) => {
+					calls.push(`unlink ${name(path)}`);
+					await nodeFileWriterOperations.unlink(path);
+				},
+			};
+		}
+
+		it.each<[string, (target: FilePersistence) => Promise<void>]>([
+			[
+				'a thought',
+				(target) =>
+					target.saveThoughtForSession(TEST_SESSION_ID, createTestThought({ id: 'next' })),
+			],
+			[
+				'a backtrack',
+				(target) =>
+					target.saveBacktrackForSession(
+						TEST_SESSION_ID,
+						createTestThought({ id: 'correction', thought_type: 'backtrack', backtrack_target: 1 }),
+						asThoughtId('target')
+					),
+			],
+			[
+				'a branch',
+				(target) =>
+					target.saveBranchForSession(TEST_SESSION_ID, branchId, [
+						createTestThought({ id: 'branched', branch_id: branchId }),
+					]),
+			],
+			['a branch delete', (target) => target.deleteBranchForSession(TEST_SESSION_ID, branchId)],
+			['an edge', (target) => target.saveEdges(TEST_SESSION_ID, [edge])],
+			['a summary', (target) => target.saveSummaries(TEST_SESSION_ID, [summary])],
+			['a session clear', (target) => target.clearSession(TEST_SESSION_ID)],
+			['a global clear', (target) => target.clearAll()],
+		])('writes, syncs, renames and syncs the directory for %s', async (_label, publish) => {
+			const calls: string[] = [];
+			const recorded = new FilePersistence({
+				dataDir: testDir,
+				writerOperations: recordingOperations(calls),
+			});
+			await recorded.saveThoughtForSession(TEST_SESSION_ID, createTestThought({ id: 'target' }));
+			calls.length = 0;
+
+			await publish(recorded);
+
+			expect(calls).toEqual([
+				'write temporary',
+				'sync temporary',
+				'rename temporary to snapshot.json',
+				'sync directory',
+			]);
+			await recorded.close();
+		});
+	});
 	describe('Helper methods', () => {
 		it('should return data directory path', () => {
 			const dataDir = backend.getDataDir();
@@ -995,6 +1099,60 @@ describe('createPersistenceBackend', () => {
 		}
 	});
 
+	describe('with a directory that cannot be synced', () => {
+		function unsyncableDirectory(dataDir: string) {
+			return {
+				dataDir,
+				writerOperations: {
+					...nodeFileWriterOperations,
+					syncDirectory: async () => {
+						throw Object.assign(new Error('injected'), { code: 'EINVAL' });
+					},
+				},
+			};
+		}
+
+		it('should report it to the logger it was given', async () => {
+			const dataDir = realpathSync(createTestDirectory('claude-factory-logger-'));
+			const logger = new NullLogger();
+			const warn = vi.spyOn(logger, 'warn');
+			const options = unsyncableDirectory(dataDir);
+
+			const backend = await createPersistenceBackend(
+				{ enabled: true, backend: 'file', options },
+				{ logger }
+			);
+			await backend?.saveThoughtForSession(TEST_SESSION_ID, createTestThought());
+			await backend?.close();
+
+			expect(warn.mock.calls).toEqual([
+				[expect.any(String), { directory: dataDir, error: 'injected' }],
+			]);
+		});
+
+		it('should report it to the logger of a server that was created without one', async () => {
+			const dataDir = realpathSync(createTestDirectory('claude-server-logger-'));
+			const warn = vi.spyOn(StructuredLogger.prototype, 'warn').mockReturnValue(undefined);
+			onTestFinished(() => warn.mockRestore());
+			const options = unsyncableDirectory(dataDir);
+			const server = await createServer(
+				cleanServerOptions({ persistence: { enabled: true, backend: 'file', options } })
+			);
+
+			await server.processThought({
+				thought: 'reported',
+				thought_number: 1,
+				total_thoughts: 1,
+				next_thought_needed: false,
+				session_id: TEST_SESSION_ID,
+			});
+			await server.stop();
+
+			expect(warn.mock.calls).toEqual([
+				[expect.any(String), { directory: dataDir, error: 'injected' }],
+			]);
+		});
+	});
 	it('should throw error for unknown backend type', async () => {
 		const config = {
 			enabled: true,

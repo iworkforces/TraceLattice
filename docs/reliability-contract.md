@@ -41,7 +41,16 @@ File persistence owns one `<dataDir>/snapshot.json` document with this strict to
 
 Unknown fields, missing fields, an unexpected version, invalid identifiers, malformed payloads, duplicate coordinates, and cross-session references are rejected. Reads never convert parse or validation failures into empty data.
 
-One process owns a canonical data directory through the exclusive `.tracelattice-writer.lock` directory. A second writer fails before mutation. Mutations are serialized through one promise tail, validate the complete prospective snapshot, write a uniquely named temporary file with exclusive creation, and atomically rename it over `snapshot.json`. Publication failures preserve the prior snapshot and report cleanup failures alongside the primary error.
+One process owns a canonical data directory through the exclusive `.tracelattice-writer.lock` directory. A second writer fails before mutation. Mutations are serialized through one promise tail, validate the complete prospective snapshot, and publish it in this order:
+
+1. Write a uniquely named temporary file with exclusive creation.
+2. Sync that file, so its content is on disk before its name counts.
+3. Atomically rename it over `snapshot.json`.
+4. Sync the data directory, so the rename is on disk too.
+
+A mutation resolves after the last step, so a save that was reported as successful survives a crash of the machine. All four steps count toward `persistenceWriteTimeout`. A failure in the first three steps rejects the mutation with `PERSISTENCE_PUBLICATION`, preserves the prior snapshot and removes the temporary file; a failed cleanup is reported alongside the primary error. The same write can then be tried again. A failed or unsupported directory sync does not reject, because the new snapshot is already in place and a retry would find its own thought id there. The server logs one warning per backend for it; until the directory reaches the disk by itself, a power loss can bring back the previous snapshot, but never a partial one.
+
+How much a sync covers depends on the platform. On Linux `fsync` also flushes the cache of the drive. On macOS that takes `F_FULLFSYNC`: Node uses it, but Bun, which runs the packed CLI, calls plain `fsync`, which hands the data to the drive without flushing the drive's own cache. There a save survives a crash of the system but not every power loss: the drive may still hold the last writes in its cache, and it may write them in another order.
 
 Serialization is deterministic: session records use code-point order; branches additionally order by branch ID; edges and summaries order by creation time and ID.
 

@@ -1,5 +1,6 @@
 import {
 	mkdir,
+	open,
 	readFile,
 	readdir,
 	realpath,
@@ -15,11 +16,14 @@ import { basename, dirname, join } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { isMainThread } from 'node:worker_threads';
 import {
+	getErrorMessage,
 	isFileNotFound,
 	PersistenceClosedError,
 	PersistenceOwnershipError,
 	PersistencePublicationError,
 } from '../errors.js';
+import { NullLogger } from '../logger/NullLogger.js';
+import type { Logger } from '../logger/StructuredLogger.js';
 
 export const FILE_WRITER_LOCK_NAME = '.tracelattice-writer.lock';
 export const FILE_WRITER_MARKER_NAME = 'owner.json';
@@ -46,6 +50,10 @@ export interface FileWriterOperations {
 	readonly rmdir: (path: string) => Promise<void>;
 	readonly unlink: (path: string) => Promise<void>;
 	readonly writeExclusiveUtf8: (path: string, content: string) => Promise<void>;
+	/** Resolves once the content of the file is on disk. */
+	readonly syncFile: (path: string) => Promise<void>;
+	/** Resolves once the entries of the directory, such as a rename in it, are on disk. */
+	readonly syncDirectory: (path: string) => Promise<void>;
 	readonly readUtf8: (path: string) => Promise<string>;
 	readonly readdir: (path: string) => Promise<string[]>;
 	readonly hostname: () => string;
@@ -55,6 +63,15 @@ export interface FileWriterOperations {
 	readonly modifiedAt: (path: string) => Promise<number>;
 	/** `undefined` in a thread that cannot tell when its process started. */
 	readonly processClock: () => ProcessClock | undefined;
+}
+
+async function syncPath(path: string, flags: 'r' | 'r+'): Promise<void> {
+	const handle = await open(path, flags);
+	try {
+		await handle.sync();
+	} finally {
+		await handle.close();
+	}
 }
 
 export const nodeFileWriterOperations: FileWriterOperations = {
@@ -69,6 +86,9 @@ export const nodeFileWriterOperations: FileWriterOperations = {
 	writeExclusiveUtf8: async (path, content) => {
 		await writeFile(path, content, { encoding: 'utf-8', flag: 'wx' });
 	},
+	// Windows syncs a file only through a writable handle.
+	syncFile: async (path) => await syncPath(path, 'r+'),
+	syncDirectory: async (path) => await syncPath(path, 'r'),
 	readUtf8: async (path) => await readFile(path, 'utf-8'),
 	readdir: async (path) => await readdir(path),
 	hostname: () => hostname(),
@@ -257,6 +277,8 @@ export class FileWriter {
 	private readonly _configuredDataDir: string;
 	private readonly _operations: FileWriterOperations;
 	private readonly _orphanedTemporary: RegExp | undefined;
+	private readonly _logger: Logger;
+	private _reportedDirectorySync = false;
 	private _ownershipPromise: Promise<DirectoryOwnership> | undefined;
 	private _ownership: DirectoryOwnership | undefined;
 	private _tail: Promise<void> = Promise.resolve();
@@ -266,16 +288,19 @@ export class FileWriter {
 	/**
 	 * @param publishedName Basename this writer publishes. After acquiring ownership the writer
 	 * deletes orphaned `.<publishedName>.<pid>.<uuid>.tmp` files left by an interrupted publish.
+	 * @param logger Receives the one warning about a directory that cannot be synced.
 	 */
 	constructor(
 		dataDir: string,
 		operations: FileWriterOperations = nodeFileWriterOperations,
-		publishedName?: string
+		publishedName?: string,
+		logger: Logger = new NullLogger()
 	) {
 		this._configuredDataDir = dataDir;
 		this._operations = operations;
 		this._orphanedTemporary =
 			publishedName === undefined ? undefined : orphanedTemporaryPattern(publishedName);
+		this._logger = logger;
 	}
 
 	public async ready(): Promise<void> {
@@ -301,6 +326,10 @@ export class FileWriter {
 		return queued;
 	}
 
+	/**
+	 * Replaces `targetPath` with `content` and resolves once both the content and the rename are
+	 * on disk. A failure up to the rename rejects and leaves the previous file in place.
+	 */
 	public async publish(targetPath: string, content: string): Promise<void> {
 		const temporaryPath = join(
 			dirname(targetPath),
@@ -310,6 +339,7 @@ export class FileWriter {
 
 		try {
 			await this._operations.writeExclusiveUtf8(temporaryPath, content);
+			await this._operations.syncFile(temporaryPath);
 			stage = 'atomic-replacement';
 			await this._operations.rename(temporaryPath, targetPath);
 		} catch (error) {
@@ -326,6 +356,25 @@ export class FileWriter {
 				}
 			}
 			throw publicationError;
+		}
+		await this._syncPublishedDirectory(dirname(targetPath));
+	}
+
+	/**
+	 * The new file is already in place here, so a failure must not reject the write: its retry would
+	 * find its own thought id in the file and block the session. A directory that cannot be synced
+	 * usually fails every time, so only the first failure of this writer is logged.
+	 */
+	private async _syncPublishedDirectory(directory: string): Promise<void> {
+		try {
+			await this._operations.syncDirectory(directory);
+		} catch (error) {
+			if (this._reportedDirectorySync) return;
+			this._reportedDirectorySync = true;
+			this._logger.warn(
+				'Saved the File snapshot but could not sync its directory; a power loss may undo recent saves',
+				{ directory, error: getErrorMessage(error) }
+			);
 		}
 	}
 
