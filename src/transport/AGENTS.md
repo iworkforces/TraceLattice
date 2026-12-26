@@ -12,7 +12,7 @@ MCP HTTP channels. Contract is `ITransport` in `src/contracts/transport.ts`: `ki
 ```
 transport/
 ├── BaseTransport.ts            # host allowlist, CORS, rate limit, health
-├── StreamableHttpTransport.ts  # ~915L production MCP path (not a lib export)
+├── StreamableHttpTransport.ts  # ~923L production MCP path (not a lib export)
 ├── HttpTransport.ts            # stateless JSON-RPC; library export; CLI does not select it
 ├── HttpHelpers.ts              # readRequestBody, parseJsonRpcBody + shared writers
 └── HttpRequestLifecycle.ts     # PreDispatchTracker + AcceptedWorkTracker + ConnectionTracker + ResponseFinalizer

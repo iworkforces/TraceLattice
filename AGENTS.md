@@ -45,7 +45,7 @@ MCP sequential-thinking server (`@iworkforces/tracelattice`). TypeScript ESM + V
 
 ## CODE MAP
 
-Refs = production `.ts` files containing the identifier (tests excluded). LSP is not configured; there is no codegraph. Sentrux DSM: 1345 edges, 277 nodes, 0 inversions.
+Refs = production `.ts` files containing the identifier (tests excluded). LSP is not configured; there is no codegraph. Sentrux DSM: 1837 edges, 351 nodes, 0 inversions.
 
 | Symbol                              | Type   | Location                                   | Refs | Role                                                                       |
 | ----------------------------------- | ------ | ------------------------------------------ | ---- | -------------------------------------------------------------------------- |
@@ -54,18 +54,18 @@ Refs = production `.ts` files containing the identifier (tests excluded). LSP is
 | `ThoughtData` / `ValidatedThought`  | type   | `src/core/thought.ts`                      | 56   | Branded schema output. `ValidatedThought` is 7 arms over 11 `ThoughtType`s |
 | `PersistenceBackend`                | iface  | `src/contracts/PersistenceBackend.ts`      | 22   | Session-scoped sink contract                                               |
 | `SequentialThinkingSchema`          | schema | `src/schema.ts`                            | 9    | Thought input SSOT (11 `thought_type` values)                              |
-| `HistoryManager`                    | class  | `src/core/HistoryManager.ts`               | 20   | Session maps + mutation coordinator (~1092L)                               |
+| `HistoryManager`                    | class  | `src/core/HistoryManager.ts`               | 20   | Session maps + mutation coordinator (~1269L)                               |
 | `IHistoryManager`                   | iface  | `src/core/IHistoryManager.ts`              | 10   | Stays in core                                                              |
-| `ThoughtProcessor`                  | class  | `src/core/ThoughtProcessor.ts`             | 15   | Ingest seam (~920L)                                                        |
-| `ToolAwareSequentialThinkingServer` | class  | `src/lib.ts`                               | 9    | Public server; wires 20 DI keys (~1089L)                                   |
+| `ThoughtProcessor`                  | class  | `src/core/ThoughtProcessor.ts`             | 15   | Ingest seam (~935L)                                                        |
+| `ToolAwareSequentialThinkingServer` | class  | `src/lib.ts`                               | 9    | Public server; wires 20 DI keys (~1118L)                                   |
 | `createServer` / `initializeServer` | fn     | `src/lib.ts`                               | 8/4  | Library factory / CLI convenience                                          |
 | `ServiceRegistry`                   | iface  | `src/di/ServiceRegistry.ts`                | 5    | 20 typed keys incl. `sessionLifecycle`                                     |
 | `IReasoningStrategy`                | iface  | `src/contracts/strategy.ts`                | 6    | `decide` / `shouldBranch` / `shouldTerminate`                              |
 | `EdgeEmitter`                       | class  | `src/core/graph/EdgeEmitter.ts`            | 2    | DAG writes; `dagEdges` gates this path                                     |
-| `PersistenceBuffer`                 | class  | `src/core/PersistenceBuffer.ts`            | 4    | Barriers (~1297L). Queue is `PersistenceWorkQueue` (~953L)                 |
+| `PersistenceBuffer`                 | class  | `src/core/PersistenceBuffer.ts`            | 4    | Barriers (~1327L). Queue is `PersistenceWorkQueue` (~968L)                 |
 | `SessionLifecycleCoordinator`       | class  | `src/core/SessionLifecycleCoordinator.ts`  | 6    | Admission + exclusive reset/evict                                          |
 | `createPersistenceBackend`          | fn     | `src/persistence/PersistenceFactory.ts`    | 3    | file / sqlite / memory, or `null` when disabled                            |
-| `StreamableHttpTransport`           | class  | `src/transport/StreamableHttpTransport.ts` | 6    | Production HTTP MCP path (~915L); not a lib export                         |
+| `StreamableHttpTransport`           | class  | `src/transport/StreamableHttpTransport.ts` | 6    | Production HTTP MCP path (~923L); not a lib export                         |
 
 ## CONVENTIONS
 
@@ -106,7 +106,7 @@ Refs = production `.ts` files containing the identifier (tests excluded). LSP is
 - Layers: types → crosscutting → config → core → domain → infrastructure → di → app → cli. `contracts/` and `utils.ts` are unlayered.
 - `ConnectionPool` is off CLI/DI. `HttpTransport` is a **library export**; CLI never selects it. `cluster/` does not exist (still a sentrux boundary).
 - `maxHistorySize` default and cap are **10000**. Persistence buffer size, flush interval, retries, and write timeout are file-only (no `TRACELATTICE_*` override).
-- Large files: `HistoryManager` 1092, `ThoughtProcessor` 920, `StreamableHttpTransport` 915, `lib` 1089, `schema` 802, `errors` 886, `PersistenceBuffer` 1297, `ConnectionPool` 633, `PersistenceWorkQueue` 953.
+- Large files: `HistoryManager` 1269, `ThoughtProcessor` 935, `StreamableHttpTransport` 923, `lib` 1118, `schema` 809, `errors` 923, `PersistenceBuffer` 1327, `ConnectionPool` 633, `PersistenceWorkQueue` 968.
 - Tests: `src/__tests__/` mirrors source; flags via constructor; all three local `*.eval.ts` suites run by default in `npm test`, `npm run test:coverage`, and `npm run verify:release`.
 
 ## COMMANDS
