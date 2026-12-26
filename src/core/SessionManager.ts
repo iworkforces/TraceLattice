@@ -4,6 +4,7 @@
  * @module SessionManager
  */
 
+import { isOneOffOwner } from '../context/RequestContext.js';
 import type { SessionId } from '../contracts/ids.js';
 import { NullLogger } from '../logger/NullLogger.js';
 import type { Logger } from '../logger/StructuredLogger.js';
@@ -35,8 +36,18 @@ export interface HeldSlot {
 	readonly owner: string | undefined;
 }
 
+/** Stands for all owners that exist for one request. */
+const ONE_OFF_CLIENT = Symbol('one-off owners');
+
+/** Whom a session counts for in the quota per owner. */
+type Client = string | typeof ONE_OFF_CLIENT | undefined;
+
+function clientOf(owner: string | undefined): Client {
+	return isOneOffOwner(owner) ? ONE_OFF_CLIENT : owner;
+}
+
 /** One counted live session as capacity sees it. */
-type Occupant = { readonly owner?: string; readonly eligible: boolean };
+type Occupant = { readonly client: Client; readonly eligible: boolean };
 
 type Candidate<S extends SessionLike> = {
 	readonly sessionId: SessionId;
@@ -113,7 +124,8 @@ export class SessionManager<S extends SessionLike> {
 	 * Plans the complete victim union required before admitting one prospective session.
 	 *
 	 * Owner quota need is selected first. Those victims also satisfy global need, then
-	 * oldest globally eligible alternatives fill any remainder. `undefined` means no
+	 * globally eligible alternatives fill any remainder: sessions of one-off owners, which nobody can
+	 * reach any more, before all others, each oldest first. `undefined` means no
 	 * complete eligible set exists, or that the admission would leave no room for a held slot; the
 	 * input map is never modified.
 	 *
@@ -128,16 +140,13 @@ export class SessionManager<S extends SessionLike> {
 	): readonly SessionId[] | undefined {
 		const live = this._orderedLiveCandidates(sessions);
 		const selected: Candidate<S>[] = [];
-		if (owner !== undefined) {
-			const ownerCount = live.filter((candidate) => candidate.session.owner === owner).length;
-			const ownerNeed = Math.max(0, ownerCount + 1 - this._maxSessionsPerOwner);
+		const client = clientOf(owner);
+		if (client !== undefined) {
+			const owned = live.filter((candidate) => clientOf(candidate.session.owner) === client);
+			const ownerNeed = Math.max(0, owned.length + 1 - this._maxSessionsPerOwner);
 			selected.push(
-				...live
-					.filter(
-						(candidate) =>
-							candidate.session.owner === owner &&
-							isEligible(candidate.sessionId, candidate.session)
-					)
+				...owned
+					.filter((candidate) => isEligible(candidate.sessionId, candidate.session))
 					.slice(0, ownerNeed)
 			);
 			if (selected.length < ownerNeed) return undefined;
@@ -146,10 +155,16 @@ export class SessionManager<S extends SessionLike> {
 		const globalNeed = Math.max(0, live.length + 1 - this._getMaxSessions());
 		const remainingNeed = Math.max(0, globalNeed - selected.length);
 		const selectedIds = new Set(selected.map((candidate) => candidate.sessionId));
-		const alternatives = live.filter(
-			(candidate) =>
-				!selectedIds.has(candidate.sessionId) && isEligible(candidate.sessionId, candidate.session)
-		);
+		const alternatives = live
+			.filter(
+				(candidate) =>
+					!selectedIds.has(candidate.sessionId) &&
+					isEligible(candidate.sessionId, candidate.session)
+			)
+			.sort(
+				(left, right) =>
+					Number(isOneOffOwner(right.session.owner)) - Number(isOneOffOwner(left.session.owner))
+			);
 		if (alternatives.length < remainingNeed) return undefined;
 		selected.push(...alternatives.slice(0, remainingNeed));
 		if (this._heldSlots.size > 0) {
@@ -157,7 +172,7 @@ export class SessionManager<S extends SessionLike> {
 			const occupants: Occupant[] = live
 				.filter((candidate) => !victims.has(candidate))
 				.map((candidate) => this._occupant(candidate, isEligible));
-			occupants.push({ owner, eligible: staysEligible });
+			occupants.push({ client, eligible: staysEligible });
 			if (!this._slotsFit(occupants, this._heldSlots)) return undefined;
 		}
 		return selected.map((candidate) => candidate.sessionId);
@@ -230,7 +245,7 @@ export class SessionManager<S extends SessionLike> {
 
 	private _occupant(candidate: Candidate<S>, isEligible: SessionEligibility<S>): Occupant {
 		return {
-			owner: candidate.session.owner,
+			client: clientOf(candidate.session.owner),
 			eligible: isEligible(candidate.sessionId, candidate.session),
 		};
 	}
@@ -240,12 +255,13 @@ export class SessionManager<S extends SessionLike> {
 	 * eligible session lowers need and supply alike, so the order of evictions does not matter.
 	 */
 	private _slotsFit(occupants: readonly Occupant[], slots: ReadonlySet<HeldSlot>): boolean {
-		const heldByOwner = new Map<string, number>();
+		const heldByClient = new Map<Client, number>();
 		for (const { owner } of slots) {
-			if (owner !== undefined) heldByOwner.set(owner, (heldByOwner.get(owner) ?? 0) + 1);
+			const client = clientOf(owner);
+			if (client !== undefined) heldByClient.set(client, (heldByClient.get(client) ?? 0) + 1);
 		}
-		for (const [owner, held] of heldByOwner) {
-			const owned = occupants.filter((occupant) => occupant.owner === owner);
+		for (const [client, held] of heldByClient) {
+			const owned = occupants.filter((occupant) => occupant.client === client);
 			const need = owned.length + held - this._maxSessionsPerOwner;
 			if (owned.filter((occupant) => occupant.eligible).length < need) return false;
 		}

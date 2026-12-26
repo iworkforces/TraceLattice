@@ -8,6 +8,7 @@
  */
 
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { randomUUID } from 'node:crypto';
 
 /**
  * Internal context structure stored per-request.
@@ -56,4 +57,16 @@ export function runWithContext<T>(ctx: RequestCtx, fn: () => T): T {
  */
 export function getOwner(): string | undefined {
 	return store.getStore()?.owner;
+}
+
+/** Not allowed in the `Mcp-Session-Id` that names every other owner. */
+const ONE_OFF_PREFIX = 'one-off:';
+
+/** An owner for a single request: no later request can act as it. */
+export function createOneOffOwner(): string {
+	return ONE_OFF_PREFIX + randomUUID();
+}
+
+export function isOneOffOwner(owner: string | undefined): boolean {
+	return owner?.startsWith(ONE_OFF_PREFIX) === true;
 }

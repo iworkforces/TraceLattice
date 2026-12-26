@@ -397,6 +397,25 @@ describe.each(ADAPTER_CASES.filter(({ stateful }) => stateful))(
 				]);
 			});
 		});
+		it('keeps the idle session of a client while many requests carry only per-request metadata', async () => {
+			await withThoughtServer(adapterCase, async (endpoint, thinking) => {
+				// Given
+				const owner = await openTransportSession(endpoint);
+				await postThought(endpoint, { sessionId: 'owned', number: 1 }, owner);
+
+				// When: one more than the server keeps live in all
+				for (let request = 0; request <= 100; request++) {
+					const thought = { sessionId: `one-off-${request}`, number: 1, meta: PER_REQUEST_META };
+					const answer = await postThought(endpoint, thought);
+					expect(answer).toMatchObject({ thought_history_length: 1 });
+				}
+
+				// Then
+				expect(thinking.history.getHistory('owned')).toHaveLength(1);
+				const continued = await postThought(endpoint, { sessionId: 'owned', number: 2 }, owner);
+				expect(continued).toMatchObject({ thought_history_length: 2 });
+			});
+		});
 	}
 );
 

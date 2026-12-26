@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { createOneOffOwner } from '../../context/RequestContext.js';
 import { asSessionId, type SessionId } from '../../contracts/ids.js';
 import { SessionManager, type SessionLike } from '../../core/SessionManager.js';
 import { StructuredLogger, type Logger } from '../../logger/StructuredLogger.js';
@@ -210,6 +211,73 @@ describe('SessionManager prospective admission planning', () => {
 
 		// Then
 		expect(plan).toBeUndefined();
+	});
+});
+
+describe('SessionManager with owners that exist for one request', () => {
+	function oneOff(id: string, lastAccessedAt: number): [SessionId, TestSession] {
+		return [asSessionId(id), session(id, lastAccessedAt, createOneOffOwner())];
+	}
+
+	it('counts all of them as one client', () => {
+		// Given
+		const manager = makeManager({ maxSessionsPerOwner: 2 });
+		const sessions = new Map([
+			[asSessionId('owned'), session('owned', 0, 'A')] as const,
+			oneOff('first', 1),
+			oneOff('second', 2),
+		]);
+
+		// When
+		const plan = manager.planProspectiveAdmission(sessions, createOneOffOwner(), eligible);
+		const pinned = manager.planProspectiveAdmission(sessions, createOneOffOwner(), () => false);
+		const ofNamedOwner = manager.planProspectiveAdmission(sessions, 'A', eligible);
+
+		// Then
+		expect(plan).toEqual([asSessionId('first')]);
+		expect(pinned).toBeUndefined();
+		expect(ofNamedOwner).toEqual([]);
+	});
+
+	it('evicts their sessions before older sessions that a client can still reach', () => {
+		// Given
+		const manager = makeManager({ maxSessions: 4 });
+		const sessions = new Map([
+			[asSessionId('stdio'), session('stdio', 0)] as const,
+			[asSessionId('owned'), session('owned', 1, 'A')] as const,
+			oneOff('first', 2),
+			oneOff('second', 3),
+		]);
+
+		// When
+		const plan = manager.planProspectiveAdmission(sessions, 'B', eligible);
+		const withoutSecond = new Map(sessions);
+		withoutSecond.set(asSessionId('next'), session('next', 4, 'B'));
+		withoutSecond.set(asSessionId('last'), session('last', 5, 'B'));
+		const planForThree = manager.planProspectiveAdmission(withoutSecond, 'B', eligible);
+
+		// Then
+		expect(plan).toEqual([asSessionId('first')]);
+		expect(planForThree).toEqual([
+			asSessionId('first'),
+			asSessionId('second'),
+			asSessionId('stdio'),
+		]);
+	});
+
+	it('holds a slot for one of them only where their shared quota has room', () => {
+		// Given
+		const manager = makeManager({ maxSessionsPerOwner: 2 });
+		const sessions = new Map([oneOff('first', 1), oneOff('second', 2)]);
+
+		// When
+		const pinned = manager.holdSlot(sessions, createOneOffOwner(), () => false);
+		const held = manager.holdSlot(sessions, createOneOffOwner(), eligible);
+
+		// Then
+		expect(pinned).toBeUndefined();
+		expect(held).toBeDefined();
+		expect(manager.heldSlotsFit(sessions, () => false)).toBe(false);
 	});
 });
 

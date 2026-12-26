@@ -32,7 +32,7 @@ import {
 	readRequestBody,
 	type JsonRpcRequestMessage,
 } from './HttpHelpers.js';
-import { runWithContext } from '../context/RequestContext.js';
+import { createOneOffOwner, runWithContext } from '../context/RequestContext.js';
 import {
 	AcceptedWorkTracker,
 	ConnectionTracker,
@@ -656,7 +656,7 @@ export class StreamableHttpTransport extends BaseTransport implements ITransport
 	 */
 	private _requestOwner(sessionId: string | undefined): string | undefined {
 		if (!this._stateful) return undefined;
-		return sessionId ?? randomUUID();
+		return sessionId ?? createOneOffOwner();
 	}
 
 	private async _receiveAndFinalize(
