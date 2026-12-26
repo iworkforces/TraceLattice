@@ -142,6 +142,8 @@ type ActiveDrain = {
 	readonly reject: (reason: unknown) => void;
 	readonly selectedTokens: Set<PersistenceWorkToken>;
 	mode: PersistenceSelectionMode;
+	/** Whether an explicit join already gave failed writes the one extra attempt cycle. */
+	extraCycleGranted: boolean;
 	backgroundObserved: boolean;
 	retainedNewFailure: boolean;
 	stalledWrite: PersistenceWriteTimeoutError | null;
@@ -412,7 +414,8 @@ export class PersistenceBuffer {
 	}
 
 	/**
-	 * Starts or joins an explicit global drain generation.
+	 * Starts or joins an explicit global drain generation. Writes that a joined generation failed
+	 * before the call get one more attempt cycle, once per generation.
 	 *
 	 * @returns The exact shared promise for the active generation.
 	 */
@@ -767,10 +770,18 @@ export class PersistenceBuffer {
 		});
 	}
 
+	/**
+	 * An explicit caller expects failures to be tried after its call. The first one that joins after
+	 * a write of the generation failed grants all of them one more attempt cycle, and every later
+	 * caller shares it: a cycle per caller would never end while rejected thoughts keep joining.
+	 */
 	private _joinOrStart(mode: PersistenceSelectionMode): ActiveDrain {
 		const active = this._activeDrain;
 		if (active !== null) {
-			if (mode === 'explicit') active.mode = mode;
+			if (mode === 'explicit') {
+				active.mode = mode;
+				active.extraCycleGranted ||= this._queue.rearmFailures(active.selectedTokens);
+			}
 			this._wakeDrain();
 			return active;
 		}
@@ -802,6 +813,7 @@ export class PersistenceBuffer {
 			reject: rejectGeneration,
 			selectedTokens: new Set<PersistenceWorkToken>(),
 			mode,
+			extraCycleGranted: false,
 			backgroundObserved: false,
 			retainedNewFailure: false,
 			stalledWrite: null,

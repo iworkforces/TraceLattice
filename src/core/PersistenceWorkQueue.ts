@@ -67,6 +67,8 @@ type QueueEntry = {
 	retained?: RetainedFailure;
 	/** Set from the selection of the entry until the result of its write is acknowledged. */
 	inFlight?: boolean;
+	/** Set while a generation that already selected the entry may select it once more. */
+	rearmed?: boolean;
 	/** The one slot that lists this entry; `undefined` once a selection took it or passed it over. */
 	slot?: HeapSlot;
 };
@@ -363,8 +365,30 @@ export class PersistenceWorkQueue {
 		if (entry === undefined) return undefined;
 		selectedTokens.add(entry.work.token);
 		entry.inFlight = true;
+		entry.rearmed = false;
 		if (sessionId === undefined) this._passOverReady();
 		return entry.work;
+	}
+
+	/**
+	 * Lets a generation select once more every write that it selected and that has failed. The tokens
+	 * stay in its set, so the failures still count as its own if the writes are not sent again. A write
+	 * in flight has no result yet and is left alone.
+	 *
+	 * @param selectedTokens - Tokens already selected by the caller's generation.
+	 * @returns Whether there was such a write.
+	 */
+	public rearmFailures(selectedTokens: ReadonlySet<PersistenceWorkToken>): boolean {
+		let found = false;
+		for (const entry of this._retainedFailures.values()) {
+			if (entry.inFlight === true || !selectedTokens.has(entry.work.token)) continue;
+			found = true;
+			entry.rearmed = true;
+			this._passedOver.delete(entry);
+			this._unlist(entry);
+			this._list(entry, 'ready');
+		}
+		return found;
 	}
 
 	/**
@@ -653,7 +677,7 @@ export class PersistenceWorkQueue {
 	private _detach(entry: QueueEntry, session: SessionEntries): void {
 		this._entries.delete(entry.work.token);
 		this._passedOver.delete(entry);
-		if (entry.slot !== undefined) entry.slot.entry = undefined;
+		this._unlist(entry);
 		session.fresh.delete(entry);
 		session.failed.delete(entry);
 		if (entry.retained !== undefined) this._retainedFailures.delete(entry.retained.failedToken);
@@ -680,6 +704,12 @@ export class PersistenceWorkQueue {
 		entry.slot = { entry };
 		if (listing === 'ready') this._ready.push(entry.acceptedSequence, entry.slot);
 		else this._backoff.push(entry.retained?.retryAfter ?? 0, entry.slot);
+	}
+
+	/** Leaves an empty slot in the heap that lists the entry, if one does. */
+	private _unlist(entry: QueueEntry): void {
+		if (entry.slot !== undefined) entry.slot.entry = undefined;
+		entry.slot = undefined;
 	}
 
 	/** Takes the front slot off a heap. @returns Its entry, or `undefined` when it was empty. */
@@ -772,7 +802,7 @@ export class PersistenceWorkQueue {
 		}
 		for (const entry of session.failed) {
 			if (oldest !== undefined && oldest.acceptedSequence < entry.acceptedSequence) continue;
-			if (this._isHeld(entry, session) || selectedTokens.has(entry.work.token)) continue;
+			if (this._isHeld(entry, session) || this._isSpent(entry, selectedTokens)) continue;
 			if (this._modeAllows(mode, entry, now)) oldest = entry;
 		}
 		return oldest;
@@ -806,7 +836,7 @@ export class PersistenceWorkQueue {
 				this._unlistFront(this._ready);
 				continue;
 			}
-			if (this._selection.has(entry.work.token)) {
+			if (this._isSpent(entry, this._selection)) {
 				this._passOverReady();
 				continue;
 			}
@@ -825,6 +855,11 @@ export class PersistenceWorkQueue {
 		this._passedOver.add(entry);
 		const session = this._sessions.get(entry.work.sessionId);
 		if (session !== undefined) this._listOldestFresh(session);
+	}
+
+	/** Whether a generation selected the entry and may not select it again. */
+	private _isSpent(entry: QueueEntry, selectedTokens: ReadonlySet<PersistenceWorkToken>): boolean {
+		return selectedTokens.has(entry.work.token) && entry.rearmed !== true;
 	}
 
 	private _isHeld(entry: QueueEntry, session: SessionEntries): boolean {

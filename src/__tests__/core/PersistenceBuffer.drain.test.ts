@@ -2993,8 +2993,9 @@ describe('PersistenceBuffer recorded backend call order', () => {
 
 	/**
 	 * Recorded from the queue that scanned every entry for each write. The two sequences with a retry
-	 * wait were recorded again when other sessions started to write during that wait, and the time-based
-	 * retry when a snapshot started to take over the backoff of the failed one it replaces.
+	 * wait were recorded again when other sessions started to write during that wait, the time-based
+	 * retry when a snapshot started to take over the backoff of the failed one it replaces, and the joined
+	 * background drain when a late explicit join started to retry what had failed before it.
 	 */
 	const RECORDED_ORDERS: readonly (Script & { name: string; calls: readonly string[] })[] = [
 		{
@@ -3058,11 +3059,11 @@ describe('PersistenceBuffer recorded backend call order', () => {
 			timer: true,
 			inFlight: 'joinExplicitDrain',
 			calls: [
-				'b:t1 b:t2 b:t3 c:t4 c:t5! a:t6 a:k7 a:t10! b:e11 b:s13 c:t5! a:t10 b:y- a:t18 b:t20!',
-				'c:t5 c:t9 c:y15 c:s16 c:x19 a:x21 b:t20! a:x23 a:t24! a:t24! b:t20! c:t26 c:x28',
-				'a:t24! c:y29 c:t30! c:t30! b:t20 b:s22 a:t24 a:x- c:t30 b:k31 a:t32 c:x33 c:e34',
-				'c:t35! b:e36 b:t37! c:t35! b:t37 b:t38! b:t38 c:t35 c:x39! c:x39 b:s40 b:e41! a:t42',
-				'a:k43 b:e41',
+				'b:t1 b:t2 b:t3 c:t4 c:t5! a:t6 c:t5! a:k7 a:t10! b:e11 b:s13 a:t10 c:t5 c:t9 c:s12!',
+				'c:k14 c:s12! a:t17 c:x18 c:s15 b:t19! a:x20 b:t19! b:t19! c:s23! c:t24! b:t19 b:t22',
+				'c:s23! a:x- c:t24 c:s23 b:t26! a:t27! b:t26! a:t27! c:y-! b:t26 a:t27! b:x28! b:t29!',
+				'b:x28 b:t29! a:t27 b:t29! a:t30! c:y- c:s36 a:t30! a:t30! b:t29 b:t32 a:t30 a:t31',
+				'a:t34 b:t35 a:t37 b:t38 a:t39! b:t40 a:t39 a:t41 a:k42',
 			],
 		},
 		{
@@ -3484,68 +3485,68 @@ describe('PersistenceBuffer event loop turns', () => {
 	});
 });
 
+interface RetryHarness extends Harness {
+	readonly persistence: RecordingPersistence;
+	/** Records a backend call and settles it as `failures` and `held` say. */
+	readonly call: (label: string) => Promise<void>;
+	/** Backend calls in order, as `session:write`; `!` marks one that failed. */
+	readonly calls: string[];
+	/** Retry delays in the order they started; resolving one makes its retry due. */
+	readonly delays: (Deferred & { readonly ms: number })[];
+	/** Attempts each write still fails, by label. */
+	readonly failures: Map<string, number>;
+	/** Holds the call of a label until the test resolves it. */
+	readonly held: Map<string, Deferred>;
+	readonly inFlight: { now: number; most: number };
+}
+
+function createRetryHarness(options: Partial<HarnessOptions> = {}): RetryHarness {
+	const calls: string[] = [];
+	const delays: (Deferred & { readonly ms: number })[] = [];
+	const failures = new Map<string, number>();
+	const held = new Map<string, Deferred>();
+	const inFlight = { now: 0, most: 0 };
+	const call = async (label: string): Promise<void> => {
+		inFlight.now += 1;
+		inFlight.most = Math.max(inFlight.most, inFlight.now);
+		const failuresLeft = failures.get(label) ?? 0;
+		failures.set(label, failuresLeft - 1);
+		calls.push(failuresLeft > 0 ? `${label}!` : label);
+		try {
+			await held.get(label)?.promise;
+			if (failuresLeft > 0) throw new ExpectedWriteError(`${label} attempt ${calls.length}`);
+		} finally {
+			inFlight.now -= 1;
+		}
+	};
+	const persistence = new RecordingPersistence({
+		thought: ({ sessionId, thought }) => call(`${sessionId}:t${thought.thought_number}`),
+		backtrack: ({ sessionId, thought }) => call(`${sessionId}:k${thought.thought_number}`),
+		branch: ({ sessionId, branchId }) => call(`${sessionId}:${branchId}`),
+		branchDelete: ({ sessionId, branchId }) => call(`${sessionId}:${branchId}-`),
+		edges: ({ sessionId, snapshot }) => call(`${sessionId}:e${snapshot[0]?.createdAt}`),
+		summaries: ({ sessionId }) => call(`${sessionId}:s`),
+		clearSession: (sessionId) => call(`${sessionId}:clear`),
+	});
+	const { buffer } = createHarness({
+		persistence,
+		maxRetries: 3,
+		delay: (ms) => {
+			const delay = { ...createDeferred(), ms };
+			delays.push(delay);
+			return delay.promise;
+		},
+		...options,
+	});
+	return { buffer, persistence, call, calls, delays, failures, held, inFlight };
+}
+
+const retained = ({ buffer }: Harness, sessionId: SessionId): unknown =>
+	buffer['_queue'].currentFailures(undefined, sessionId);
+const settleTurns = (): Promise<void> => eventLoopTurns(10);
+
 describe('PersistenceBuffer retry waits', () => {
 	const [A, B, C] = [asSessionId('wait-a'), asSessionId('wait-b'), asSessionId('wait-c')];
-
-	interface RetryHarness extends Harness {
-		readonly persistence: RecordingPersistence;
-		/** Records a backend call and settles it as `failures` and `held` say. */
-		readonly call: (label: string) => Promise<void>;
-		/** Backend calls in order, as `session:write`; `!` marks one that failed. */
-		readonly calls: string[];
-		/** Retry delays in the order they started; resolving one makes its retry due. */
-		readonly delays: (Deferred & { readonly ms: number })[];
-		/** Attempts each write still fails, by label. */
-		readonly failures: Map<string, number>;
-		/** Holds the call of a label until the test resolves it. */
-		readonly held: Map<string, Deferred>;
-		readonly inFlight: { now: number; most: number };
-	}
-
-	function createRetryHarness(options: Partial<HarnessOptions> = {}): RetryHarness {
-		const calls: string[] = [];
-		const delays: (Deferred & { readonly ms: number })[] = [];
-		const failures = new Map<string, number>();
-		const held = new Map<string, Deferred>();
-		const inFlight = { now: 0, most: 0 };
-		const call = async (label: string): Promise<void> => {
-			inFlight.now += 1;
-			inFlight.most = Math.max(inFlight.most, inFlight.now);
-			const failuresLeft = failures.get(label) ?? 0;
-			failures.set(label, failuresLeft - 1);
-			calls.push(failuresLeft > 0 ? `${label}!` : label);
-			try {
-				await held.get(label)?.promise;
-				if (failuresLeft > 0) throw new ExpectedWriteError(`${label} attempt ${calls.length}`);
-			} finally {
-				inFlight.now -= 1;
-			}
-		};
-		const persistence = new RecordingPersistence({
-			thought: ({ sessionId, thought }) => call(`${sessionId}:t${thought.thought_number}`),
-			backtrack: ({ sessionId, thought }) => call(`${sessionId}:k${thought.thought_number}`),
-			branch: ({ sessionId, branchId }) => call(`${sessionId}:${branchId}`),
-			branchDelete: ({ sessionId, branchId }) => call(`${sessionId}:${branchId}-`),
-			edges: ({ sessionId, snapshot }) => call(`${sessionId}:e${snapshot[0]?.createdAt}`),
-			summaries: ({ sessionId }) => call(`${sessionId}:s`),
-			clearSession: (sessionId) => call(`${sessionId}:clear`),
-		});
-		const { buffer } = createHarness({
-			persistence,
-			maxRetries: 3,
-			delay: (ms) => {
-				const delay = { ...createDeferred(), ms };
-				delays.push(delay);
-				return delay.promise;
-			},
-			...options,
-		});
-		return { buffer, persistence, call, calls, delays, failures, held, inFlight };
-	}
-
-	const retained = ({ buffer }: Harness, sessionId: SessionId): unknown =>
-		buffer['_queue'].currentFailures(undefined, sessionId);
-	const settleTurns = (): Promise<void> => eventLoopTurns(10);
 
 	it.each([
 		{ when: 'before the drain', late: false },
@@ -4228,6 +4229,348 @@ describe('persistenceError listener of a finished thought', () => {
 			manager.addThought(createTestThought({ id: 'late', session_id: SESSION }))
 		).toThrow(expect.objectContaining({ code: 'SESSION_LIFECYCLE_CLOSED' }));
 	});
+});
+
+describe('PersistenceBuffer late explicit joins', () => {
+	const [A, B, C] = [asSessionId('late-a'), asSessionId('late-b'), asSessionId('late-c')];
+	const FLUSH_MS = 1_000;
+	const FAILS_ALWAYS = 1_000;
+
+	/** Starts a background drain with the flush timer and lets it go on until a call is held. */
+	async function startBackgroundDrain({ buffer }: Harness): Promise<void> {
+		buffer.startFlushTimer();
+		await vi.advanceTimersByTimeAsync(FLUSH_MS);
+		buffer.stopFlushTimer();
+		await settleTurns();
+	}
+
+	function hold(harness: RetryHarness, label: string): Deferred {
+		const gate = createDeferred();
+		harness.held.set(label, gate);
+		return gate;
+	}
+
+	function recordEvents(): { events: Error[]; eventEmitter: PersistenceEventEmitter } {
+		const events: Error[] = [];
+		return { events, eventEmitter: { emit: (_event, { error }) => events.push(error) > 0 } };
+	}
+
+	it.each(['background', 'explicit'] as const)(
+		'attempts a write once more when a caller joins the %s drain that failed it',
+		async (startedBy) => {
+			// Given: A's write failed, and the same drain still writes for B
+			const { events, eventEmitter } = recordEvents();
+			const harness = createRetryHarness({ maxRetries: 0, eventEmitter });
+			const { buffer, calls } = harness;
+			harness.failures.set('late-a:t1', 1);
+			const gate = hold(harness, 'late-b:t1');
+			acceptThought(harness, A, 1);
+			acceptThought(harness, B, 1);
+			const started = startedBy === 'explicit' ? drain(buffer) : undefined;
+			if (started === undefined) await startBackgroundDrain(harness);
+			await settleTurns();
+			const callsBeforeJoin = [...calls];
+
+			// When: the backend has recovered
+			const joined = drain(buffer);
+			gate.resolve();
+
+			// Then
+			await expect(joined).resolves.toBeUndefined();
+			if (started !== undefined) expect(joined).toBe(started);
+			expect(callsBeforeJoin).toEqual(['late-a:t1!', 'late-b:t1']);
+			expect(calls).toEqual([...callsBeforeJoin, 'late-a:t1']);
+			expect(buffer.pendingThoughtCount).toBe(0);
+			expect(events).toEqual([]);
+		}
+	);
+
+	it('rejects every joined caller with one failure after one extra attempt cycle', async () => {
+		// Given: both attempts for A failed, and the same background drain writes for C
+		const { events, eventEmitter } = recordEvents();
+		const harness = createRetryHarness({ maxRetries: 1, eventEmitter });
+		const { buffer, calls, delays } = harness;
+		harness.failures.set('late-a:t1', FAILS_ALWAYS);
+		const [first, second] = [hold(harness, 'late-b:t1'), hold(harness, 'late-c:t1')];
+		acceptThought(harness, A, 1);
+		acceptThought(harness, B, 1);
+		await startBackgroundDrain(harness);
+		acceptThought(harness, C, 1);
+		delays[0]?.resolve();
+		first.resolve();
+		await settleTurns();
+		const callsBeforeJoin = [...calls];
+
+		// When: callers join before the extra cycle, in its retry wait and before its last attempt
+		const joined = [drain(buffer), drain(buffer)];
+		second.resolve();
+		await settleTurns();
+		expect(calls).toEqual([...callsBeforeJoin, 'late-a:t1!']);
+		joined.push(drain(buffer));
+		delays[1]?.resolve();
+		joined.push(drain(buffer));
+		const outcomes = await Promise.all(joined.map(settle));
+
+		// Then
+		expect(new Set(joined).size).toBe(1);
+		expect(outcomes[0]).toMatchObject({
+			status: 'rejected',
+			reason: { code: 'PERSISTENCE_DRAIN', failures: [{ sessionId: A, attempts: 2 }] },
+		});
+		expect(callsBeforeJoin).toEqual(['late-a:t1!', 'late-b:t1', 'late-a:t1!', 'late-c:t1']);
+		expect(calls).toEqual([...callsBeforeJoin, 'late-a:t1!', 'late-a:t1!']);
+		expect(events).toHaveLength(1);
+	});
+
+	it('ends while a session at its backlog limit keeps joining', async () => {
+		// Given
+		const harness = createRetryHarness({ maxRetries: 0, maxPendingThoughtsPerSession: 1 });
+		const { buffer, calls } = harness;
+		harness.failures.set('late-a:t1', FAILS_ALWAYS);
+		acceptThought(harness, A, 1);
+		for (const n of [1, 2, 3]) acceptThought(harness, B, n);
+		const drained = settle(drain(buffer));
+
+		// When: a client sends another thought to A in every microtask of that drain
+		let rejections = 0;
+		while (buffer.isFlushing && rejections < 1_000) {
+			expect(() => buffer.assertThoughtBacklogAvailable(A)).toThrow(PersistenceBacklogFullError);
+			rejections += 1;
+			await Promise.resolve();
+		}
+
+		// Then: A had its attempt and one more
+		expect(buffer.isFlushing).toBe(false);
+		expect(rejections).toBeGreaterThan(calls.length);
+		expect(calls).toEqual(['late-a:t1!', 'late-a:t1!', 'late-b:t1', 'late-b:t2', 'late-b:t3']);
+		expect(await drained).toMatchObject({ reason: { failures: [{ sessionId: A }] } });
+	});
+
+	it('does not repeat the extra cycle for a write that fails after it was granted', async () => {
+		// Given: the join grants A its extra attempt while B's first one is in flight
+		const harness = createRetryHarness({ maxRetries: 0 });
+		const { buffer, calls } = harness;
+		for (const label of ['late-a:t1', 'late-b:t1']) harness.failures.set(label, FAILS_ALWAYS);
+		const [first, second] = [hold(harness, 'late-b:t1'), hold(harness, 'late-c:t1')];
+		for (const sessionId of [A, B, C]) acceptThought(harness, sessionId, 1);
+		await startBackgroundDrain(harness);
+		const joined = settle(drain(buffer));
+		first.resolve();
+		await settleTurns();
+
+		// When: another caller joins after both have failed again
+		void settle(drain(buffer));
+		second.resolve();
+
+		// Then
+		expect(await joined).toMatchObject({
+			reason: { failures: [{ sessionId: A }, { sessionId: B }] },
+		});
+		expect(calls).toEqual(['late-a:t1!', 'late-b:t1!', 'late-a:t1!', 'late-c:t1']);
+	});
+
+	it('continues a held session in accepted order once its write succeeds', async () => {
+		// Given
+		const harness = createRetryHarness({ maxRetries: 0 });
+		harness.failures.set('late-a:t1', 1);
+		const gate = hold(harness, 'late-b:t1');
+		acceptThought(harness, A, 1);
+		acceptThought(harness, A, 2);
+		acceptEdges(harness, A, [edge(A, 'held', 3)]);
+		acceptThought(harness, B, 1);
+		acceptThought(harness, A, 4);
+		await startBackgroundDrain(harness);
+
+		// When
+		const joined = settle(drain(harness.buffer));
+		gate.resolve();
+
+		// Then
+		expect(await joined).toEqual({ status: 'fulfilled' });
+		expect(harness.calls).toEqual([
+			'late-a:t1!',
+			'late-b:t1',
+			'late-a:t1',
+			'late-a:t2',
+			'late-a:e3',
+			'late-a:t4',
+		]);
+	});
+
+	it('sends the newest snapshot once when the failed one is replaced after the join', async () => {
+		// Given
+		const harness = createRetryHarness({ maxRetries: 0 });
+		harness.failures.set('late-a:e1', FAILS_ALWAYS);
+		harness.failures.set('late-a:e2', FAILS_ALWAYS);
+		const gate = hold(harness, 'late-b:t1');
+		acceptEdges(harness, A, [edge(A, 'old', 1)]);
+		acceptThought(harness, B, 1);
+		await startBackgroundDrain(harness);
+
+		// When
+		const joined = settle(drain(harness.buffer));
+		acceptEdges(harness, A, [edge(A, 'new', 2)]);
+		gate.resolve();
+
+		// Then
+		expect(await joined).toMatchObject({
+			reason: { failures: [{ kind: 'edge', sessionId: A, version: 2 }] },
+		});
+		expect(harness.calls).toEqual(['late-a:e1!', 'late-b:t1', 'late-a:e2!']);
+	});
+
+	it('grants the extra cycle in the event loop turn between two writes', async () => {
+		// Given: the caller joins in the turn after A's failed write
+		const joined: Promise<PromiseOutcome>[] = [];
+		const harness = createRetryHarness({
+			maxRetries: 0,
+			yieldTurn: async () => {
+				if (joined.length === 0) joined.push(settle(drain(harness.buffer)));
+			},
+		});
+		harness.failures.set('late-a:t1', 1);
+		acceptThought(harness, A, 1);
+		acceptThought(harness, B, 1);
+
+		// When
+		await startBackgroundDrain(harness);
+
+		// Then
+		expect(await Promise.all(joined)).toEqual([{ status: 'fulfilled' }]);
+		expect(harness.calls).toEqual(['late-a:t1!', 'late-a:t1', 'late-b:t1']);
+	});
+
+	it('keeps the extra cycle for the first join that finds a failed write', async () => {
+		// Given: the first caller joins while A waits for its retry, so no write has failed yet
+		const harness = createRetryHarness({ maxRetries: 1 });
+		const { buffer, calls, delays } = harness;
+		harness.failures.set('late-a:t1', FAILS_ALWAYS);
+		const [first, second] = [hold(harness, 'late-b:t1'), hold(harness, 'late-c:t1')];
+		acceptThought(harness, A, 1);
+		acceptThought(harness, B, 1);
+		await startBackgroundDrain(harness);
+		const early = drain(buffer);
+		acceptThought(harness, C, 1);
+		delays[0]?.resolve();
+		first.resolve();
+		await settleTurns();
+		const callsForFirstJoin = [...calls];
+
+		// When
+		const late = drain(buffer);
+		second.resolve();
+		await settleTurns();
+		delays[1]?.resolve();
+		const outcome = await settle(late);
+
+		// Then: the write that failed after the first join is not sent again for that caller
+		expect(late).toBe(early);
+		expect(callsForFirstJoin).toEqual(['late-a:t1!', 'late-b:t1', 'late-a:t1!', 'late-c:t1']);
+		expect(calls).toEqual([...callsForFirstJoin, 'late-a:t1!', 'late-a:t1!']);
+		expect(outcome.status).toBe('rejected');
+	});
+
+	it.each(['in flight', 'in its retry wait'])(
+		'does not send a retained failure twice when its own retry is %s at the join',
+		async (state) => {
+			// Given: a failure of an earlier drain, sent again by a background drain
+			const waits = state === 'in its retry wait';
+			const harness = createRetryHarness({ maxRetries: waits ? 1 : 0 });
+			const { buffer, calls, delays } = harness;
+			harness.failures.set('late-a:t1', FAILS_ALWAYS);
+			acceptThought(harness, A, 1);
+			const failing = settle(drain(buffer));
+			await settleTurns();
+			delays[0]?.resolve();
+			await failing;
+			const attempts = calls.length;
+			const gate = waits ? undefined : hold(harness, 'late-a:t1');
+			await startBackgroundDrain(harness);
+			expect(calls).toHaveLength(attempts + 1);
+
+			// When
+			const joined = settle(drain(buffer));
+			gate?.resolve();
+			delays[1]?.resolve();
+
+			// Then
+			expect((await joined).status).toBe('rejected');
+			expect(calls).toHaveLength(2 * attempts);
+		}
+	);
+
+	it('retries nothing before its backoff while only background triggers join', async () => {
+		// Given: a clock that stands still, so no backoff elapses
+		const harness = createRetryHarness({ maxRetries: 0, bufferSize: 2, clock: { now: () => 0 } });
+		harness.failures.set('late-a:t1', FAILS_ALWAYS);
+		const gate = hold(harness, 'late-b:t1');
+		acceptThought(harness, A, 1);
+		harness.buffer.startFlushTimer();
+
+		// When: size and timer triggers join the running drain, and more drains follow it
+		for (const n of [1, 2, 3]) acceptThought(harness, B, n);
+		await vi.advanceTimersByTimeAsync(3 * FLUSH_MS);
+		gate.resolve();
+		await vi.advanceTimersByTimeAsync(3 * FLUSH_MS);
+
+		// Then
+		expect(harness.calls).toEqual(['late-a:t1!', 'late-b:t1', 'late-b:t2', 'late-b:t3']);
+		expect(harness.buffer.pendingThoughtCount).toBe(1);
+	});
+
+	it('runs a session barrier that joins late after the extra attempt', async () => {
+		// Given
+		const harness = createRetryHarness({ maxRetries: 0 });
+		harness.failures.set('late-a:t1', 1);
+		const gate = hold(harness, 'late-b:t1');
+		acceptThought(harness, A, 1);
+		acceptThought(harness, B, 1);
+		await startBackgroundDrain(harness);
+
+		// When
+		const operation = vi.fn(async () => [...harness.calls]);
+		const barrier = harness.buffer.withSessionBarrier(A, operation);
+		await settleTurns();
+		const startedEarly = operation.mock.calls.length;
+		gate.resolve();
+
+		// Then
+		expect(await barrier).toEqual(['late-a:t1!', 'late-b:t1', 'late-a:t1']);
+		expect(startedEarly).toBe(0);
+	});
+
+	it.each(['the flush bound', 'a timed-out write'])(
+		'still names the failed write when %s prevents its extra attempt',
+		async (cause) => {
+			// Given: the extra attempt waits behind B's write
+			const bounded = cause === 'the flush bound';
+			const harness = createRetryHarness({
+				maxRetries: 0,
+				writeTimeout: bounded ? undefined : 500,
+			});
+			const { buffer, calls } = harness;
+			harness.failures.set('late-a:t1', FAILS_ALWAYS);
+			const gate = hold(harness, 'late-b:t1');
+			acceptThought(harness, A, 1);
+			acceptThought(harness, B, 1);
+			await startBackgroundDrain(harness);
+			const joined = settle(drain(buffer));
+			const closed = bounded ? settle(buffer.closeForShutdown(500)) : undefined;
+
+			// When
+			await vi.advanceTimersByTimeAsync(500);
+			const closedAtBound = closed && (await closed);
+			gate.resolve();
+			await settleTurns();
+
+			// Then
+			const timedOut = { sessionId: B, cause: { code: 'PERSISTENCE_WRITE_TIMEOUT' } };
+			const failures = [{ sessionId: A, attempts: 1 }, ...(bounded ? [] : [timedOut])];
+			expect(await joined).toMatchObject({ reason: { code: 'PERSISTENCE_DRAIN', failures } });
+			if (bounded) expect(closedAtBound).toMatchObject({ reason: { phase: 'flush', pending: 2 } });
+			expect(calls).toEqual(['late-a:t1!', 'late-b:t1']);
+		}
+	);
 });
 
 describe('PersistenceBuffer replaced failed snapshots', () => {

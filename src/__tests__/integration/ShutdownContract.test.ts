@@ -5,6 +5,7 @@ import { createInterface } from 'node:readline';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { PersistenceBackend } from '../../contracts/PersistenceBackend.js';
 import { asBranchId, asSessionId, type BranchId, type SessionId } from '../../contracts/ids.js';
+import { PersistenceBuffer } from '../../core/PersistenceBuffer.js';
 import type { ThoughtData } from '../../core/thought.js';
 import {
 	createServer as createTraceServer,
@@ -537,83 +538,121 @@ describe('operation hung inside thought processing at shutdown', () => {
 	}, 30_000);
 });
 
+type HeldSaves = Record<'started' | 'release', PromiseWithResolvers<void>>;
+
+/** In-memory storage that survives `close()` and records every mutation in call order. */
+class RecordingBackend extends MemoryPersistence {
+	readonly calls: string[] = [];
+	readonly failingSaves = new Set<SessionId>();
+	private readonly _heldSaves = new Map<SessionId, HeldSaves>();
+
+	/** Holds the thought saves of a session until `release` resolves. */
+	holdSaves(sessionId: SessionId): HeldSaves {
+		const held = {
+			started: Promise.withResolvers<void>(),
+			release: Promise.withResolvers<void>(),
+		};
+		this._heldSaves.set(sessionId, held);
+		return held;
+	}
+
+	override async saveThoughtForSession(sessionId: SessionId, value: ThoughtData): Promise<void> {
+		this.calls.push(`thought:${sessionId}`);
+		const held = this._heldSaves.get(sessionId);
+		held?.started.resolve();
+		await held?.release.promise;
+		if (this.failingSaves.has(sessionId)) throw new Error(`save failed for ${sessionId}`);
+		await super.saveThoughtForSession(sessionId, value);
+	}
+
+	override async saveBranchForSession(
+		sessionId: SessionId,
+		branchId: BranchId,
+		values: readonly ThoughtData[]
+	): Promise<void> {
+		this.calls.push(`branch:${sessionId}:${branchId}`);
+		await super.saveBranchForSession(sessionId, branchId, values);
+	}
+
+	override async deleteBranchForSession(sessionId: SessionId, branchId: BranchId): Promise<void> {
+		this.calls.push(`delete:${sessionId}:${branchId}`);
+		await super.deleteBranchForSession(sessionId, branchId);
+	}
+
+	override async clearSession(sessionId: SessionId): Promise<void> {
+		throw new Error(`clear failed for ${sessionId}`);
+	}
+
+	override async close(): Promise<void> {
+		this.calls.push('close');
+	}
+}
+
+afterEach(() => {
+	ownedBackend.current = null;
+});
+
+async function startServer(
+	backend: RecordingBackend,
+	options: ConstructorParameters<typeof ServerConfig>[0] = {}
+): Promise<ToolAwareSequentialThinkingServer> {
+	ownedBackend.current = backend;
+	return await createTraceServer({
+		config: new ServerConfig({
+			maxBranches: 1,
+			persistenceBufferSize: 100,
+			persistenceFlushInterval: 60_000,
+			persistenceMaxRetries: 0,
+			...options,
+		}),
+		logger: new StructuredLogger({ level: 'error' }),
+		autoDiscover: false,
+		enableWatcher: false,
+	});
+}
+
+async function think(
+	server: ToolAwareSequentialThinkingServer,
+	sessionId: SessionId,
+	thoughtNumber: number
+): Promise<void> {
+	const result = await server.processThought({
+		id: `${sessionId}-${thoughtNumber}`,
+		thought: `accepted ${thoughtNumber}`,
+		thought_number: thoughtNumber,
+		total_thoughts: 9,
+		next_thought_needed: true,
+		session_id: sessionId,
+	});
+	expect(result.isError).not.toBe(true);
+}
+
+async function stopFailures(
+	server: ToolAwareSequentialThinkingServer,
+	timeoutMs: number | undefined
+): Promise<readonly unknown[]> {
+	const error = await withDeadline(
+		server.stop(timeoutMs).then(
+			() => undefined,
+			(reason: unknown) => reason
+		),
+		5_000,
+		'server stop'
+	);
+	expect(error).toBeInstanceOf(AggregateError);
+	return error instanceof AggregateError ? error.errors : [];
+}
+
+function ids(server: ToolAwareSequentialThinkingServer, sessionId: SessionId) {
+	return server.history.getHistory(sessionId).map((thought) => thought.id);
+}
+
 describe('server stop with one quarantined session', () => {
 	const QUARANTINED = asSessionId('a-quarantined');
 	const HEALTHY_RESTORED = asSessionId('b-healthy-restored');
 	const HEALTHY_NEW = asSessionId('c-healthy-new');
 	const DROPPED = asBranchId('a-dropped');
 	const KEPT = asBranchId('b-kept');
-
-	/** In-memory storage that survives `close()` and records every mutation in call order. */
-	class RecordingBackend extends MemoryPersistence {
-		readonly calls: string[] = [];
-		readonly failingSaves = new Set<SessionId>();
-
-		override async saveThoughtForSession(sessionId: SessionId, value: ThoughtData): Promise<void> {
-			this.calls.push(`thought:${sessionId}`);
-			if (this.failingSaves.has(sessionId)) throw new Error(`save failed for ${sessionId}`);
-			await super.saveThoughtForSession(sessionId, value);
-		}
-
-		override async saveBranchForSession(
-			sessionId: SessionId,
-			branchId: BranchId,
-			values: readonly ThoughtData[]
-		): Promise<void> {
-			this.calls.push(`branch:${sessionId}:${branchId}`);
-			await super.saveBranchForSession(sessionId, branchId, values);
-		}
-
-		override async deleteBranchForSession(sessionId: SessionId, branchId: BranchId): Promise<void> {
-			this.calls.push(`delete:${sessionId}:${branchId}`);
-			await super.deleteBranchForSession(sessionId, branchId);
-		}
-
-		override async clearSession(sessionId: SessionId): Promise<void> {
-			throw new Error(`clear failed for ${sessionId}`);
-		}
-
-		override async close(): Promise<void> {
-			this.calls.push('close');
-		}
-	}
-
-	afterEach(() => {
-		ownedBackend.current = null;
-	});
-
-	async function startServer(
-		backend: RecordingBackend
-	): Promise<ToolAwareSequentialThinkingServer> {
-		ownedBackend.current = backend;
-		return await createTraceServer({
-			config: new ServerConfig({
-				maxBranches: 1,
-				persistenceBufferSize: 100,
-				persistenceFlushInterval: 60_000,
-				persistenceMaxRetries: 0,
-			}),
-			logger: new StructuredLogger({ level: 'error' }),
-			autoDiscover: false,
-			enableWatcher: false,
-		});
-	}
-
-	async function think(
-		server: ToolAwareSequentialThinkingServer,
-		sessionId: SessionId,
-		thoughtNumber: number
-	): Promise<void> {
-		const result = await server.processThought({
-			id: `${sessionId}-${thoughtNumber}`,
-			thought: `accepted ${thoughtNumber}`,
-			thought_number: thoughtNumber,
-			total_thoughts: 9,
-			next_thought_needed: true,
-			session_id: sessionId,
-		});
-		expect(result.isError).not.toBe(true);
-	}
 
 	/**
 	 * Restores two sessions that each hold one branch above `maxBranches`, quarantines the first
@@ -643,26 +682,6 @@ describe('server stop with one quarantined session', () => {
 		await think(server, HEALTHY_NEW, 2);
 		backend.calls.length = 0;
 		return { backend, server };
-	}
-
-	async function stopFailures(
-		server: ToolAwareSequentialThinkingServer,
-		timeoutMs: number | undefined
-	): Promise<readonly unknown[]> {
-		const error = await withDeadline(
-			server.stop(timeoutMs).then(
-				() => undefined,
-				(reason: unknown) => reason
-			),
-			5_000,
-			'server stop'
-		);
-		expect(error).toBeInstanceOf(AggregateError);
-		return error instanceof AggregateError ? error.errors : [];
-	}
-
-	function ids(server: ToolAwareSequentialThinkingServer, sessionId: SessionId) {
-		return server.history.getHistory(sessionId).map((thought) => thought.id);
 	}
 
 	it.each([
@@ -716,5 +735,63 @@ describe('server stop with one quarantined session', () => {
 		expect(backend.calls).toContain(`thought:${HEALTHY_RESTORED}`);
 		expect(backend.calls).toContain(`delete:${HEALTHY_RESTORED}:${DROPPED}`);
 		expect(backend.calls.at(-1)).toBe('close');
+	});
+});
+
+describe('server stop that joins a background drain', () => {
+	const [FAILED, HELD] = [asSessionId('stop-failed'), asSessionId('stop-held')];
+
+	/** Runs `operation` and resolves once the server has joined the drain for its shutdown. */
+	async function whenFlushJoined(operation: () => void): Promise<void> {
+		const joined = Promise.withResolvers<void>();
+		const closeForShutdown = PersistenceBuffer.prototype.closeForShutdown;
+		const spy = vi.spyOn(PersistenceBuffer.prototype, 'closeForShutdown');
+		spy.mockImplementation(function (this: PersistenceBuffer, timeoutMs) {
+			const closed = closeForShutdown.call(this, timeoutMs);
+			joined.resolve();
+			return closed;
+		});
+		try {
+			operation();
+			await withDeadline(joined.promise, 5_000, 'shutdown flush');
+		} finally {
+			spy.mockRestore();
+		}
+	}
+
+	it.each([
+		{ name: 'without a budget', timeoutMs: undefined },
+		{ name: 'within a budget', timeoutMs: 3_000 },
+	])('stores a write that failed before the disk recovered $name', async ({ timeoutMs }) => {
+		// Given: a size-triggered drain failed one thought and still writes the next session's
+		const backend = new RecordingBackend();
+		backend.failingSaves.add(FAILED);
+		const held = backend.holdSaves(HELD);
+		const server = await startServer(backend, { persistenceBufferSize: 2 });
+		await think(server, FAILED, 1);
+		await think(server, HELD, 1);
+		await withDeadline(held.started.promise, 5_000, 'held save');
+		expect(backend.calls).toEqual([`thought:${FAILED}`, `thought:${HELD}`]);
+
+		// When: the disk is fixed and the server stops while that drain is running
+		backend.failingSaves.clear();
+		let stopped: Promise<void> | undefined;
+		await whenFlushJoined(() => {
+			stopped = server.stop(timeoutMs);
+		});
+		held.release.resolve();
+		await withDeadline(stopped ?? Promise.reject(new Error('not stopped')), 5_000, 'server stop');
+
+		// Then
+		expect(backend.calls).toEqual([
+			`thought:${FAILED}`,
+			`thought:${HELD}`,
+			`thought:${FAILED}`,
+			'close',
+		]);
+		const restarted = await startServer(backend);
+		expect(ids(restarted, FAILED)).toEqual(['stop-failed-1']);
+		expect(ids(restarted, HELD)).toEqual(['stop-held-1']);
+		await restarted.stop();
 	});
 });
