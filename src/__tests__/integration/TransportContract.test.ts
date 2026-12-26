@@ -359,8 +359,10 @@ describe.each(ADAPTER_CASES.filter(({ stateful }) => stateful))(
 				);
 				const continued = await postThought(endpoint, { sessionId: 'owned', number: 2 }, owner);
 
-				expect(append).toMatchObject({ code: 'SESSION_ACCESS_DENIED', status: 'failed' });
-				expect(reset).toMatchObject({ code: 'SESSION_ACCESS_DENIED', status: 'failed' });
+				for (const denied of [append, reset]) {
+					expect(denied).toMatchObject({ code: 'SESSION_ACCESS_DENIED', status: 'failed' });
+					expect(JSON.stringify(denied)).not.toContain(owner['mcp-session-id']);
+				}
 				expect(continued).toMatchObject({ thought_history_length: 2 });
 				expect(thinking.history.getHistory('owned')).toHaveLength(2);
 			});

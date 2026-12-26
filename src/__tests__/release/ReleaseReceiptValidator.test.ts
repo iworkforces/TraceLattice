@@ -70,6 +70,14 @@ function createReceipt(tarball: Buffer, receiptSourceSha: string | null = source
 			killedOwnerReclaimed: true,
 			restoredThought: true,
 		},
+		httpCheck: {
+			appendDenied: true,
+			resetDenied: true,
+			ownerHidden: true,
+			ownerHistoryKept: true,
+			perOwnerLimit: true,
+			statelessChain: true,
+		},
 		cleanup: { tempRootsRemoved: true, outputPreserved: true },
 	};
 }
@@ -337,6 +345,23 @@ describe('release receipt validator', () => {
 		[
 			'missing File restore field',
 			(receipt: Receipt) => Reflect.deleteProperty(receipt.fileLockCheck, 'restoredThought'),
+		],
+		['missing HTTP section', (receipt: Receipt) => Reflect.deleteProperty(receipt, 'httpCheck')],
+		['non-object HTTP section', (receipt: Receipt) => Object.assign(receipt, { httpCheck: true })],
+		['failed HTTP append denial', (receipt: Receipt) => (receipt.httpCheck.appendDenied = false)],
+		['failed HTTP reset denial', (receipt: Receipt) => (receipt.httpCheck.resetDenied = false)],
+		['failed HTTP owner secrecy', (receipt: Receipt) => (receipt.httpCheck.ownerHidden = false)],
+		[
+			'failed HTTP owner history',
+			(receipt: Receipt) => (receipt.httpCheck.ownerHistoryKept = false),
+		],
+		[
+			'failed HTTP per-owner limit',
+			(receipt: Receipt) => (receipt.httpCheck.perOwnerLimit = false),
+		],
+		[
+			'missing HTTP stateless chain field',
+			(receipt: Receipt) => Reflect.deleteProperty(receipt.httpCheck, 'statelessChain'),
 		],
 		['wrong schema version', (receipt: Receipt) => (receipt.schemaVersion = 2)],
 		['wrong source SHA', (receipt: Receipt) => (receipt.sourceSha = '1'.repeat(40))],

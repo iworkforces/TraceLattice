@@ -166,6 +166,19 @@ function validateFileLockCheck(fileLockCheck) {
 	}
 }
 
+function validateHttpCheck(httpCheck) {
+	if (
+		httpCheck.appendDenied !== true ||
+		httpCheck.resetDenied !== true ||
+		httpCheck.ownerHidden !== true ||
+		httpCheck.ownerHistoryKept !== true ||
+		httpCheck.perOwnerLimit !== true ||
+		httpCheck.statelessChain !== true
+	) {
+		fail('httpCheck failed');
+	}
+}
+
 function validateReceiptContract(receipt, expectedSourceSha) {
 	if (!isRecord(receipt)) fail('receipt must be an object');
 	const {
@@ -176,6 +189,7 @@ function validateReceiptContract(receipt, expectedSourceSha) {
 		shutdownCheck,
 		sqliteCheck,
 		fileLockCheck,
+		httpCheck,
 		cleanup,
 		manifest,
 	} = receipt;
@@ -187,6 +201,7 @@ function validateReceiptContract(receipt, expectedSourceSha) {
 		shutdownCheck,
 		sqliteCheck,
 		fileLockCheck,
+		httpCheck,
 		cleanup,
 		manifest,
 	];
@@ -198,6 +213,7 @@ function validateReceiptContract(receipt, expectedSourceSha) {
 	validateRuntimeChecks(receipt, version);
 	validateSqliteCheck(sqliteCheck);
 	validateFileLockCheck(fileLockCheck);
+	validateHttpCheck(httpCheck);
 	return { version, tarball };
 }
 

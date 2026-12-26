@@ -11,8 +11,13 @@ import { defineConfig } from '@rsbuild/core';
  * Externalization strategy:
  * - npm dependencies → externalized (resolved from node_modules at runtime)
  * - Node.js builtins → externalized
- * - Local files with dynamic imports → externalized (resolve to rslib output in dist/)
- * - Local files with only static imports → bundled into cli.js
+ * - lib, the HTTP transport and the logger → externalized (resolve to rslib output in dist/). They
+ *   share the request context of src/context/RequestContext.ts: the transport sets the owner and the
+ *   core reads it. A copy inside cli.js would be a second context that the core never sees.
+ * - Other local files → bundled into cli.js, so they must not hold state that dist/lib.js shares
+ *
+ * A local external is matched by the specifier in the source and emitted unchanged, so it must be
+ * imported from a file directly in src/ to resolve next to dist/cli.js.
  */
 export default defineConfig({
 	source: {
@@ -73,10 +78,10 @@ export default defineConfig({
 				/^(@tmcp|tmcp|chalk|valibot|chokidar|yaml|better-sqlite3)/,
 				// Node.js builtins
 				/^node:/,
-				// Local files used via dynamic import() — resolve to rslib output in dist/.
-				// lib.js is both statically and dynamically imported; externalizing it is fine
-				// because dist/lib.js exists from the rslib build.
+				// Local files that share the request context — one copy each, from the rslib build
 				'./lib.js',
+				'./logger/StructuredLogger.js',
+				'./transport/StreamableHttpTransport.js',
 			];
 
 			// Single output file — no code splitting

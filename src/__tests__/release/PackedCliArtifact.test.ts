@@ -57,6 +57,7 @@ if (args[0] !== 'pack' || child.status !== 0) {
 }
 `;
 const cliBody = `#!/usr/bin/env bun
+import { createServer } from 'node:http';
 import { createInterface } from 'node:readline';
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 const config = process.env.TRACELATTICE_CONFIG ? JSON.parse(readFileSync(process.env.TRACELATTICE_CONFIG, 'utf8')) : {};
@@ -87,8 +88,45 @@ function writeSnapshot() {
   writeFileSync(snapshotPath, JSON.stringify({ version: 2, thoughts }));
 }
 if (snapshotPath && existsSync(snapshotPath)) stored.push(...JSON.parse(readFileSync(snapshotPath, 'utf8')).thoughts.flatMap((record) => record.thoughts));
+const initializeResult = { protocolVersion: '2025-03-26', capabilities: {}, serverInfo: { name: 'tracelattice', version: '1.2.3' } };
+const httpSessions = new Map();
+function recordHttpThought(owner, input) {
+  const session = httpSessions.get(input.session_id);
+  if (session && session.owner !== owner) return { code: 'SESSION_ACCESS_DENIED', error: 'Access denied' };
+  if (session?.expired) return { code: 'SESSION_EXPIRED' };
+  const own = [...httpSessions.values()].filter((entry) => owner !== undefined && entry.owner === owner && !entry.expired);
+  if (!session && own.length >= Number(process.env.TRACELATTICE_SESSION_MAX_PER_OWNER ?? 50)) own[0].expired = true;
+  const length = (session && !input.reset_state ? session.length : 0) + 1;
+  httpSessions.set(input.session_id, { owner, length });
+  return { session_id: input.session_id, thought_history_length: length };
+}
+function serveHttp() {
+  const stateful = process.env.TRACELATTICE_STREAMABLE_HTTP_STATEFUL !== 'false';
+  let clients = 0;
+  const server = createServer(async (request, response) => {
+    let body = '';
+    for await (const chunk of request) body += chunk;
+    const message = JSON.parse(body);
+    const headers = { 'content-type': 'application/json' };
+    let result = initializeResult;
+    if (message.method === 'initialize') {
+      if (stateful) headers['mcp-session-id'] = 'client-' + ++clients;
+    } else {
+      const owner = stateful ? request.headers['mcp-session-id'] : undefined;
+      result = { content: [{ type: 'text', text: JSON.stringify(recordHttpThought(owner, message.params.arguments)) }] };
+    }
+    response.writeHead(200, headers).end(JSON.stringify({ jsonrpc: '2.0', id: message.id, result }));
+  });
+  process.on('SIGTERM', () => {
+    server.close(() => process.exit(0));
+    server.closeAllConnections();
+  });
+  server.listen(Number(process.env.TRACELATTICE_STREAMABLE_HTTP_PORT), '127.0.0.1', () => console.error('running on Streamable HTTP transport'));
+}
 if (process.argv.includes('--version')) {
   console.log('tracelattice v1.2.3');
+} else if (process.env.TRACELATTICE_TRANSPORT_TYPE === 'streamable-http') {
+  serveHttp();
 } else {
   const lines = createInterface({ input: process.stdin });
   lines.on('close', () => {
@@ -98,7 +136,7 @@ if (process.argv.includes('--version')) {
     const request = JSON.parse(line);
     if (request.method === 'notifications/initialized') return;
     let result;
-    if (request.method === 'initialize') result = { protocolVersion: '2025-03-26', capabilities: {}, serverInfo: { name: 'tracelattice', version: '1.2.3' } };
+    if (request.method === 'initialize') result = initializeResult;
     else if (request.method === 'tools/list') result = { tools: [{ name: 'sequentialthinking_tools' }] };
     else {
       const input = request.params?.arguments;
@@ -400,6 +438,48 @@ const cases: readonly FixtureCase[] = [
 			writeFile(
 				join(root, 'dist/cli.js'),
 				cliBody.replace(`"', owner pid " + owner.pid + ')'`, `"')"`)
+			),
+	},
+	{
+		label: 'packed CLI letting another HTTP client extend a thought session',
+		code: 'PACKED_HTTP_FAILED: append by another client',
+		mutate: async (root) =>
+			writeFile(join(root, 'dist/cli.js'), cliBody.replace('session.owner !== owner', 'false')),
+	},
+	{
+		label: 'packed CLI letting another HTTP client reset a thought session',
+		code: 'PACKED_HTTP_FAILED: reset by another client',
+		mutate: async (root) =>
+			writeFile(
+				join(root, 'dist/cli.js'),
+				cliBody.replace('session.owner !== owner', 'session.owner !== owner && !input.reset_state')
+			),
+	},
+	{
+		label: 'packed CLI naming the owner of a refused thought session',
+		code: 'PACKED_HTTP_FAILED: refused append names the transport session of the owner',
+		mutate: async (root) =>
+			writeFile(join(root, 'dist/cli.js'), cliBody.replace("'Access denied'", 'session.owner')),
+	},
+	{
+		label: 'packed CLI ignoring the session limit of an HTTP client',
+		code: 'PACKED_HTTP_FAILED: oldest session of a client over its limit',
+		mutate: async (root) =>
+			writeFile(
+				join(root, 'dist/cli.js'),
+				cliBody.replace('own[0].expired = true', 'own[0].expired = false')
+			),
+	},
+	{
+		label: 'packed CLI giving stateless requests an owner each',
+		code: 'PACKED_HTTP_FAILED: second stateless thought',
+		mutate: async (root) =>
+			writeFile(
+				join(root, 'dist/cli.js'),
+				cliBody.replace(
+					"request.headers['mcp-session-id'] : undefined",
+					"request.headers['mcp-session-id'] : {}"
+				)
 			),
 	},
 	{
@@ -843,6 +923,14 @@ describe('packed CLI artifact contract', () => {
 				liveOwnerRejected: true,
 				killedOwnerReclaimed: true,
 				restoredThought: true,
+			});
+			expect(receipt).toHaveProperty('httpCheck', {
+				appendDenied: true,
+				resetDenied: true,
+				ownerHidden: true,
+				ownerHistoryKept: true,
+				perOwnerLimit: true,
+				statelessChain: true,
 			});
 		},
 		120_000

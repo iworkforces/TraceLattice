@@ -56,7 +56,12 @@ export class SessionExpiredError extends SequentialThinkingError {
 	}
 }
 
-/** Error thrown when a session is accessed by a non-owner. */
+/**
+ * Error thrown when a session is accessed by a non-owner.
+ *
+ * The message reaches the refused client, so it names no owner: over HTTP an owner is the
+ * `Mcp-Session-Id` of another client. Both owners stay available as properties.
+ */
 export class SessionAccessDeniedError extends SequentialThinkingError {
 	public readonly sessionId: SessionId;
 	public readonly expectedOwner: string;
@@ -64,7 +69,7 @@ export class SessionAccessDeniedError extends SequentialThinkingError {
 
 	constructor(sessionId: SessionId, expectedOwner: string, actualOwner?: string) {
 		super(
-			`Access denied to session '${sessionId}': owned by '${expectedOwner}', accessed by '${actualOwner ?? 'anonymous'}'`,
+			`Access denied to session '${sessionId}': the owner of this request may not use it`,
 			ERROR_CODES.SESSION_ACCESS_DENIED
 		);
 		this.name = 'SessionAccessDeniedError';

@@ -1,5 +1,7 @@
 import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { access, lstat, mkdir, mkdtemp, readFile, realpath, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -18,6 +20,14 @@ const FILE_LOCK_NAME = '.tracelattice-writer.lock';
 const FILE_SESSION = 'packed-file-lock';
 const FILE_THOUGHT = 'Verify installed File persistence survives SIGKILL';
 const FILE_POLL_INTERVAL_MS = 50;
+const HTTP_FAILED = 'PACKED_HTTP_FAILED';
+const HTTP_READY = 'running on Streamable HTTP transport';
+const HTTP_OWNED_SESSION = 'packed-http-owned';
+const INITIALIZE_PARAMS = {
+	protocolVersion: '2025-03-26',
+	capabilities: {},
+	clientInfo: { name: 'packed-artifact-verifier', version: '1.0.0' },
+};
 
 function runtimeError(code, message) {
 	return new PackedCliError(code, message, STAGE);
@@ -43,9 +53,9 @@ function captureProcess(binaryPath, args, cwd, extraEnv = {}) {
 		cwd,
 		env: {
 			...process.env,
-			...extraEnv,
 			TRACELATTICE_PRETTY_LOG: 'false',
 			TRACELATTICE_TRANSPORT_TYPE: 'stdio',
+			...extraEnv,
 		},
 		stdio: ['pipe', 'pipe', 'pipe'],
 	});
@@ -188,11 +198,7 @@ async function initializeProtocol(client) {
 			jsonrpc: '2.0',
 			id: 'verify-initialize',
 			method: 'initialize',
-			params: {
-				protocolVersion: '2025-03-26',
-				capabilities: {},
-				clientInfo: { name: 'packed-artifact-verifier', version: '1.0.0' },
-			},
+			params: INITIALIZE_PARAMS,
 		}),
 		'verify-initialize'
 	);
@@ -591,10 +597,210 @@ async function verifyFileLockRecovery(artifact) {
 	};
 }
 
+function httpError(message) {
+	return runtimeError(HTTP_FAILED, message);
+}
+
+async function reserveLoopbackPort() {
+	const reservation = createServer().listen(0, '127.0.0.1');
+	await once(reservation, 'listening');
+	const { port } = reservation.address();
+	reservation.close();
+	await once(reservation, 'close');
+	return port;
+}
+
+async function waitForStderr(running, marker) {
+	const found = Promise.withResolvers();
+	const check = () => {
+		if (running.stderr().includes(marker)) found.resolve();
+	};
+	running.child.stderr.on('data', check);
+	running.closed.then(
+		() => found.reject(httpError(`HTTP CLI closed during startup: ${running.stderr().trim()}`)),
+		found.reject
+	);
+	check();
+	try {
+		await deadline(found.promise, OPERATION_TIMEOUT_MS, 'HTTP CLI startup');
+	} finally {
+		running.child.stderr.off('data', check);
+	}
+}
+
+/** Starts the installed CLI over Streamable HTTP on a free loopback port. */
+async function startHttpCli(artifact, extraEnv) {
+	const port = await reserveLoopbackPort();
+	const running = captureProcess(artifact.binaryPath, [], artifact.consumerRoot, {
+		TRACELATTICE_LOG_LEVEL: 'info',
+		TRACELATTICE_TRANSPORT_TYPE: 'streamable-http',
+		TRACELATTICE_STREAMABLE_HTTP_HOST: '127.0.0.1',
+		TRACELATTICE_STREAMABLE_HTTP_PORT: String(port),
+		...extraEnv,
+	});
+	try {
+		await waitForStderr(running, HTTP_READY);
+	} catch (error) {
+		await terminate(running);
+		throw error;
+	}
+	return { running, origin: `http://127.0.0.1:${port}` };
+}
+
+/** Runs `exercise` against its own CLI process, which must then stop cleanly on SIGTERM. */
+async function withHttpCli(artifact, extraEnv, exercise) {
+	const server = await startHttpCli(artifact, extraEnv);
+	try {
+		await exercise(server);
+		const status = await terminate(server.running);
+		if (status.code !== 0) {
+			throw httpError(`HTTP CLI exited ${status.code ?? status.signal} on SIGTERM`);
+		}
+	} finally {
+		await terminate(server.running);
+	}
+}
+
+/** Sends one JSON-RPC request; `transportSession` is the client's Mcp-Session-Id, if it has one. */
+async function postMcp({ server, transportSession }, request) {
+	const response = await fetch(`${server.origin}/mcp`, {
+		method: 'POST',
+		headers: {
+			'content-type': 'application/json',
+			...(transportSession ? { 'mcp-session-id': transportSession } : {}),
+		},
+		body: JSON.stringify({ jsonrpc: '2.0', ...request }),
+		signal: AbortSignal.timeout(OPERATION_TIMEOUT_MS),
+	});
+	return {
+		status: response.status,
+		transportSession: response.headers.get('mcp-session-id'),
+		text: await response.text(),
+	};
+}
+
+/** Opens a transport session, which makes the client an owner of thought sessions. */
+async function openHttpClient(server) {
+	const opened = await postMcp(
+		{ server },
+		{
+			id: 'http-initialize',
+			method: 'initialize',
+			params: INITIALIZE_PARAMS,
+		}
+	);
+	if (opened.status !== 200 || !opened.transportSession) {
+		throw httpError(`initialize opened no transport session: ${opened.status} ${opened.text}`);
+	}
+	return { server, transportSession: opened.transportSession };
+}
+
+/** Sends one thought and returns the tool's JSON payload with the raw response text. */
+async function sendHttpThought(client, input) {
+	const id = `${input.session_id}#${input.thought_number}`;
+	const { text } = await postMcp(client, {
+		id,
+		method: 'tools/call',
+		params: {
+			name: 'sequentialthinking_tools',
+			arguments: {
+				thought: 'Verify the installed CLI over HTTP',
+				total_thoughts: 3,
+				next_thought_needed: true,
+				...input,
+			},
+		},
+	});
+	const result = requireResult(JSON.parse(text), id);
+	return { text, payload: JSON.parse(result.content[0].text) };
+}
+
+function requireHttpPayload(answer, expected, moment) {
+	for (const [key, value] of Object.entries(expected)) {
+		if (answer.payload[key] !== value) {
+			throw httpError(`${moment} answered without ${key} ${value}: ${answer.text}`);
+		}
+	}
+}
+
+async function verifyForeignClientDenied(owner, other) {
+	const session = { session_id: HTTP_OWNED_SESSION };
+	const first = await sendHttpThought(owner, { ...session, thought_number: 1 });
+	requireHttpPayload(first, { thought_history_length: 1 }, 'first thought of the owner');
+	const attempts = [
+		['append', { thought_number: 2 }],
+		['reset', { thought_number: 1, reset_state: true }],
+	];
+	for (const [attempt, input] of attempts) {
+		const denied = await sendHttpThought(other, { ...session, ...input });
+		requireHttpPayload(denied, { code: 'SESSION_ACCESS_DENIED' }, `${attempt} by another client`);
+		if (denied.text.includes(owner.transportSession)) {
+			throw httpError(`refused ${attempt} names the transport session of the owner`);
+		}
+	}
+	const second = await sendHttpThought(owner, { ...session, thought_number: 2 });
+	requireHttpPayload(second, { thought_history_length: 2 }, 'owner after the refused calls');
+}
+
+/** Needs a server that allows one thought session per owner. */
+async function verifyPerOwnerLimit(owner, other) {
+	for (const burst of ['packed-http-burst-1', 'packed-http-burst-2', 'packed-http-burst-3']) {
+		const opened = await sendHttpThought(other, { session_id: burst, thought_number: 1 });
+		requireHttpPayload(opened, { thought_history_length: 1 }, `new session ${burst}`);
+	}
+	const evicted = await sendHttpThought(other, {
+		session_id: 'packed-http-burst-1',
+		thought_number: 2,
+	});
+	requireHttpPayload(
+		evicted,
+		{ code: 'SESSION_EXPIRED' },
+		'oldest session of a client over its limit'
+	);
+	const kept = await sendHttpThought(owner, { session_id: HTTP_OWNED_SESSION, thought_number: 3 });
+	requireHttpPayload(
+		kept,
+		{ thought_history_length: 3 },
+		'owner after the burst of another client'
+	);
+}
+
+async function verifyStatelessChain(server) {
+	const session = { session_id: 'packed-http-stateless' };
+	const first = await sendHttpThought({ server }, { ...session, thought_number: 1 });
+	requireHttpPayload(first, { thought_history_length: 1 }, 'first stateless thought');
+	const second = await sendHttpThought({ server }, { ...session, thought_number: 2 });
+	requireHttpPayload(second, { thought_history_length: 2 }, 'second stateless thought');
+}
+
+async function verifyHttpSessions(artifact) {
+	const stateful = {
+		TRACELATTICE_STREAMABLE_HTTP_STATEFUL: 'true',
+		TRACELATTICE_SESSION_MAX_PER_OWNER: '1',
+	};
+	await withHttpCli(artifact, stateful, async (server) => {
+		const owner = await openHttpClient(server);
+		const other = await openHttpClient(server);
+		await verifyForeignClientDenied(owner, other);
+		await verifyPerOwnerLimit(owner, other);
+	});
+	const stateless = { TRACELATTICE_STREAMABLE_HTTP_STATEFUL: 'false' };
+	await withHttpCli(artifact, stateless, verifyStatelessChain);
+	return {
+		appendDenied: true,
+		resetDenied: true,
+		ownerHidden: true,
+		ownerHistoryKept: true,
+		perOwnerLimit: true,
+		statelessChain: true,
+	};
+}
+
 export async function verifyPackedRuntime(artifact) {
 	const version = await verifyVersion(artifact);
 	const exercised = await exerciseProtocol(artifact);
 	const sqliteCheck = await verifySqliteRoundTrip(artifact);
 	const fileLockCheck = await verifyFileLockRecovery(artifact);
-	return { version, ...exercised, sqliteCheck, fileLockCheck };
+	const httpCheck = await verifyHttpSessions(artifact);
+	return { version, ...exercised, sqliteCheck, fileLockCheck, httpCheck };
 }

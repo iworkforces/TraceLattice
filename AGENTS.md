@@ -91,7 +91,7 @@ Refs = production `.ts` files containing the identifier (tests excluded). LSP is
 
 ## UNIQUE STYLES
 
-- Dual build: rslib unbundled lib then rsbuild overwrites `dist/cli.js`. `cleanDistPath` must stay **false**.
+- Dual build: rslib unbundled lib then rsbuild overwrites `dist/cli.js`. `cleanDistPath` must stay **false**. `lib`, `StructuredLogger` and `StreamableHttpTransport` stay external in `rsbuild.config.ts`, so the CLI has one ALS request context; anything the CLI imports that shares state with `dist/lib.js` belongs in that list. Classes bundled into `dist/cli.js` (for example `errors.ts`) are second copies: compare `code` there, not `instanceof`.
 - Packed runtime is **Bun 1.4.2**; scripts/tests are Node. Shebang writer is only `scripts/postbuild-cli.mjs`.
 - Three “session” words: required thought `session_id`, MCP `Mcp-Session-Id` transport session, and `ConnectionPool` slot. They share `asSessionId` and do not share defaults or reapers. ALS owner is a separate authorization context; on stateful Streamable HTTP that owner string is the `Mcp-Session-Id`. `resetAll()` / `clearAll()` / shutdown are explicit all-session administration, not a fourth session identity.
 - Mixed DI key casing: `HistoryManager` vs `sessionLifecycle`.

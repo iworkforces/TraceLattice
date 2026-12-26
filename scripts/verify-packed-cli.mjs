@@ -71,6 +71,7 @@ function createReceipt(context) {
 		shutdownCheck: runtime.shutdown,
 		sqliteCheck: runtime.sqliteCheck,
 		fileLockCheck: runtime.fileLockCheck,
+		httpCheck: runtime.httpCheck,
 		cleanup: { tempRootsRemoved: true, outputPreserved: preserved },
 	};
 }

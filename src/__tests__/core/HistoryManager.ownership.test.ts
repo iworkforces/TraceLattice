@@ -81,6 +81,8 @@ describe('HistoryManager — session ownership', () => {
 				expect(e.sessionId).toBe('s1');
 				expect(e.expectedOwner).toBe('user-A');
 				expect(e.actualOwner).toBe('user-B');
+				expect(e.message).toContain('s1');
+				expect(e.message).not.toMatch(/user-A|user-B/);
 				expect(e.code).toBe(ERROR_CODES.SESSION_ACCESS_DENIED);
 				expect(isErrorCode(err, ERROR_CODES.SESSION_ACCESS_DENIED)).toBe(true);
 			}
