@@ -4,8 +4,19 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { asBranchId, asEdgeId, asSummaryId, asThoughtId } from '../../contracts/ids.js';
 import type { SqliteDatabase } from '../../persistence/SqliteDriver.js';
+import { numberField } from '../../persistence/SqlitePayload.js';
 import { SqlitePersistence } from '../../persistence/SqlitePersistence.js';
 import { createTestSessionId, createTestThought } from '../helpers/factories.js';
+import {
+	BUN_AVAILABLE,
+	CONCURRENT_TEST_TIMEOUT_MS,
+	concurrentStarts,
+	EVERY_START_SUCCEEDED,
+	runBunSqliteProcess,
+	startTogether,
+} from './SqliteProcessHarness.js';
+import { EXPECTED_HISTORY_READS } from './SqliteSaveScenario.js';
+import { STARTUP_SCENARIOS } from './SqliteStartupScenarios.js';
 
 // Optional native dependency: import('better-sqlite3') probe controls local skipIf.
 const nativeModule = await import('better-sqlite3').catch((error: unknown) => {
@@ -44,7 +55,12 @@ class BunShapedDatabase {
 				}
 				return statement.all(...params);
 			},
+			// better-sqlite3 has no finalize and closes its own statements.
+			finalize: () => undefined,
 		};
+	}
+	get inTransaction(): boolean {
+		return this._database.inTransaction;
 	}
 	close(): void {
 		this._database.close();
@@ -87,10 +103,10 @@ it.skipIf(!SQLITE_AVAILABLE).each([true, false])(
 			version: 2,
 		});
 		expect(sqlLog.filter((sql) => sql.startsWith('PRAGMA '))).toEqual([
+			'PRAGMA busy_timeout = 5000',
 			...(enableWAL ? ['PRAGMA journal_mode = WAL'] : []),
 			'PRAGMA synchronous = NORMAL',
 			'PRAGMA foreign_keys = ON',
-			'PRAGMA busy_timeout = 5000',
 			'PRAGMA cache_size = -64000',
 			'PRAGMA temp_store = MEMORY',
 		]);
@@ -209,3 +225,130 @@ it.skipIf(!SQLITE_AVAILABLE)('fails closed on malformed persisted thoughts', asy
 		code: 'PERSISTENCE_CORRUPTION',
 	});
 });
+
+it.skipIf(!SQLITE_AVAILABLE)('reports a full disk through the Bun adapter', async () => {
+	const dbPath = join(root, 'history.db');
+	backend = await SqlitePersistence.create({ dbPath }, runtime);
+	const thought = createTestThought({ id: 'after-full-disk', session_id: sessionA });
+	const pages = numberField(raw.prepare('PRAGMA page_count').get(), 'page_count', dbPath);
+	raw.pragma(`max_page_count = ${pages + 2}`);
+	sqlLog = [];
+	await expect(
+		backend.saveThoughtForSession(
+			sessionA,
+			createTestThought({ id: 'oversized', session_id: sessionA, thought: 'x'.repeat(100_000) })
+		)
+	).rejects.toMatchObject({ code: 'SQLITE_FULL', message: 'database or disk is full' });
+	expect(sqlLog).not.toContain('ROLLBACK');
+	await backend.saveThoughtForSession(sessionA, thought);
+	expect(await backend.loadHistoryForSession(sessionA)).toEqual([thought]);
+});
+
+// The cases below run the real driver in a Bun process, so they skip where Bun is not installed.
+it.skipIf(!BUN_AVAILABLE)('reports a full disk under real Bun', async () => {
+	const thought = createTestThought({ id: 'after-full-disk', session_id: sessionA });
+	const report = await runBunSqliteProcess('full-database', {
+		dbPath: join(root, 'history.db'),
+		sessionId: sessionA,
+		thought,
+		oversized: createTestThought({
+			id: 'oversized',
+			session_id: sessionA,
+			thought: 'x'.repeat(100_000),
+		}),
+	});
+	expect(report).toEqual({
+		failure: { name: 'SQLiteError', code: 'SQLITE_FULL', message: 'database or disk is full' },
+		inTransaction: false,
+		readFailure: { name: 'Error', message: 'read failed' },
+		history: [thought],
+	});
+});
+
+it.skipIf(!BUN_AVAILABLE)('leaves every saved record in history.db alone after close', async () => {
+	const records = {
+		sessionId: sessionA,
+		history: [createTestThought({ id: 'closed-thought', session_id: sessionA })],
+		branches: [
+			{
+				branchId,
+				thoughts: [
+					createTestThought({ id: 'closed-branch', session_id: sessionA, branch_id: branchId }),
+				],
+			},
+		],
+		edges: [
+			{
+				id: asEdgeId('closed-edge'),
+				from: asThoughtId('closed-thought'),
+				to: asThoughtId('closed-branch'),
+				kind: 'branch',
+				sessionId: sessionA,
+				createdAt: 1,
+			},
+		],
+		summaries: [
+			{
+				id: asSummaryId('closed-summary'),
+				sessionId: sessionA,
+				rootThoughtId: asThoughtId('closed-thought'),
+				coveredIds: [asThoughtId('closed-thought')],
+				coveredRange: [1, 1],
+				topics: ['topic'],
+				aggregateConfidence: 0.7,
+				createdAt: 1,
+			},
+		],
+	};
+	const report = await runBunSqliteProcess('closed-copy', {
+		dbPath: join(root, 'history.db'),
+		copyPath: join(root, 'copy.db'),
+		records,
+	});
+	expect(report).toEqual({
+		copied: { sessions: [records] },
+		healthyAfterClose: false,
+		saveAfterClose: { name: 'Error', message: 'Database has closed' },
+		loadAfterClose: { name: 'Error', message: 'Database has closed' },
+		listAfterClose: { name: 'RangeError', message: 'Cannot use a closed database' },
+		secondClose: 'closed',
+	});
+});
+
+it.skipIf(!BUN_AVAILABLE)('releases its database files on every close', async () => {
+	const cycles = 50;
+	const report = await runBunSqliteProcess('reopen-cycles', {
+		dbPath: join(root, 'history.db'),
+		cycles,
+		sessionId: sessionA,
+		thought: createTestThought({ id: 'cycle', session_id: sessionA }),
+	});
+	expect(report).toEqual({
+		openWhileInUse: Array.from({ length: cycles }, () => true),
+		descriptorsAfterClose: Array.from({ length: cycles }, () => 0),
+	});
+});
+
+it.skipIf(!BUN_AVAILABLE).each(Object.entries(STARTUP_SCENARIOS))(
+	'%s under real Bun',
+	async (scenario, { expected }) => {
+		expect(await runBunSqliteProcess('startup', { scenario, root })).toEqual(expected);
+	}
+);
+
+it.skipIf(!BUN_AVAILABLE)(
+	'brings up 12 Bun processes that start together on a missing path, 20 times with and 20 times without WAL',
+	async () => {
+		expect(await startTogether('bun', root, concurrentStarts(root))).toEqual(EVERY_START_SUCCEEDED);
+	},
+	CONCURRENT_TEST_TIMEOUT_MS
+);
+
+it.skipIf(!BUN_AVAILABLE).each([true, false])(
+	'reads the history again only after a commit of another connection under real Bun with WAL %s',
+	async (enableWAL) => {
+		expect(await runBunSqliteProcess('history-reads', { root, enableWAL })).toEqual(
+			EXPECTED_HISTORY_READS
+		);
+	}
+);

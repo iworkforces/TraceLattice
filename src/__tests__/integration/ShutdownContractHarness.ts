@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Readable, Writable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
+import { HOST_FREE_DIRECTORY, hostFreeEnvironment } from '../helpers/factories.js';
 
 export class ShutdownContractFixtureError extends Error {
 	override readonly name = 'ShutdownContractFixtureError';
@@ -23,6 +24,7 @@ export type RunningProcess = {
 	readonly stdout: () => string;
 	readonly stderr: () => string;
 	waitForStderr(marker: string): Promise<void>;
+	waitForStdout(marker: string): Promise<void>;
 };
 
 export type FixtureMode =
@@ -70,6 +72,37 @@ function hasCapturedStreams(child: ChildProcess): child is CapturedChild {
 	return child.stdin !== null && child.stdout !== null && child.stderr !== null;
 }
 
+/** Resolves once `read()` contains the marker; rejects when the process ends before that. */
+async function waitForText(
+	child: CapturedChild,
+	stream: Readable,
+	read: () => string,
+	marker: string
+): Promise<void> {
+	if (read().includes(marker)) return;
+	await new Promise<void>((resolve, reject) => {
+		const cleanup = (): void => {
+			stream.off('data', onData);
+			child.off('close', onClose);
+		};
+		const onData = (): void => {
+			if (!read().includes(marker)) return;
+			cleanup();
+			resolve();
+		};
+		const onClose = (): void => {
+			cleanup();
+			reject(
+				new ShutdownContractFixtureError(
+					`Process exited before emitting ${JSON.stringify(marker)}: ${read()}`
+				)
+			);
+		};
+		stream.on('data', onData);
+		child.once('close', onClose);
+	});
+}
+
 function captureChild(child: ChildProcess): RunningProcess {
 	if (!hasCapturedStreams(child)) {
 		throw new ShutdownContractFixtureError('Subprocess stdio pipes are unavailable');
@@ -87,30 +120,8 @@ function captureChild(child: ChildProcess): RunningProcess {
 		exited,
 		stdout: () => stdout,
 		stderr: () => stderr,
-		waitForStderr: async (marker) => {
-			if (stderr.includes(marker)) return;
-			await new Promise<void>((resolve, reject) => {
-				const cleanup = (): void => {
-					child.stderr.off('data', onData);
-					child.off('close', onClose);
-				};
-				const onData = (): void => {
-					if (!stderr.includes(marker)) return;
-					cleanup();
-					resolve();
-				};
-				const onClose = (): void => {
-					cleanup();
-					reject(
-						new ShutdownContractFixtureError(
-							`Process exited before emitting ${JSON.stringify(marker)}: ${stderr}`
-						)
-					);
-				};
-				child.stderr.on('data', onData);
-				child.once('close', onClose);
-			});
-		},
+		waitForStderr: (marker) => waitForText(child, child.stderr, () => stderr, marker),
+		waitForStdout: (marker) => waitForText(child, child.stdout, () => stdout, marker),
 	};
 	runningChildren.add(running);
 	void exited.finally(() => runningChildren.delete(running));
@@ -120,11 +131,10 @@ function captureChild(child: ChildProcess): RunningProcess {
 export function spawnCli(environment: NodeJS.ProcessEnv): RunningProcess {
 	return captureChild(
 		spawn(process.execPath, [builtCli], {
-			cwd: repositoryRoot,
+			cwd: HOST_FREE_DIRECTORY,
 			env: {
-				...process.env,
+				...hostFreeEnvironment(),
 				TRACELATTICE_PRETTY_LOG: 'false',
-				TRACELATTICE_SHUTDOWN_DEADLINE_MS: undefined,
 				...environment,
 			},
 			stdio: ['pipe', 'pipe', 'pipe'] as const,
@@ -132,10 +142,38 @@ export function spawnCli(environment: NodeJS.ProcessEnv): RunningProcess {
 	);
 }
 
+/** Calls the thinking tool of a stdio CLI. */
+export function writeThought(
+	running: RunningProcess,
+	id: string,
+	thought: Readonly<Record<string, unknown>>
+): void {
+	const request = {
+		jsonrpc: '2.0',
+		id,
+		method: 'tools/call',
+		params: {
+			name: 'sequentialthinking_tools',
+			arguments: { next_thought_needed: false, ...thought },
+		},
+	};
+	running.child.stdin.write(`${JSON.stringify(request)}\n`);
+}
+
+/** Calls the thinking tool of a stdio CLI and waits for the answer with this id. */
+export async function sendThought(
+	running: RunningProcess,
+	id: string,
+	thought: Readonly<Record<string, unknown>>
+): Promise<void> {
+	writeThought(running, id, thought);
+	await withDeadline(running.waitForStdout(`"id":"${id}"`), 20_000, `answer to ${id}`);
+}
+
 export function spawnFixture(mode: FixtureMode): RunningFixture {
 	const child = spawn(process.execPath, ['--unhandled-rejections=strict', fixtureScript, mode], {
 		cwd: repositoryRoot,
-		env: { ...process.env, TRACELATTICE_PRETTY_LOG: 'false' },
+		env: { ...hostFreeEnvironment(), TRACELATTICE_PRETTY_LOG: 'false' },
 		stdio: ['pipe', 'pipe', 'pipe', 'ipc'] as const,
 	});
 	const running = captureChild(child);

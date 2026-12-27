@@ -9,6 +9,27 @@
  */
 
 import { getRequestId } from '../context/RequestContext.js';
+import { LogLineWriter } from './LogLineWriter.js';
+import { toLogValue } from './LogValue.js';
+
+/** Most bytes of log lines the process keeps for a stderr that is not read; later lines are dropped. */
+const MAX_PENDING_LOG_BYTES = 1024 * 1024;
+
+/** One for the process, because every logger shares stderr: the order of lines and the limit. */
+let stderrLines: LogLineWriter | null = null;
+
+function stderrLineWriter(): LogLineWriter {
+	stderrLines ??= new LogLineWriter(process.stderr, MAX_PENDING_LOG_BYTES);
+	return stderrLines;
+}
+
+/**
+ * Waits until stderr took every line logged so far, and for `timeoutMs` at most when nobody reads it.
+ * `process.exit()` does not wait for lines the reader has not taken, so call this before it.
+ */
+export function flushLogs(timeoutMs: number): Promise<void> {
+	return stderrLineWriter().flush(timeoutMs);
+}
 
 /**
  * Log level severity ordering.
@@ -151,6 +172,12 @@ export interface LoggerOptions {
  *
  * Only messages at or above the configured level will be output.
  *
+ * Errors anywhere in the metadata are written with their name, message, code, cause and inner
+ * errors, and with their stack when the logger's level is `debug`. Metadata never makes a call throw.
+ *
+ * A call never waits for the reader of stderr. While stderr is not read, the process keeps a bounded
+ * number of bytes and drops later lines; one line then tells how many were dropped.
+ *
  * **Output Formats:**
  * - Pretty (default): `[timestamp] [LEVEL] [context] message {meta}`
  * - JSON: `{"level":"info","message":"...","timestamp":"...","context":"...","meta":{...}}`
@@ -233,18 +260,28 @@ export class StructuredLogger {
 	}
 
 	/**
-	 * Formats a log entry for output.
+	 * Formats a log entry for output. Never throws: if the metadata cannot be written, the line
+	 * goes out without it.
 	 * @param entry - The log entry to format
 	 * @returns Formatted string representation
 	 * @private
 	 */
 	private format(entry: LogEntry): string {
+		try {
+			return this.render(entry);
+		} catch {
+			return this.render({ ...entry, meta: undefined });
+		}
+	}
+
+	private render(entry: LogEntry): string {
+		const includeStacks = this._level === 'debug';
 		if (this._pretty) {
-			const metaStr = entry.meta ? ` ${JSON.stringify(entry.meta)}` : '';
+			const metaStr = entry.meta ? ` ${JSON.stringify(toLogValue(entry.meta, includeStacks))}` : '';
 			const requestIdStr = entry.requestId ? ` [${entry.requestId}]` : '';
 			return `[${entry.timestamp}] [${entry.level.toUpperCase()}]${entry.context ? ` [${entry.context}]` : ''}${requestIdStr} ${entry.message}${metaStr}`;
 		}
-		return JSON.stringify(entry);
+		return JSON.stringify(toLogValue(entry, includeStacks));
 	}
 
 	/**
@@ -258,20 +295,28 @@ export class StructuredLogger {
 		if (!this.shouldLog(level)) return;
 
 		const requestId = getRequestId();
-
-		const entry: LogEntry = {
+		const line = this.format({
 			level,
 			message,
 			timestamp: new Date().toISOString(),
 			context: this._context,
 			meta,
 			...(requestId ? { requestId } : {}),
-		};
-
-		const formatted = this.format(entry);
+		});
 
 		// Write to stderr for MCP server compatibility
-		console.error(formatted);
+		stderrLineWriter().write(line, (dropped) => this.dropReport(dropped));
+	}
+
+	/** Formats the line that marks a gap; it passes this logger's own level filter. */
+	private dropReport(dropped: number): string {
+		return this.format({
+			level: this._level === 'error' ? 'error' : 'warn',
+			message: 'Log lines were dropped because they did not fit in the stderr buffer',
+			timestamp: new Date().toISOString(),
+			context: this._context,
+			meta: { dropped },
+		});
 	}
 
 	/**

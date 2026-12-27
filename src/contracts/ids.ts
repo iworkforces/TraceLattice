@@ -9,7 +9,7 @@
  * @module contracts/ids
  */
 
-import { generateUlid, MAX_SESSION_ID_LENGTH, SESSION_ID_PATTERN } from '../core/ids.js';
+import { generateUlid } from '../core/ids.js';
 import { ValidationError } from '../errors.js';
 
 declare const __brand: unique symbol;
@@ -39,6 +39,21 @@ export type BranchId = Brand<string, 'BranchId'>;
 
 /** Branded summary identifier. */
 export type SummaryId = Brand<string, 'SummaryId'>;
+
+/**
+ * Valid session ID pattern: alphanumeric, hyphens, underscores.
+ *
+ * Length is enforced separately via {@link MAX_SESSION_ID_LENGTH}.
+ * Same character set as branch IDs.
+ */
+export const SESSION_ID_PATTERN = /^[a-zA-Z0-9_-]+$/;
+
+/**
+ * Maximum session ID length (in characters).
+ *
+ * Allows compound identifiers (e.g. `user-123_task-abc`).
+ */
+export const MAX_SESSION_ID_LENGTH = 100;
 
 /**
  * Validate and brand a string as a {@link SessionId}.

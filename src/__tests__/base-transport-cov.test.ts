@@ -353,3 +353,159 @@ describe('BaseTransport coverage: validateHostHeader with empty allowedHosts', (
 		transport2.stop();
 	});
 });
+
+describe('BaseTransport rate limit table', () => {
+	const TABLE_LIMIT = 10_000;
+	const KEY_LIMIT = 64;
+	const WINDOW_MS = 60_000;
+	let transport: TableTransport;
+
+	class TableTransport extends TestableTransport {
+		/** Keys of every map the transport keeps; all of them belong to the rate limiter. */
+		get storedKeys(): unknown[] {
+			const tables = Object.values(this).filter((value) => value instanceof Map);
+			return tables.flatMap((table) => [...table.keys()]);
+		}
+		get cleanupInterval(): NodeJS.Timeout | null {
+			return this._rateLimitCleanupIntervalId;
+		}
+	}
+
+	function createTable(maxRequestsPerMinute: number): TableTransport {
+		useFakeTimers();
+		transport = new TableTransport({ maxRequestsPerMinute });
+		return transport;
+	}
+
+	function sendFrom(clients: number, prefix: string, requests = 1): void {
+		for (let client = 0; client < clients; client++) {
+			for (let sent = 0; sent < requests; sent++) transport.checkRateLimit(`${prefix}-${client}`);
+		}
+	}
+
+	afterEach(async () => {
+		await transport.stop();
+		useRealTimers();
+	});
+
+	it('keeps a client over its limit blocked however many other clients arrive', () => {
+		createTable(2);
+		expect(transport.checkRateLimit('abuser')).toBe(false);
+		expect(transport.checkRateLimit('abuser')).toBe(false);
+		expect(transport.checkRateLimit('abuser')).toBe(true);
+
+		sendFrom(3 * TABLE_LIMIT, 'other');
+
+		expect(transport.checkRateLimit('abuser')).toBe(true);
+		expect(transport.storedKeys).toHaveLength(TABLE_LIMIT);
+	});
+
+	it('admits a new client to a full table and forgets the client with the oldest window', () => {
+		createTable(3);
+		sendFrom(TABLE_LIMIT, 'client');
+		expect(transport.storedKeys).toHaveLength(TABLE_LIMIT);
+
+		expect(transport.checkRateLimit('new')).toBe(false);
+
+		expect(transport.storedKeys).toHaveLength(TABLE_LIMIT);
+		expect(transport.storedKeys).toContain('new');
+		expect(transport.storedKeys).not.toContain('client-0');
+		expect(transport.storedKeys).toContain('client-1');
+		// The new client is counted like every other one.
+		expect(transport.checkRateLimit('new')).toBe(false);
+		expect(transport.checkRateLimit('new')).toBe(false);
+		expect(transport.checkRateLimit('new')).toBe(true);
+	});
+
+	it('refuses a new client while every entry belongs to a client over its limit', () => {
+		createTable(1);
+		sendFrom(TABLE_LIMIT, 'blocked');
+
+		expect(transport.checkRateLimit('new')).toBe(true);
+		expect(transport.checkRateLimit('blocked-0')).toBe(true);
+		expect(transport.storedKeys).toHaveLength(TABLE_LIMIT);
+
+		advanceTime(WINDOW_MS);
+		expect(transport.checkRateLimit('new')).toBe(false);
+	});
+
+	it('keeps making room after the table was full of blocked clients', () => {
+		createTable(2);
+		sendFrom(TABLE_LIMIT, 'blocked', 2);
+		expect(transport.checkRateLimit('new')).toBe(true);
+		advanceTime(WINDOW_MS);
+
+		sendFrom(TABLE_LIMIT + 5, 'client');
+
+		expect(transport.storedKeys).toHaveLength(TABLE_LIMIT);
+		expect(transport.storedKeys).not.toContain('client-4');
+		expect(transport.storedKeys).toContain('client-5');
+	});
+
+	it('counts long values that differ only after the length limit as one client', () => {
+		createTable(2);
+		const start = 'x'.repeat(KEY_LIMIT);
+
+		expect(transport.checkRateLimit(`${start}-tail-1`)).toBe(false);
+		expect(transport.checkRateLimit(`${start}-${'y'.repeat(8_000)}`)).toBe(false);
+		expect(transport.checkRateLimit(`${start}-tail-3`)).toBe(true);
+
+		expect(transport.storedKeys).toEqual([start]);
+	});
+
+	it('keeps the longest real address apart from its neighbour', () => {
+		createTable(1);
+		const mapped = '0000:0000:0000:0000:0000:ffff:255.255.255.25';
+
+		expect(transport.checkRateLimit(`${mapped}4`)).toBe(false);
+		expect(transport.checkRateLimit(`${mapped}5`)).toBe(false);
+		expect(transport.checkRateLimit(`${mapped}4`)).toBe(true);
+	});
+
+	it('ends a window exactly at its reset time, for a blocked and for a counted client', () => {
+		createTable(2);
+		transport.checkRateLimit('blocked');
+		transport.checkRateLimit('blocked');
+		transport.checkRateLimit('counted');
+		// The cleanup interval must not be what ends the window.
+		transport.stop();
+
+		advanceTime(WINDOW_MS - 1);
+		expect(transport.checkRateLimit('blocked')).toBe(true);
+		expect(transport.checkRateLimit('counted')).toBe(false);
+
+		advanceTime(1);
+		for (const client of ['blocked', 'counted']) {
+			expect(transport.checkRateLimit(client)).toBe(false);
+			expect(transport.checkRateLimit(client)).toBe(false);
+			expect(transport.checkRateLimit(client)).toBe(true);
+		}
+
+		advanceTime(WINDOW_MS - 1);
+		expect(transport.checkRateLimit('counted')).toBe(true);
+		advanceTime(1);
+		expect(transport.checkRateLimit('counted')).toBe(false);
+	});
+
+	it('drops expired entries of silent clients within one cleanup interval', () => {
+		createTable(2);
+		advanceTime(WINDOW_MS / 2);
+		sendFrom(5, 'counted');
+		sendFrom(5, 'blocked', 2);
+
+		advanceTime(WINDOW_MS / 2);
+		expect(transport.storedKeys).toHaveLength(10);
+		advanceTime(WINDOW_MS);
+
+		expect(transport.storedKeys).toEqual([]);
+	});
+
+	it('does not hold the process open with its cleanup interval, which stop() clears', async () => {
+		transport = new TableTransport();
+		expect(transport.cleanupInterval?.hasRef()).toBe(false);
+
+		await transport.stop();
+
+		expect(transport.cleanupInterval).toBeNull();
+	});
+});

@@ -9,20 +9,20 @@ Cross-module type hub. No barrel. Import the specific file.
 
 ## FILES
 
-| File                    | Exports                                                                                                                                                       |
-| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `interfaces.ts`         | `IMetrics`, `IDiscoveryCache`, `IEdgeStore` (+ `pruneSession`/`clearAll`), `IGraphViewStore`, `IOutcomeRecorder`, `IToolRegistry`, `ISessionLock` (`withLock`/`isActive`/`size`) |
-| `strategy.ts`           | `IReasoningStrategy.decide` (not `decideNext`), `shouldBranch`, `shouldTerminate`                                                                             |
-| `summary.ts`            | `ISummaryStore` (`add`/`get`/`forSession`/`forBranch`/`clearSession`/`clearAll`/`size`). `Summary` value stays in `core/compression/Summary.ts`                  |
-| `calibrator.ts`         | `ICalibrator`, metrics/result types                                                                                                                           |
-| `suspension.ts`         | `ISuspensionStore` (`suspend`/`resume`→null/`compareAndAdmit`/`peek`/`expireOlderThan`)                                                                       |
-| `ids.ts`                | branded IDs. Only `asSessionId()` validates, including rejection of retired `__global__`. `asBranchId()` does **not**.                                        |
-| `reasoning-types.ts`    | `ThoughtType` (11), `PatternName` (8)                                                                                                                         |
-| `features.ts`           | `FeatureFlags`, `DEFAULT_FLAGS`. **No `hasFeature()`**.                                                                                                       |
-| `transport.ts`          | `ITransport`                                                                                                                                                  |
-| `PersistenceBackend.ts` | Session-scoped persistence contract + config                                                                                                                  |
-| `persistence-work.ts`   | Queue jobs (`thought`, `backtrack`, coalesced branch/edge/summary snapshots) and tokens                                                                       |
-| `persistence-backlog.ts` | `PersistenceBacklogView` + `PersistenceBacklogSource` (`HistoryManager.getPersistenceBacklogView()`): quarantine and unflushed-work counts for `HealthChecker`                |
+| File                     | Exports                                                                                                                                                                          |
+| ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `interfaces.ts`          | `IMetrics`, `IDiscoveryCache`, `IEdgeStore` (+ `pruneSession`/`clearAll`), `IGraphViewStore`, `IOutcomeRecorder`, `IToolRegistry`, `ISessionLock` (`withLock`/`isActive`/`size`) |
+| `strategy.ts`            | `IReasoningStrategy.decide` (not `decideNext`), `shouldBranch`, `shouldTerminate`                                                                                                |
+| `summary.ts`             | `ISummaryStore` (`add`/`get`/`forSession`/`forBranch`/`clearSession`/`clearAll`/`size`). `Summary` value stays in `core/compression/Summary.ts`                                  |
+| `calibrator.ts`          | `ICalibrator`, metrics/result types                                                                                                                                              |
+| `suspension.ts`          | `ISuspensionStore` (`suspend`/optional `assertCanSuspend`/`resume`→null/`compareAndAdmit`/`peek`/`expireOlderThan`)                                                              |
+| `ids.ts`                 | branded IDs. Only `asSessionId()` validates, including rejection of retired `__global__`. `asBranchId()` does **not**.                                                           |
+| `reasoning-types.ts`     | `ThoughtType` (11), `PatternName` (8)                                                                                                                                            |
+| `features.ts`            | `FeatureFlags`, `DEFAULT_FLAGS`. **No `hasFeature()`**.                                                                                                                          |
+| `transport.ts`           | `ITransport`                                                                                                                                                                     |
+| `PersistenceBackend.ts`  | Session-scoped persistence contract + config                                                                                                                                     |
+| `persistence-work.ts`    | Queue jobs (`thought`, `backtrack`, coalesced branch/edge/summary snapshots) and tokens                                                                                          |
+| `persistence-backlog.ts` | `PersistenceBacklogView` + `PersistenceBacklogSource` (`HistoryManager.getPersistenceBacklogView()`): quarantine and unflushed-work counts for `HealthChecker`                   |
 
 ## RULES
 

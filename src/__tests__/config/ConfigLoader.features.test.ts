@@ -12,32 +12,21 @@ import { readFileSync, existsSync } from 'node:fs';
 import { ConfigLoader } from '../../config/ConfigLoader.js';
 import { ConfigurationError } from '../../errors.js';
 import { ServerConfig } from '../../ServerConfig.js';
+import { hideHostSettings } from '../helpers/factories.js';
 
 const mockReadFileSync = readFileSync as unknown as ReturnType<typeof vi.fn>;
 const mockExistsSync = existsSync as unknown as ReturnType<typeof vi.fn>;
-
-const FEATURE_ENV_VARS = [
-	'TRACELATTICE_FEATURES_DAG_EDGES',
-	'TRACELATTICE_FEATURES_REASONING_STRATEGY',
-	'TRACELATTICE_FEATURES_CALIBRATION',
-	'TRACELATTICE_FEATURES_COMPRESSION',
-	'TRACELATTICE_FEATURES_TOOL_INTERLEAVE',
-	'TRACELATTICE_FEATURES_NEW_THOUGHT_TYPES',
-	'TRACELATTICE_FEATURES_OUTCOME_RECORDING',
-	'TRACELATTICE_TOOL_INTERLEAVE_TTL_MS',
-	'TRACELATTICE_TOOL_INTERLEAVE_SWEEP_MS',
-];
 
 describe('ConfigLoader feature flags', () => {
 	beforeEach(() => {
 		vi.clearAllMocks();
 		mockExistsSync.mockReturnValue(false);
 		mockReadFileSync.mockImplementation(() => '');
-		for (const v of FEATURE_ENV_VARS) delete process.env[v];
 	});
 
+	beforeEach(() => hideHostSettings());
+
 	afterEach(() => {
-		for (const v of FEATURE_ENV_VARS) delete process.env[v];
 		vi.restoreAllMocks();
 	});
 
@@ -228,6 +217,29 @@ describe('ConfigLoader feature flags', () => {
 		expect(config.features.reasoningStrategy).toBe('tot');
 		expect(config.features.outcomeRecording).toBe(true);
 		expect(config.features.calibration).toBe(true); // default (now ON)
+	});
+
+	it.each([
+		['a quoted boolean', "features:\n  calibration: 'false'", 'features.calibration'],
+		['a number', 'features:\n  compression: 0', 'features.compression'],
+		['a quoted persistence switch', 'persistence:\n  enabled: "false"', 'persistence.enabled'],
+	])('refuses %s from a YAML file', (_kind, yaml, setting) => {
+		mockExistsSync.mockImplementation((p: string) => p === '/x/config.yaml');
+		mockReadFileSync.mockReturnValue(yaml);
+		const loader = new ConfigLoader('/x/config.yaml');
+		const options = loader.toServerConfigOptions(loader.load()!);
+
+		expect(() => new ServerConfig(options)).toThrow(ConfigurationError);
+		expect(() => new ServerConfig(options)).toThrow(`${setting} must be true or false`);
+	});
+
+	it('keeps the defaults for flags a file leaves out or leaves empty', () => {
+		mockExistsSync.mockImplementation((p: string) => p === '/x/config.yaml');
+		mockReadFileSync.mockReturnValue('features:\n  calibration: false\n  compression:');
+		const loader = new ConfigLoader('/x/config.yaml');
+		const { features } = new ServerConfig(loader.toServerConfigOptions(loader.load()!));
+
+		expect(features).toMatchObject({ calibration: false, compression: true, dagEdges: true });
 	});
 
 	it('toJSON includes the features field', () => {

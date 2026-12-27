@@ -12,10 +12,10 @@ import { ThoughtFormatter } from '../core/ThoughtFormatter.js';
 import { SessionLock } from '../core/SessionLock.js';
 import { SequentialStrategy } from '../core/reasoning/strategies/SequentialStrategy.js';
 import { StructuredLogger } from '../logger/StructuredLogger.js';
-import type { Logger } from '../logger/StructuredLogger.js';
+import type { Logger, LogLevel } from '../logger/StructuredLogger.js';
 import { MockHistoryManager } from './helpers/factories.js';
 import type { ThoughtData } from '../core/thought.js';
-import { asSessionId } from '../contracts/ids.js';
+import { asSessionId, asThoughtId } from '../contracts/ids.js';
 import type { HistorySessionSnapshot, IHistoryManager } from '../core/IHistoryManager.js';
 import type { ThoughtEvaluator } from '../core/ThoughtEvaluator.js';
 import {
@@ -31,8 +31,10 @@ import { OutcomeRecorder } from '../core/reasoning/OutcomeRecorder.js';
 import { InMemorySuspensionStore } from '../core/tools/InMemorySuspensionStore.js';
 import { DEFAULT_FLAGS } from '../contracts/features.js';
 import { PersistenceDrainError } from '../core/PersistenceBufferErrors.js';
+import { MemoryPersistence } from '../persistence/MemoryPersistence.js';
 import { StallingPersistence } from './helpers/StallingPersistence.js';
-import { useFakeTimers, useRealTimers } from './helpers/timers.js';
+import { captureLogLines } from './helpers/stderrLines.js';
+import { eventLoopTurns, useFakeTimers, useRealTimers } from './helpers/timers.js';
 
 describe('ThoughtProcessor', () => {
 	let processor: ThoughtProcessor;
@@ -635,6 +637,56 @@ describe('ThoughtProcessor', () => {
 			});
 			const parsed = JSON.parse(result.content[0]!.text);
 			expect(parsed.available_skills).toBeUndefined();
+		});
+
+		it('shows both lists in every response but keeps them only where the client sent them', async () => {
+			// Given
+			const history = new HistoryManager();
+			const subject = new ThoughtProcessor(history, new ThoughtFormatter(), createEvaluator());
+			const sessionId = asSessionId('listed-once');
+			const send = async (thoughtNumber: number, fields: Partial<ThoughtData> = {}) => {
+				const result = await subject.process({
+					thought: `Thought ${thoughtNumber}`,
+					thought_number: thoughtNumber,
+					total_thoughts: 40,
+					next_thought_needed: true,
+					session_id: sessionId,
+					...fields,
+				});
+				const { available_mcp_tools, available_skills } = JSON.parse(
+					result.content[0]!.text
+				) as ThoughtData;
+				return { available_mcp_tools, available_skills };
+			};
+			const sent = new Map<number, Partial<ThoughtData>>([
+				[1, { available_mcp_tools: ['Read', 'Grep'], available_skills: ['commit'] }],
+				[10, { available_mcp_tools: ['Bash'] }],
+				[20, { available_skills: [] }],
+			]);
+			const expected: Partial<ThoughtData> = {};
+
+			// When / Then
+			for (let thoughtNumber = 1; thoughtNumber <= 40; thoughtNumber++) {
+				const fields = sent.get(thoughtNumber) ?? {};
+				Object.assign(expected, fields);
+				expect(await send(thoughtNumber, fields)).toEqual(expected);
+			}
+			const carriers = history
+				.getHistory(sessionId)
+				.filter((thought) => thought.available_mcp_tools ?? thought.available_skills)
+				.map(({ thought_number, available_mcp_tools, available_skills }) => [
+					thought_number,
+					{
+						...(available_mcp_tools && { available_mcp_tools }),
+						...(available_skills && { available_skills }),
+					},
+				]);
+			expect(carriers).toEqual([...sent]);
+
+			// When: the replacement of a reset session has no lists to inherit.
+			const replaced = await send(1, { reset_state: true } as Partial<ThoughtData>);
+			expect(replaced).toEqual({});
+			await history.shutdown();
 		});
 	});
 
@@ -1391,6 +1443,160 @@ describe('ThoughtProcessor', () => {
 			expect(parsed.warnings[0]).toContain('200');
 			expect(result.isError).toBeUndefined();
 		});
+
+		describe('long lists of unresolved references', () => {
+			const SESSION = asSessionId('long-lists');
+			const FIRST_TEN = '101, 102, 103, 104, 105, 106, 107, 108, 109, 110';
+			const unknown = (count: number): number[] =>
+				Array.from({ length: count }, (_, index) => 101 + index);
+			const branchNames = (prefix: string, count: number): BranchId[] =>
+				Array.from({ length: count }, (_, index) =>
+					asBranchId(`${prefix}-${index}-`.padEnd(50, 'x'))
+				);
+			let history: HistoryManager;
+			let subject: ThoughtProcessor;
+			let logged: { message: string; meta: unknown }[];
+
+			beforeEach(async () => {
+				logged = [];
+				vi.spyOn(logger, 'warn').mockImplementation((message, meta) => {
+					logged.push({ message, meta });
+				});
+				history = new HistoryManager();
+				subject = new ThoughtProcessor(history, formatter, createEvaluator(), logger);
+				await send({ id: asThoughtId('first') });
+			});
+
+			async function send(fields: Record<string, unknown>) {
+				const result = await subject.process({
+					thought: 'Combine the steps',
+					thought_number: 1,
+					total_thoughts: 5,
+					next_thought_needed: false,
+					session_id: SESSION,
+					...fields,
+				});
+				const { text } = result.content[0]!;
+				return { text, body: JSON.parse(text) as { warnings?: string[]; error?: string } };
+			}
+
+			it.each(['synthesis_sources', 'merge_from_thoughts'])(
+				'names ten dropped %s and gives the total of more',
+				async (field) => {
+					const note = `Filtered dangling ${field}`;
+
+					// When
+					const ten = await send({ thought_number: 2, [field]: unknown(10) });
+					const eleven = await send({ thought_number: 3, [field]: unknown(11) });
+					const many = await send({ thought_number: 4, [field]: unknown(100_000) });
+
+					// Then
+					expect(ten.body.warnings).toEqual([`${note}: [${FIRST_TEN}] (history has 1 thoughts)`]);
+					expect(eleven.body.warnings).toEqual([
+						`${note}: [${FIRST_TEN}, ... (11 in total)] (history has 2 thoughts)`,
+					]);
+					expect(many.body.warnings).toEqual([
+						`${note}: [${FIRST_TEN}, ... (100000 in total)] (history has 3 thoughts)`,
+					]);
+					expect(many.text.length).toBeLessThan(eleven.text.length + 100);
+					const [first, second, third] = [10, 11, 100_000].map((total, index) => ({
+						message: note,
+						meta: {
+							original: total === 10 ? unknown(10) : { first: unknown(10), total },
+							filtered: [],
+							historyLength: index + 1,
+						},
+					}));
+					expect(logged).toEqual([first, second, third]);
+				}
+			);
+
+			it('keeps exactly the references that resolve, in the order they were sent', async () => {
+				// Given: 1 and 2 are unique, 3 is ambiguous, everything from 101 on is unknown.
+				await send({ thought_number: 2 });
+				await send({ id: asThoughtId('third-a'), thought_number: 3 });
+				await send({ id: asThoughtId('third-b'), thought_number: 3 });
+				const sources = unknown(3_000).flatMap((number) => [number, 2, 3, 1]);
+
+				// When
+				const { body } = await send({
+					id: asThoughtId('combined'),
+					thought_number: 5,
+					thought_type: 'synthesis',
+					synthesis_sources: sources,
+				});
+
+				// Then
+				const kept = sources.filter((number) => number < 3);
+				expect(history.getHistory(SESSION).at(-1)?.synthesis_sources).toEqual(kept);
+				expect(body.warnings).toEqual([
+					`Filtered dangling synthesis_sources: [${FIRST_TEN}, ... (3000 in total)] (history has 4 thoughts)`,
+					'Filtered ambiguous synthesis_sources: [3, 3, 3, 3, 3, 3, 3, 3, 3, 3, ... (3000 in total)] (history has 4 thoughts)',
+				]);
+				const bounded = { first: kept.slice(0, 10), total: 6_000 };
+				expect(logged.map(({ meta }) => meta)).toEqual(
+					Array(2).fill({
+						original: { first: sources.slice(0, 10), total: 12_000 },
+						filtered: bounded,
+						historyLength: 4,
+					})
+				);
+			});
+
+			it('names ten unknown branches and gives the total of more', async () => {
+				// Given
+				const live = branchNames('live', 12);
+				for (const branchId of live) history.registerBranch(SESSION, branchId);
+				const missing = branchNames('missing', 5_000);
+				const firstTen = missing.slice(0, 10);
+
+				// When
+				const ten = await send({ thought_number: 2, merge_branch_ids: firstTen });
+				const many = await send({
+					id: asThoughtId('merged'),
+					thought_number: 3,
+					merge_branch_ids: [...missing, ...live],
+				});
+
+				// Then
+				expect(ten.body.warnings).toEqual([
+					`Filtered dangling merge_branch_ids: [${firstTen.join(', ')}]`,
+				]);
+				expect(many.body.warnings).toEqual([
+					`Filtered dangling merge_branch_ids: [${firstTen.join(', ')}, ... (5000 in total)]`,
+				]);
+				expect(history.getHistory(SESSION).at(-1)?.merge_branch_ids).toEqual(live);
+				const existingBranches = { first: live.slice(0, 10), total: 12 };
+				expect(logged.map(({ meta }) => meta)).toEqual([
+					{ original: firstTen, filtered: [], existingBranches },
+					{
+						original: { first: firstTen, total: 5_012 },
+						filtered: { first: live.slice(0, 10), total: 12 },
+						existingBranches,
+					},
+				]);
+			});
+
+			it.each([{ register_branch_id: 'future' }, { reset_state: true }])(
+				'refuses unknown branches with a short message for %o',
+				async (strict) => {
+					const missing = branchNames('missing', 5_000);
+					const firstTen = missing.slice(0, 10).join(', ');
+
+					const ten = await send({ ...strict, merge_branch_ids: missing.slice(0, 10) });
+					const many = await send({ ...strict, merge_branch_ids: missing });
+
+					expect(ten.body).toMatchObject({ code: 'VALIDATION_ERROR', status: 'failed' });
+					expect(ten.body.error).toMatch(new RegExp(`missing branches \\[${firstTen}\\]$`));
+					expect(many.body).toMatchObject({ code: 'VALIDATION_ERROR', status: 'failed' });
+					expect(many.body.error).toBe(
+						ten.body.error?.replace(firstTen, `${firstTen}, ... (5000 in total)`)
+					);
+					expect(history.getHistory(SESSION).map(({ id }) => id)).toEqual(['first']);
+					expect(history.getBranchIds(SESSION)).toEqual([]);
+				}
+			);
+		});
 	});
 
 	describe('thought_number > total_thoughts auto-adjust warning', () => {
@@ -1676,6 +1882,7 @@ describe('ThoughtProcessor', () => {
 			const mockHM = new MockHistoryManager();
 			const resetSpy = vi.spyOn(mockHM, 'resetSessionWithinExclusive');
 			const registrationSpy = vi.spyOn(mockHM, 'registerBranch');
+			const admissionSpy = vi.spyOn(mockHM, 'addThought');
 			const proc = new ThoughtProcessor(mockHM, formatter, createEvaluator(), logger);
 			const malformed = {
 				thought: 'must not reset',
@@ -1699,10 +1906,11 @@ describe('ThoughtProcessor', () => {
 			expect(invalidResult).toMatchObject({ isError: true });
 			expect(resetSpy).not.toHaveBeenCalled();
 			expect(registrationSpy).not.toHaveBeenCalled();
+			expect(admissionSpy).not.toHaveBeenCalled();
 			expect(mockHM.getHistoryLength(asSessionId('valid-session'))).toBe(0);
 		});
 
-		it('awaits reset then registers the branch before admitting the replacement', async () => {
+		it('awaits reset then admits the replacement together with its branch', async () => {
 			const events: string[] = [];
 			const mockHM = new MockHistoryManager();
 			vi.spyOn(mockHM, 'resetSessionWithinExclusive').mockImplementation(async (sessionId) => {
@@ -1711,8 +1919,10 @@ describe('ThoughtProcessor', () => {
 			vi.spyOn(mockHM, 'registerBranch').mockImplementation((sessionId, branchId) => {
 				events.push(`register:${sessionId}:${branchId}`);
 			});
-			vi.spyOn(mockHM, 'addThought').mockImplementation((thought) => {
-				events.push(`add:${thought.session_id}:${thought.thought}`);
+			vi.spyOn(mockHM, 'addThought').mockImplementation((thought, context) => {
+				events.push(
+					`add:${thought.session_id}:${thought.thought}:with:${context?.registerBranchId}`
+				);
 			});
 			const proc = new ThoughtProcessor(mockHM, formatter, createEvaluator(), logger);
 
@@ -1726,11 +1936,7 @@ describe('ThoughtProcessor', () => {
 				register_branch_id: 'future',
 			} as unknown as ThoughtData);
 
-			expect(events).toEqual([
-				'reset:ordered',
-				'register:ordered:future',
-				'add:ordered:replacement',
-			]);
+			expect(events).toEqual(['reset:ordered', 'add:ordered:replacement:with:future']);
 		});
 
 		it('awaits exclusive reset work when reset_state is true', async () => {
@@ -2014,6 +2220,195 @@ describe('ThoughtProcessor — uncovered branches', () => {
 	});
 });
 
+describe('ThoughtProcessor log levels', () => {
+	const SESSION = asSessionId('log-levels');
+	const histories: HistoryManager[] = [];
+
+	afterEach(async () => {
+		vi.restoreAllMocks();
+		for (const history of histories.splice(0)) await history.shutdown();
+	});
+
+	/** Real logger, history and formatter; the log is everything they write to stderr. */
+	function createLoggedHarness(level: LogLevel) {
+		const lines: Array<{ level: LogLevel; message: string; meta?: Record<string, unknown> }> = [];
+		captureLogLines().mockImplementation((line: string) => {
+			lines.push(JSON.parse(line));
+		});
+		const logger = new StructuredLogger({ level, context: 'Test', pretty: false });
+		const history = new HistoryManager({
+			logger,
+			edgeStore: new EdgeStore(),
+			maxHistorySize: 2,
+			maxBranches: 1,
+			maxBranchSize: 1,
+		});
+		histories.push(history);
+		const formatter = new ThoughtFormatter();
+		const formatSpy = vi.spyOn(formatter, 'formatThought');
+		const suspensionStore = new InMemorySuspensionStore();
+		const processor = new ThoughtProcessor(
+			history,
+			formatter,
+			createEvaluator(),
+			logger,
+			new SequentialStrategy(),
+			undefined,
+			suspensionStore,
+			createMockToolRegistry(['search'])
+		);
+		return { history, processor, lines, formatSpy };
+	}
+
+	/** Every free-text field carries the marker, so a leak of any of them is visible in the log. */
+	function markedInput(thoughtNumber: number, fields: Record<string, unknown> = {}): ThoughtData {
+		return {
+			thought: `SECRET thought ${thoughtNumber}`,
+			meta_observation: 'SECRET observation',
+			current_step: {
+				step_description: 'SECRET step',
+				recommended_tools: [
+					{ tool_name: 'SECRET-tool', confidence: 0.9, rationale: 'SECRET rationale', priority: 1 },
+				],
+				recommended_skills: [
+					{
+						skill_name: 'SECRET-skill',
+						confidence: 0.9,
+						rationale: 'SECRET rationale',
+						priority: 1,
+					},
+				],
+				expected_outcome: 'SECRET outcome',
+			},
+			remaining_steps: ['SECRET remaining step'],
+			thought_number: thoughtNumber,
+			total_thoughts: 20,
+			next_thought_needed: true,
+			session_id: SESSION,
+			...fields,
+		} as unknown as ThoughtData;
+	}
+
+	/** Drives a session past `maxHistorySize`, `maxBranchSize` and `maxBranches`, then resets it. */
+	const LIMIT_SCRIPT: readonly ThoughtData[] = [
+		markedInput(1),
+		markedInput(2, { thought_type: 'hypothesis', hypothesis_id: 'H' }),
+		markedInput(3),
+		markedInput(4, { branch_id: 'first', branch_from_thought: 3 }),
+		markedInput(5, { branch_id: 'first', branch_from_thought: 3 }),
+		markedInput(6, { branch_id: 'second', branch_from_thought: 5 }),
+		markedInput(7, { register_branch_id: 'third' }),
+		markedInput(8, { reset_state: true }),
+	];
+
+	async function processAll(
+		processor: ThoughtProcessor,
+		inputs: readonly ThoughtData[]
+	): Promise<void> {
+		for (const input of inputs) {
+			const result = await processor.process(input);
+			expect(result.isError, result.content[0]?.text).not.toBe(true);
+		}
+	}
+
+	it('writes one short info line per accepted thought, also at every retention limit', async () => {
+		const { processor, lines } = createLoggedHarness('info');
+
+		for (const input of LIMIT_SCRIPT) {
+			lines.length = 0;
+			await processAll(processor, [input]);
+
+			expect(lines).toEqual([
+				expect.objectContaining({
+					level: 'info',
+					message: 'Thought accepted',
+					meta: {
+						sessionId: SESSION,
+						thought_number: input.thought_number,
+						thought_type: input.thought_type ?? 'regular',
+					},
+				}),
+			]);
+			expect(JSON.stringify(lines)).not.toContain('SECRET');
+		}
+	});
+
+	it('writes at most one info line for a suspended tool call and its observation', async () => {
+		const { processor, lines } = createLoggedHarness('info');
+		const suspended = await processor.process(
+			markedInput(1, { thought_type: 'tool_call', tool_name: 'search', tool_arguments: {} })
+		);
+		expect(suspended.isError).not.toBe(true);
+		expect(lines.length).toBeLessThanOrEqual(1);
+		expect(JSON.stringify(lines)).not.toContain('SECRET');
+
+		lines.length = 0;
+		const token = JSON.parse(suspended.content[0]!.text).continuation_token;
+		await processAll(processor, [
+			markedInput(2, { thought_type: 'tool_observation', continuation_token: token }),
+		]);
+
+		expect(lines.map((line) => line.meta)).toEqual([
+			{ sessionId: SESSION, thought_number: 2, thought_type: 'tool_observation' },
+		]);
+		expect(JSON.stringify(lines)).not.toContain('SECRET');
+	});
+
+	it.each(['info', 'warn', 'error'] as const)(
+		'never formats an accepted thought at %s',
+		async (level) => {
+			const { processor, formatSpy } = createLoggedHarness(level);
+
+			await processAll(processor, LIMIT_SCRIPT);
+
+			expect(formatSpy).not.toHaveBeenCalled();
+		}
+	);
+
+	it('writes nothing for accepted thoughts at warn', async () => {
+		const { processor, lines } = createLoggedHarness('warn');
+
+		await processAll(processor, LIMIT_SCRIPT);
+
+		expect(lines).toEqual([]);
+	});
+
+	it('writes the full formatted text and the retention messages at debug', async () => {
+		const { history, processor, lines, formatSpy } = createLoggedHarness('debug');
+
+		await processAll(processor, LIMIT_SCRIPT);
+
+		const debugMessages = lines
+			.filter((line) => line.level === 'debug')
+			.map((line) => line.message);
+		const formatted = formatSpy.mock.results.map((result) => result.value);
+		expect(formatted).toHaveLength(LIMIT_SCRIPT.length);
+		for (const [index, input] of LIMIT_SCRIPT.entries()) {
+			expect(formatted[index]).toContain(input.thought);
+			expect(debugMessages).toContain(formatted[index]);
+		}
+		expect(debugMessages).toEqual(
+			expect.arrayContaining([
+				'History trimmed to 2 items',
+				"Trimmed branch 'first': removed 1 old thoughts",
+				'Removed old branch: first',
+				'Registered branch',
+				'Session reset',
+				'State reset for session',
+			])
+		);
+		expect(history.getHistoryLength(SESSION)).toBe(1);
+	});
+
+	it('keeps the dropped-reference warning at warn', async () => {
+		const { processor, lines } = createLoggedHarness('warn');
+
+		await processAll(processor, [markedInput(1), markedInput(2, { merge_from_thoughts: [99] })]);
+
+		expect(lines.map((line) => line.level)).toEqual(['warn']);
+	});
+});
+
 describe('ThoughtProcessor persistence backlog limit', () => {
 	const BACKLOG_SESSION = asSessionId('backlog-session');
 	const OTHER_SESSION = asSessionId('backlog-other');
@@ -2186,6 +2581,7 @@ describe('ThoughtProcessor persistence backlog limit', () => {
 		// When
 		const attemptsBeforeRetry = harness.persistence.thoughtAttempts;
 		const whileRetained = await harness.processor.process(verificationInput());
+		await eventLoopTurns();
 		const attemptsStartedByRejection = harness.persistence.thoughtAttempts - attemptsBeforeRetry;
 		await harness.history.drainSession(BACKLOG_SESSION);
 		const retried = await harness.processor.process(verificationInput());
@@ -2242,6 +2638,7 @@ describe('ThoughtProcessor persistence backlog limit', () => {
 		const outageDrainAttempts = harness.persistence.thoughtAttempts - attemptsBeforeOutageDrain;
 		const attemptsBeforeRetry = harness.persistence.thoughtAttempts;
 		const stillRetained = await harness.processor.process(observation);
+		await eventLoopTurns();
 		const attemptsStartedByRejection = harness.persistence.thoughtAttempts - attemptsBeforeRetry;
 		await harness.history.drainSession(BACKLOG_SESSION);
 		const retried = await harness.processor.process(observation);
@@ -2312,6 +2709,15 @@ describe('ThoughtProcessor persistence backlog limit', () => {
 		// Then
 		expect(replacement.isError).toBe(true);
 		expect(harness.history.getHistoryLength(BACKLOG_SESSION)).toBe(2);
+
+		// When, Then: only another reset opens the session again
+		harness.persistence.failClear = false;
+		harness.persistence.down = false;
+		const retried = await harness.processor.process(
+			backlogInput(1, { id: 'bl-replacement', reset_state: true })
+		);
+		expect(retried.isError).toBeUndefined();
+		expect(harness.history.getHistoryLength(BACKLOG_SESSION)).toBe(1);
 	});
 
 	it('retries terminal failures from timer drains on a backoff while each rejection retries them at once', async () => {
@@ -2342,5 +2748,96 @@ describe('ThoughtProcessor persistence backlog limit', () => {
 		expect(attemptsAfterRejection).toBe(4);
 		expect(payloadOf(stillRetained).code).toBe('PERSISTENCE_BACKLOG_FULL');
 		expect(admitted.isError).toBeUndefined();
+	});
+});
+
+describe.each([
+	{ storage: 'with persistence', persisted: true },
+	{ storage: 'without persistence', persisted: false },
+])('ThoughtProcessor branch registration, $storage', ({ persisted }) => {
+	const SESSION = asSessionId('registering');
+	const histories = new Set<HistoryManager>();
+
+	afterEach(async () => {
+		for (const history of histories) await history.shutdown();
+		histories.clear();
+	});
+
+	/** A processor whose session holds one thought and its only allowed branch, `first`. */
+	async function createRegisteringSession() {
+		const persistence = persisted ? new MemoryPersistence() : null;
+		const history = new HistoryManager({ persistence, maxBranches: 1 });
+		histories.add(history);
+		const processor = new ThoughtProcessor(
+			history,
+			new ThoughtFormatter(),
+			createEvaluator(),
+			undefined,
+			new SequentialStrategy(),
+			undefined,
+			new InMemorySuspensionStore(),
+			createMockToolRegistry(['search'])
+		);
+		const send = async (fields: Record<string, unknown>): Promise<Record<string, unknown>> => {
+			const result = await processor.process({
+				thought: 'registering',
+				thought_number: 2,
+				total_thoughts: 5,
+				next_thought_needed: true,
+				session_id: SESSION,
+				...fields,
+			} as unknown as ThoughtData);
+			return JSON.parse(result.content[0]!.text) as Record<string, unknown>;
+		};
+		await send({ thought_number: 1, register_branch_id: 'first', confidence: 0.5 });
+		await history.drainSession(SESSION);
+		return { history, send };
+	}
+
+	it.each([
+		{ thought_type: 'regular' },
+		{ thought_type: 'hypothesis' },
+		{ thought_type: 'verification', verification_target: 1, verification_result: 1 },
+		{ thought_type: 'critique' },
+		{ thought_type: 'synthesis' },
+		{ thought_type: 'meta' },
+		{ thought_type: 'tool_call', tool_name: 'search' },
+		{ thought_type: 'assumption' },
+		{ thought_type: 'decomposition' },
+		{ thought_type: 'backtrack', backtrack_target: 1 },
+	])('registers the branch together with a $thought_type thought', async (fields) => {
+		// Given
+		const { history, send } = await createRegisteringSession();
+
+		// When
+		const accepted = await send({ ...fields, register_branch_id: 'second' });
+
+		// Then
+		expect(accepted.status).not.toBe('failed');
+		expect(history.getBranchIds(SESSION)).toEqual(['second']);
+		expect(history.getHistoryLength(SESSION)).toBe(2);
+	});
+
+	it('keeps the oldest branch when the call is refused and drops it when it is accepted', async () => {
+		// Given
+		const { history, send } = await createRegisteringSession();
+		const call = { id: 'retried', register_branch_id: 'second' };
+
+		// When
+		const refusals = [
+			await send({ ...call, register_branch_id: 'first' }),
+			await send({ ...call, thought_type: 'tool_observation', continuation_token: 'stale' }),
+			await send({ ...call, thought_type: 'backtrack', backtrack_target: 2 }),
+		];
+
+		// Then
+		expect(refusals.map((refusal) => refusal.code)).toEqual([
+			'VALIDATION_ERROR',
+			'SUSPENSION_NOT_FOUND',
+			'INVALID_BACKTRACK',
+		]);
+		expect(history.getBranchIds(SESSION)).toEqual(['first']);
+		expect(history.getHistoryLength(SESSION)).toBe(1);
+		expect((await send(call)).branches).toEqual(['second']);
 	});
 });

@@ -24,7 +24,7 @@ import { asSessionId, asThoughtId } from '../contracts/ids.js';
 import type { ThoughtData } from '../core/thought.js';
 import type { Edge } from '../core/graph/Edge.js';
 import type { Summary } from '../core/compression/Summary.js';
-import { createTestThought } from './helpers/factories.js';
+import { createTestThought, hideHostSettings } from './helpers/factories.js';
 import {
 	emitOn,
 	resetChokidarMock,
@@ -34,6 +34,8 @@ import {
 	whenWatchersCreated,
 } from './helpers/chokidar-mock.js';
 import { advanceTimeAsync, useFakeTimers, useRealTimers } from './helpers/timers.js';
+
+beforeEach(() => hideHostSettings());
 
 beforeEach(() => {
 	resetChokidarMock();
@@ -408,6 +410,31 @@ describe('ToolAwareSequentialThinkingServer', () => {
 				throw new TypeError('Expected aggregate refresh failure');
 			}
 			expect(outcome.error.errors).toEqual([toolFailure, skillFailure]);
+		});
+
+		it('runs the follow-up scan of a later caller after the running scan failed', async () => {
+			// Given
+			const toolFailure = new Error('injected tool refresh failure');
+			const skillFailure = new Error('injected skill refresh failure');
+			const toolRefresh = Promise.withResolvers<number>();
+			mocks.mockToolRegistry.refreshAsync
+				.mockReturnValueOnce(toolRefresh.promise)
+				.mockResolvedValueOnce(2);
+			mocks.mockSkillRegistry.refreshAsync
+				.mockRejectedValueOnce(skillFailure)
+				.mockResolvedValueOnce(3);
+			const first = server.refreshDiscovery();
+			await Promise.resolve();
+
+			// When
+			const second = server.refreshDiscovery();
+			toolRefresh.reject(toolFailure);
+
+			// Then
+			await expect(first).rejects.toMatchObject({ errors: [toolFailure, skillFailure] });
+			await expect(second).resolves.toEqual({ tools: 2, skills: 3 });
+			expect(mocks.mockToolRegistry.refreshAsync).toHaveBeenCalledTimes(2);
+			expect(mocks.mockSkillRegistry.refreshAsync).toHaveBeenCalledTimes(2);
 		});
 	});
 

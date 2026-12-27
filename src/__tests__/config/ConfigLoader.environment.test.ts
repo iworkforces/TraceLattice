@@ -1,6 +1,8 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
-import { ConfigLoader } from '../../config/ConfigLoader.js';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ConfigLoader, type ConfigFileOptions } from '../../config/ConfigLoader.js';
+import { ConfigurationError } from '../../errors.js';
 import { ServerConfig } from '../../ServerConfig.js';
+import { hideHostSettings } from '../helpers/factories.js';
 
 const LEGACY_ENVIRONMENT_KEYS = [
 	'MAX_HISTORY_SIZE',
@@ -14,6 +16,8 @@ const LEGACY_ENVIRONMENT_KEYS = [
 	'DISCOVERY_CACHE_MAX_SIZE',
 	'SESSION_MAX_PER_OWNER',
 ] as const;
+
+beforeEach(() => hideHostSettings());
 
 afterEach(() => {
 	vi.unstubAllEnvs();
@@ -104,6 +108,31 @@ describe('ConfigLoader environment contract', () => {
 		expect(effective.toolInterleaveSweepMs).toBe(47_000);
 	});
 
+	it('refuses a sweep interval above the timer maximum from the environment or a file', () => {
+		const effective = (fileConfig: ConfigFileOptions) => {
+			const loader = new ConfigLoader();
+			return new ServerConfig(
+				loader.toServerConfigOptions(loader.applyEnvironmentOverrides(fileConfig))
+			);
+		};
+		const refusal = 'toolInterleaveSweepMs must not exceed 2147483647, got 2147483648';
+
+		expect(effective({ toolInterleaveSweepMs: 2_147_483_647 })).toMatchObject({
+			toolInterleaveSweepMs: 2_147_483_647,
+		});
+		expect(() => effective({ toolInterleaveSweepMs: 2_147_483_648 })).toThrow(refusal);
+
+		vi.stubEnv('TRACELATTICE_TOOL_INTERLEAVE_SWEEP_MS', '2147483647');
+		vi.stubEnv('TRACELATTICE_TOOL_INTERLEAVE_TTL_MS', '2147483648');
+		expect(effective({})).toMatchObject({
+			toolInterleaveSweepMs: 2_147_483_647,
+			toolInterleaveTtlMs: 2_147_483_648,
+		});
+		vi.stubEnv('TRACELATTICE_TOOL_INTERLEAVE_SWEEP_MS', '2147483648');
+		expect(() => effective({})).toThrow(ConfigurationError);
+		expect(() => effective({})).toThrow(refusal);
+	});
+
 	it('ignores pretty logging values other than literal false even for a file setting', () => {
 		vi.stubEnv('TRACELATTICE_PRETTY_LOG', 'true');
 
@@ -111,8 +140,41 @@ describe('ConfigLoader environment contract', () => {
 			false
 		);
 		vi.stubEnv('TRACELATTICE_PRETTY_LOG', 'false');
-		expect(new ConfigLoader().applyEnvironmentOverrides({ prettyLog: true }).prettyLog).toBe(
-			false
-		);
+		expect(new ConfigLoader().applyEnvironmentOverrides({ prettyLog: true }).prettyLog).toBe(false);
+	});
+
+	describe.each([
+		['TRACELATTICE_SKILL_DIRS', 'skillDirs'],
+		['TRACELATTICE_TOOL_DIRS', 'toolDirs'],
+	] as const)('%s', (variable, option) => {
+		it.each([
+			['at the start', ':/b:/a', ['/b', '/a']],
+			['in the middle', '/b::/a', ['/b', '/a']],
+			['at the end', '/b:/a:', ['/b', '/a']],
+			['everywhere', '::/b:::/a::', ['/b', '/a']],
+			['only', ':', []],
+			['as the whole value', '', []],
+		])('drops empty entries %s', (_position, value, expected) => {
+			vi.stubEnv(variable, value);
+
+			const loader = new ConfigLoader();
+			const config = loader.applyEnvironmentOverrides({ [option]: ['/file'] });
+
+			expect(config[option]).toEqual(expected);
+			expect(new ServerConfig(loader.toServerConfigOptions(config))[option]).toEqual(expected);
+		});
+
+		it('drops empty entries of a list from a file or an option', () => {
+			vi.stubEnv(variable, undefined);
+			const list = ['', '/b', '', '/a', ''];
+
+			expect(new ConfigLoader().applyEnvironmentOverrides({ [option]: list })[option]).toEqual([
+				'/b',
+				'/a',
+			]);
+			expect(new ServerConfig({ [option]: list })[option]).toEqual(['/b', '/a']);
+			expect(new ServerConfig({ [option]: [''] })[option]).toEqual([]);
+			expect(new ServerConfig({})[option]).not.toEqual([]);
+		});
 	});
 });

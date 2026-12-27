@@ -1,3 +1,5 @@
+import { execFile } from 'node:child_process';
+import { once } from 'node:events';
 import {
 	request,
 	Server,
@@ -5,13 +7,18 @@ import {
 	type IncomingMessage,
 	type ServerResponse,
 } from 'node:http';
-import { createConnection } from 'node:net';
+import { createConnection, type Socket } from 'node:net';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { ValibotJsonSchemaAdapter } from '@tmcp/adapter-valibot';
 import { McpServer } from 'tmcp';
 import { vi } from 'vitest';
 import type { HttpTransport } from '../../transport/HttpTransport.js';
 import type { StreamableHttpTransport } from '../../transport/StreamableHttpTransport.js';
 import { INITIALIZE_PARAMS, getListeningPort, postJson } from './ProtocolHarness.js';
+
+/** Shorter than the five seconds after which Node closes an idle connection by itself. */
+const RAW_CLIENT_CLOSE_LIMIT_MS = 4_000;
 
 export type LifecycleTransport = HttpTransport | StreamableHttpTransport;
 
@@ -82,7 +89,10 @@ export function createDeferred<T>(): Deferred<T> {
 	};
 }
 
-export function createControlledProtocolServer(onHandlerStarted?: () => void): ControlledProtocolServer {
+export function createControlledProtocolServer(
+	onHandlerStarted?: () => void,
+	answer = 'released'
+): ControlledProtocolServer {
 	const started = createDeferred<void>();
 	const release = createDeferred<void>();
 	const settled = createDeferred<void>();
@@ -98,7 +108,7 @@ export function createControlledProtocolServer(onHandlerStarted?: () => void): C
 		onHandlerStarted?.();
 		try {
 			await release.promise;
-			return { content: [{ type: 'text', text: 'released' }] };
+			return { content: [{ type: 'text', text: answer }] };
 		} finally {
 			settled.resolve(undefined);
 		}
@@ -297,6 +307,84 @@ export function startIncompleteWireRequest(
 	};
 }
 
+export type RawClient = {
+	/** Resolves once the text the server has sent contains `marker`. */
+	readonly receive: (marker: string) => Promise<void>;
+	/** Resolves with everything the server has sent once it has closed the connection. */
+	readonly closed: () => Promise<string>;
+	readonly send: (data: string) => void;
+	readonly keepSending: (data: string) => void;
+	readonly pause: () => void;
+	readonly resume: () => void;
+	readonly disconnect: () => void;
+};
+
+/**
+ * Connects a client that never closes its side, like a machine that went to sleep. Resolves once
+ * the server has read `firstBytes`.
+ */
+export async function openRawClient(
+	transport: LifecycleTransport,
+	firstBytes?: string
+): Promise<RawClient> {
+	const accepted = once(getTransportServer(transport), 'connection');
+	const socket = createConnection({
+		host: '127.0.0.1',
+		port: getListeningPort(transport),
+		allowHalfOpen: true,
+	});
+	let received = '';
+	socket.setEncoding('latin1').on('data', (chunk: string) => {
+		received += chunk;
+	});
+	// A client that is still sending when the server closes gets a reset.
+	socket.on('error', () => undefined);
+	const ended = new Promise<void>((resolve) => {
+		socket.once('end', resolve);
+		socket.once('close', () => resolve());
+	});
+	const [connection]: Socket[] = await accepted;
+	if (!connection) throw new LifecycleFixtureError('Server accepted no connection');
+	const closedByServer = new Promise<void>((resolve) => {
+		connection.once('close', () => resolve());
+	});
+	if (firstBytes !== undefined) {
+		const read = once(connection, 'data');
+		socket.write(firstBytes);
+		await read;
+	}
+	return {
+		receive: (marker) =>
+			new Promise((resolve) => {
+				const check = (): void => {
+					if (!received.includes(marker)) return;
+					socket.off('data', check);
+					resolve();
+				};
+				socket.on('data', check);
+				check();
+			}),
+		closed: async () => {
+			const limit = AbortSignal.timeout(RAW_CLIENT_CLOSE_LIMIT_MS);
+			const expired = once(limit, 'abort').then(() => {
+				throw new LifecycleFixtureError('Server kept the connection open');
+			});
+			await Promise.race([Promise.all([closedByServer, ended]), expired]);
+			return received;
+		},
+		send: (data) => socket.write(data),
+		keepSending: (data) => {
+			const next = (): void => {
+				if (socket.writable) socket.write(data, () => setImmediate(next));
+			};
+			next();
+		},
+		pause: () => socket.pause(),
+		resume: () => socket.resume(),
+		disconnect: () => socket.destroy(),
+	};
+}
+
 function writeChunk(socket: ReturnType<typeof createConnection>, chunk: string | Buffer): void {
 	const bytes = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
 	socket.write(`${bytes.length.toString(16)}\r\n`);
@@ -304,7 +392,9 @@ function writeChunk(socket: ReturnType<typeof createConnection>, chunk: string |
 	socket.write('\r\n');
 }
 
-function parseHttpResponse(bytes: Buffer): WireOutcome | null {
+/** Parses the first response in `data`, or returns null while it is incomplete. */
+export function parseHttpResponse(data: Buffer | string): WireOutcome | null {
+	const bytes = typeof data === 'string' ? Buffer.from(data, 'latin1') : data;
 	const headerEnd = bytes.indexOf('\r\n\r\n');
 	if (headerEnd < 0) return null;
 	const headerLines = bytes.subarray(0, headerEnd).toString('latin1').split('\r\n');
@@ -389,6 +479,24 @@ export function makeServerNotReady(transport: LifecycleTransport): void {
 	if (!Reflect.set(transport, '_mcpServer', null)) {
 		throw new LifecycleFixtureError('Could not clear MCP server fixture');
 	}
+}
+
+const runFile = promisify(execFile);
+const busyPortScript = fileURLToPath(new URL('./busy-port.fixture.mjs', import.meta.url));
+const sourceHooks = new URL('./typescript-source.hooks.mjs', import.meta.url).href;
+
+/**
+ * Connects a transport to a taken port in its own process and waits until that process ends by
+ * itself. Resolves with the error code of the failed connect, rejects if the process had to be
+ * killed.
+ */
+export async function connectToBusyPort(transportName: string, port: number): Promise<string> {
+	const { stdout } = await runFile(
+		process.execPath,
+		['--import', sourceHooks, busyPortScript, transportName, String(port)],
+		{ timeout: 20_000, killSignal: 'SIGKILL' }
+	);
+	return stdout;
 }
 
 export async function nextEventLoopTurn(): Promise<void> {

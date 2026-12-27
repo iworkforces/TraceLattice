@@ -9,7 +9,8 @@ import {
 	PartialStepRecommendationSchema,
 	SkillRecommendationSchema,
 } from '../schema.js';
-import { safeParse } from 'valibot';
+import { ValibotJsonSchemaAdapter } from '@tmcp/adapter-valibot';
+import { getDotPath, safeParse } from 'valibot';
 
 const TEST_SESSION_ID = 'schema-test';
 
@@ -165,7 +166,7 @@ describe('SequentialThinkingSchema', () => {
 	});
 
 	it('should validate confidence range 0-1', () => {
-		const invalidTool = { ...validInput };
+		const invalidTool = structuredClone(validInput);
 		if (invalidTool.current_step && invalidTool.current_step.recommended_tools) {
 			invalidTool.current_step.recommended_tools[0]!.confidence = 1.5;
 		}
@@ -794,5 +795,86 @@ describe('session_id and reset_state schema validation', () => {
 		});
 
 		expect(result.success).toBe(false);
+	});
+});
+
+describe('SequentialThinkingSchema number range', () => {
+	const NUMBER = '__NUMBER__';
+	const tool = { tool_name: 'Read', confidence: 0.9, rationale: 'reads' };
+	const step = { step_description: 'step', expected_outcome: 'done', recommended_tools: [tool] };
+	const inTool = (fields: object) => ({ ...step, recommended_tools: [{ ...tool, ...fields }] });
+	const inSkill = { ...step, recommended_skills: [{ skill_name: 'pdf', priority: NUMBER }] };
+
+	/** Every numeric field without a bound of its own, by the path its error must name. */
+	const fields: ReadonlyArray<readonly [string, Record<string, unknown>]> = [
+		['thought_number', { thought_number: NUMBER }],
+		['total_thoughts', { total_thoughts: NUMBER }],
+		['revises_thought', { revises_thought: NUMBER }],
+		['branch_from_thought', { branch_from_thought: NUMBER }],
+		['verification_target', { verification_target: NUMBER }],
+		['synthesis_sources.1', { synthesis_sources: [1, NUMBER] }],
+		['merge_from_thoughts.1', { merge_from_thoughts: [1, NUMBER] }],
+		['current_step.recommended_tools.0.priority', { current_step: inTool({ priority: NUMBER }) }],
+		[
+			'current_step.recommended_tools.0.suggested_inputs.limit',
+			{ current_step: inTool({ suggested_inputs: { limit: NUMBER } }) },
+		],
+		['current_step.recommended_skills.0.priority', { current_step: inSkill }],
+		[
+			'previous_steps.0.recommended_tools.0.priority',
+			{ previous_steps: [inTool({ priority: NUMBER })] },
+		],
+		[
+			'previous_steps.0.recommended_tools.0.suggested_inputs.limit',
+			{ previous_steps: [inTool({ suggested_inputs: { limit: NUMBER } })] },
+		],
+		['previous_steps.0.recommended_skills.0.priority', { previous_steps: [inSkill] }],
+	];
+
+	/** Parses the thought from JSON text, the only way an infinite number can arrive. */
+	function parseWith(input: Record<string, unknown>, number: string) {
+		const text = JSON.stringify({ thought: 'x', thought_number: 1, total_thoughts: 2, ...input });
+		return parseThought(JSON.parse(text.replace(JSON.stringify(NUMBER), number)));
+	}
+
+	describe.each(fields)('%s', (path, input) => {
+		it.each(['1e999', '-1e999'])('rejects %s and names the field', (number) => {
+			const result = parseWith(input, number);
+
+			expect(result.success).toBe(false);
+			expect(result.issues?.map((issue) => getDotPath(issue))).toEqual([path]);
+		});
+
+		it.each(['1.5', '1e308', String(Number.MAX_VALUE)])('accepts the finite %s', (number) => {
+			expect(parseWith(input, number).success).toBe(true);
+		});
+	});
+
+	it.each(fields.filter(([path]) => /priority|limit/.test(path)))(
+		'accepts a negative number in %s',
+		(_path, input) => {
+			expect(parseWith(input, '-7.25').success).toBe(true);
+			expect(parseWith(input, String(-Number.MAX_VALUE)).success).toBe(true);
+		}
+	);
+
+	it('converts to a JSON Schema with every field, as tools/list needs', async () => {
+		const converted = await new ValibotJsonSchemaAdapter().toJsonSchema(SequentialThinkingSchema);
+		const { properties } = JSON.parse(JSON.stringify(converted));
+		const { items: toolSchema } = properties.current_step.properties.recommended_tools;
+
+		expect(Object.keys(properties)).toEqual(Object.keys(SequentialThinkingSchema.entries));
+		expect(properties.thought_number).toEqual({
+			type: 'number',
+			minimum: 1,
+			maximum: Number.MAX_VALUE,
+			description: 'Current thought number',
+		});
+		expect(toolSchema.properties.priority).toEqual({
+			type: 'number',
+			minimum: -Number.MAX_VALUE,
+			maximum: Number.MAX_VALUE,
+			description: 'Order in the recommendation sequence (default: 999)',
+		});
 	});
 });

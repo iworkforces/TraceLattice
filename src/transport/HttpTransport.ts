@@ -18,13 +18,13 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { createServer } from 'node:http';
 import { randomUUID } from 'node:crypto';
 import type { McpServer } from 'tmcp';
-import { safeParse } from 'valibot';
 import type { IMetrics } from '../contracts/interfaces.js';
 import { getErrorMessage } from '../errors.js';
-import { JsonRpcRequestSchema } from '../schema.js';
 import { BaseTransport, type TransportOptions } from './BaseTransport.js';
 import type { ITransport, TransportKind } from '../contracts/transport.js';
 import {
+	echoableRequestId,
+	parseJsonRpcBody,
 	readRequestBody,
 	sendCorsPreflight,
 	sendJsonRpcError,
@@ -33,12 +33,17 @@ import {
 import { runWithContext } from '../context/RequestContext.js';
 import {
 	AcceptedWorkTracker,
+	ConnectionTracker,
 	LifecycleFailureReporter,
 	PreDispatchTracker,
 	ResponseFinalizer,
 	boundStop,
 	type PreDispatchLease,
 } from './HttpRequestLifecycle.js';
+
+/** Label value for every path and every method this transport does not serve. */
+const OTHER_LABEL = 'other';
+const HANDLED_METHODS: ReadonlySet<string> = new Set(['GET', 'POST', 'OPTIONS']);
 
 export interface HttpTransportOptions extends TransportOptions {
 	/**
@@ -111,11 +116,13 @@ export class HttpTransport extends BaseTransport implements ITransport {
 	private _requestCount: number = 0;
 	private _activeRequests: number = 0;
 	private _path: string;
+	private readonly _knownPaths: ReadonlySet<string>;
 	private _metrics?: IMetrics;
 	private _metricsProvider: (() => string) | null;
 	private readonly _lifecycleFailureReporter: LifecycleFailureReporter;
 	private readonly _acceptedWork: AcceptedWorkTracker;
 	private readonly _preDispatch = new PreDispatchTracker();
+	private readonly _connections = new ConnectionTracker();
 	private _stopPromise: Promise<void> | null = null;
 
 	constructor(options: HttpTransportOptions = {}) {
@@ -125,6 +132,7 @@ export class HttpTransport extends BaseTransport implements ITransport {
 		this._bodySizeLimitEnabled = options.enableBodySizeLimit ?? true;
 		this._maxBodySize = options.maxBodySize ?? 10 * 1024 * 1024;
 		this._path = options.path ?? '/messages';
+		this._knownPaths = new Set(['/health', '/ready', '/metrics', this._path]);
 		this._metrics = options.metrics;
 		this._metricsProvider = options.metricsProvider ?? null;
 		this._lifecycleFailureReporter = new LifecycleFailureReporter((error) => {
@@ -132,6 +140,7 @@ export class HttpTransport extends BaseTransport implements ITransport {
 		});
 		this._acceptedWork = new AcceptedWorkTracker(this._lifecycleFailureReporter);
 		this._server = createServer((req, res) => {
+			if (!this._connections.admit(req, res)) return;
 			const responseFinalizer = new ResponseFinalizer(res, this._lifecycleFailureReporter);
 			void this._handleRequest(req, res).catch((error: unknown) => {
 				this._lifecycleFailureReporter.report(error);
@@ -140,6 +149,7 @@ export class HttpTransport extends BaseTransport implements ITransport {
 				});
 			});
 		});
+		this._connections.track(this._server);
 	}
 
 	private _requireMcpServer(): McpServer {
@@ -199,41 +209,33 @@ export class HttpTransport extends BaseTransport implements ITransport {
 		);
 	}
 
+	/**
+	 * Map a request to its metric labels.
+	 *
+	 * Clients choose the URL and the method, so only values this transport serves become labels. All
+	 * others share one value, and the number of series depends on the endpoints alone.
+	 */
+	private _requestLabels(req: IncomingMessage): { readonly method: string; readonly path: string } {
+		const method = req.method ?? '';
+		const path = req.url?.split('?', 1)[0] ?? '';
+		return {
+			method: HANDLED_METHODS.has(method) ? method : OTHER_LABEL,
+			path: this._knownPaths.has(path) ? path : OTHER_LABEL,
+		};
+	}
+
 	private _parseJsonRpcRequest(
 		body: string,
 		responseFinalizer: ResponseFinalizer
 	): Parameters<McpServer['receive']>[0] | null {
-		let rawBody: unknown;
-		try {
-			rawBody = JSON.parse(body) as unknown;
-		} catch {
-			this._trackError('parse_error');
-			responseFinalizer.finalize((response) => {
-				sendJsonRpcError(response, 200, -32700, 'Parse error');
-			});
-			return null;
-		}
-
-		const parseResult = safeParse(JsonRpcRequestSchema, rawBody);
-		const rawId =
-			rawBody && typeof rawBody === 'object' && 'id' in rawBody
-				? ((rawBody as { id?: unknown }).id ?? null)
-				: null;
-		if (!parseResult.success) {
-			this._trackError('validation');
-			responseFinalizer.finalize((response) => {
-				sendJsonRpcError(
-					response,
-					200,
-					-32600,
-					'Invalid Request',
-					rawId as string | number | null,
-					parseResult.issues
-				);
-			});
-			return null;
-		}
-		return parseResult.output as Parameters<McpServer['receive']>[0];
+		const parsed = parseJsonRpcBody(body);
+		if (parsed.success) return parsed.request;
+		const { kind, code, message, id, data } = parsed.error;
+		this._trackError(kind);
+		responseFinalizer.finalize((response) => {
+			sendJsonRpcError(response, 200, code, message, id, data);
+		});
+		return null;
 	}
 
 	/**
@@ -244,13 +246,12 @@ export class HttpTransport extends BaseTransport implements ITransport {
 	 */
 	private async _handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
 		const startTime = Date.now();
-		const requestPath = req.url || '/';
-		const requestMethod = req.method || 'GET';
+		const { method, path } = this._requestLabels(req);
 		this._metrics?.counter('http_requests_total', 1, {}, 'Total HTTP transport requests');
 		this._metrics?.counter(
 			'http_transport_requests_total',
 			1,
-			{ transport: 'http', method: requestMethod, path: requestPath },
+			{ transport: 'http', method, path },
 			'Total HTTP requests by transport'
 		);
 		res.once('finish', () => {
@@ -258,7 +259,7 @@ export class HttpTransport extends BaseTransport implements ITransport {
 			this._metrics?.histogram('http_request_duration_seconds', durationSeconds, {});
 			this._metrics?.histogram('http_transport_request_duration_seconds', durationSeconds, {
 				transport: 'http',
-				path: requestPath,
+				path,
 			});
 		});
 
@@ -337,6 +338,7 @@ export class HttpTransport extends BaseTransport implements ITransport {
 
 		const timeout = setTimeout(() => {
 			this._trackError('timeout');
+			this._connections.closeAfterAnswers(req.socket);
 			responseFinalizer.finalize((response) => {
 				sendJsonRpcError(response, 500, -32603, 'Request timeout');
 			});
@@ -360,7 +362,7 @@ export class HttpTransport extends BaseTransport implements ITransport {
 
 			if (!this._mcpServer) {
 				this._trackError('server_not_ready');
-				const requestId = 'id' in jsonRpcRequest ? (jsonRpcRequest.id ?? null) : null;
+				const requestId = echoableRequestId(jsonRpcRequest);
 				responseFinalizer.finalize((response) => {
 					sendJsonRpcError(response, 200, -32603, 'Server not ready', requestId);
 				});
@@ -368,9 +370,9 @@ export class HttpTransport extends BaseTransport implements ITransport {
 			}
 
 			req.off('aborted', onAborted);
-			const owner = randomUUID();
+			// No owner: a stateless request carries no identity the server could trust.
 			const acceptedWork = this._acceptedWork.transfer(lease, () =>
-				runWithContext({ requestId: randomUUID(), owner }, () =>
+				runWithContext({ requestId: randomUUID() }, () =>
 					this._requireMcpServer().receive(jsonRpcRequest, {
 						sessionInfo: {},
 					})
@@ -403,6 +405,7 @@ export class HttpTransport extends BaseTransport implements ITransport {
 		} catch (error) {
 			if (lease.signal.aborted) {
 				if (lease.cancellationReason === 'shutdown') {
+					this._connections.closeAfterAnswers(req.socket);
 					responseFinalizer.finalize((response) => {
 						sendJsonRpcError(response, 503, -32603, 'Server is shutting down');
 					});
@@ -431,6 +434,7 @@ export class HttpTransport extends BaseTransport implements ITransport {
 	/**
 	 * Stops transport server.
 	 *
+	 * A connection without an accepted request is closed at once, also in the middle of a request.
 	 * Accepted work is joined until the timeout. At the timeout the transport's own timer force-closes
 	 * connections and settles: it rejects with `TransportStopTimeoutError` while accepted work is
 	 * still pending and resolves otherwise. A later `stop()` starts a new bounded join.
@@ -446,20 +450,13 @@ export class HttpTransport extends BaseTransport implements ITransport {
 		const server = this._server;
 		const needsDeadline = server.listening || this._acceptedWork.size > 0;
 		const serverClosed = server.listening
-			? new Promise<void>((resolve, reject) => {
-					server.close((error) => {
-						if (error) {
-							reject(error);
-							return;
-						}
-						resolve();
-					});
-				})
+			? this._connections.closeServer(server)
 			: Promise.resolve();
-		const joined = Promise.all([
-			serverClosed,
-			this._preDispatch.join().then(() => this._acceptedWork.join()),
-		]).then(() => {
+		const workJoined = this._preDispatch.join().then(() => {
+			this._connections.closeConnections();
+			return this._acceptedWork.join();
+		});
+		const joined = Promise.all([serverClosed, workJoined]).then(() => {
 			this.log('info', 'HTTP transport stopped');
 		});
 		const stopPromise = needsDeadline

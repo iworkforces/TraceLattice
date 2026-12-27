@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
-import type { ThoughtData } from '../core/thought.js';
-import type { Edge } from '../core/graph/Edge.js';
-import type { Summary } from '../core/compression/Summary.js';
+import type { ThoughtData } from './thought.js';
+import type { Edge } from './graph/Edge.js';
+import type { Summary } from './compression/Summary.js';
 import { asBranchId, asSessionId, type BranchId, type SessionId } from '../contracts/ids.js';
 import { PersistenceCompatibilityError } from '../errors.js';
 import {
@@ -42,11 +42,39 @@ export function assertPersistableThoughts(
 	}
 }
 
+/** What a backend gives back after a save: `-0` as `0`, `Infinity` as `null`, no `undefined` field. */
+function storedForm(thought: ThoughtData): unknown {
+	return JSON.parse(JSON.stringify(thought));
+}
+
+/**
+ * Compares the stored forms, because only one of the two may have been read back from storage.
+ *
+ * Versions before 2.5.0 drop `backtrack_target_id` from the copies they save, so a copy that lacks
+ * it is still a copy of the same thought. Two different targets are a conflict.
+ */
+function isSameThought(left: ThoughtData, right: ThoughtData): boolean {
+	if (isDeepStrictEqual(left, right)) return true;
+	const targets = [left.backtrack_target_id, right.backtrack_target_id];
+	const [leftForm, rightForm] = [left, right].map((thought) =>
+		storedForm(
+			targets.includes(undefined) ? { ...thought, backtrack_target_id: undefined } : thought
+		)
+	);
+	return isDeepStrictEqual(leftForm, rightForm);
+}
+
+/** Of two copies of a thought, one that names the target of its backtrack if either does. */
+export function copyNamingTarget(left: ThoughtData, right: ThoughtData): ThoughtData {
+	return left.backtrack_target_id === undefined ? right : left;
+}
+
 /**
  * Enforces thought identity across session-tagged persisted arrays.
  *
- * Each array must contain unique IDs. Reuse between arrays is valid only for deeply equal
- * payloads in the same session; equal identifiers in different sessions are independent.
+ * Each array must contain unique IDs. Reuse between arrays is valid only for payloads with
+ * the same stored form in the same session, except that a copy may lack the target of its
+ * backtrack. Equal identifiers in different sessions are independent.
  *
  * @param collections - History and branch arrays tagged with their owning session.
  * @param sourcePath - Persistence location included in compatibility errors.
@@ -67,13 +95,16 @@ export function assertPersistableThoughtCollections(
 		for (const thought of collection.thoughts) {
 			const identifier = thought.id;
 			const existing = sessionPayloads.get(identifier);
-			if (existing !== undefined && !isDeepStrictEqual(existing, thought)) {
+			if (existing !== undefined && !isSameThought(existing, thought)) {
 				throw new PersistenceCompatibilityError(
 					sourcePath,
 					`conflicting thought id '${identifier}'`
 				);
 			}
-			sessionPayloads.set(identifier, thought);
+			sessionPayloads.set(
+				identifier,
+				existing === undefined ? thought : copyNamingTarget(existing, thought)
+			);
 		}
 	}
 }
@@ -88,7 +119,7 @@ function thoughtScope(thought: ThoughtData): PersistenceScope {
 export function assertThoughtScope(
 	operation: Extract<
 		PersistenceWriteOperation,
-		'saveThought' | 'saveThoughtForSession' | 'saveBacktrackForSession'
+		'saveThought' | 'saveThoughtForSession' | 'saveThoughtsForSession' | 'saveBacktrackForSession'
 	>,
 	sessionId: SessionId,
 	thought: ThoughtData

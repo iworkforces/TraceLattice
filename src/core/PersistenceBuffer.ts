@@ -8,9 +8,15 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 
 import type { PersistenceBackend } from '../contracts/PersistenceBackend.js';
 import type { BranchId, SessionId, ThoughtId } from '../contracts/ids.js';
-import type { PersistenceWork, PersistenceWorkToken } from '../contracts/persistence-work.js';
+import type {
+	PersistenceWork,
+	PersistenceWorkFailure,
+	PersistenceWorkToken,
+	ThoughtWork,
+} from '../contracts/persistence-work.js';
 import type { PersistenceBacklogView } from '../contracts/persistence-backlog.js';
 import {
+	LoggedPersistenceCause,
 	PersistenceBacklogFullError,
 	PersistenceDrainError,
 	PersistenceSessionAdmissionClosedError,
@@ -18,14 +24,17 @@ import {
 	PersistenceWriteTimeoutError,
 } from './PersistenceBufferErrors.js';
 import { ServerStopTimeoutError } from '../errors.js';
+import { finishContext, runningContext, type ExpiringContext } from './ExpiringContext.js';
 import { callWithinDeadline, type PersistenceCallOutcome } from './PersistenceCallDeadline.js';
 import { SessionLifecycleClosedError } from './SessionErrors.js';
 import type { SessionFailurePhase } from './SessionLifecycleCoordinator.js';
 import { PersistenceQuarantine } from './PersistenceQuarantine.js';
+import { PersistenceRetryWaits } from './PersistenceRetryWaits.js';
 import {
 	PersistenceWriteGate,
 	timedOutClearCall,
 	type StalledCall,
+	type StalledWrite,
 } from './PersistenceWriteGate.js';
 import { NullLogger } from '../logger/NullLogger.js';
 import type { Logger } from '../logger/StructuredLogger.js';
@@ -65,6 +74,9 @@ export interface SessionEvictionBarrierOptions {
 	readonly retry?: boolean;
 }
 
+/** Resolves after the event loop had a turn, so due timers and requests are served first. */
+export type PersistenceYield = () => Promise<void>;
+
 /** Time source for background retry backoff. */
 export interface PersistenceClock {
 	now(): number;
@@ -88,6 +100,12 @@ export interface PersistenceBufferConfig {
 	 * @default Date.now
 	 */
 	readonly clock?: PersistenceClock;
+	/**
+	 * Gives the event loop a turn after each write of a drain. A resolved promise or a microtask is
+	 * not enough: a backend may write synchronously, and then timers would wait for the whole drain.
+	 * @default One event loop iteration, timers included
+	 */
+	readonly yieldTurn?: PersistenceYield;
 	readonly durableHistorySize?: number;
 	readonly persistBranches?: boolean;
 	/**
@@ -103,6 +121,16 @@ export interface PersistenceBufferConfig {
 const DEFAULT_MAX_PENDING_THOUGHTS_PER_SESSION = 10_000;
 const MAX_BACKGROUND_RETRY_BACKOFF_MS = 60_000;
 const SYSTEM_CLOCK: PersistenceClock = Object.freeze({ now: () => Date.now() });
+/** Taken at load, so a drain also advances while the global timers are replaced. */
+const scheduleImmediate = setImmediate;
+/**
+ * Waits for two immediates. After one, a drain that was started by a timer or by I/O would go on
+ * before the event loop has looked at its timers again.
+ */
+const eventLoopTurn: PersistenceYield = () =>
+	new Promise((resolve) => {
+		scheduleImmediate(() => scheduleImmediate(resolve));
+	});
 
 function backgroundRetrySchedule(
 	clock: PersistenceClock,
@@ -121,21 +149,40 @@ type ActiveDrain = {
 	readonly reject: (reason: unknown) => void;
 	readonly selectedTokens: Set<PersistenceWorkToken>;
 	mode: PersistenceSelectionMode;
+	/** Whether an explicit join already gave failed writes the one extra attempt cycle. */
+	extraCycleGranted: boolean;
 	backgroundObserved: boolean;
 	retainedNewFailure: boolean;
 	stalledWrite: PersistenceWriteTimeoutError | null;
-	/** Whether the stalled write is retained as failed; `false` when a newer version replaced it. */
+	/** Whether its failure is retained; `false` when a newer version replaced it during a call. */
 	stalledWriteRetained: boolean;
 	/** Oldest stall of the closed gate that stopped this generation before its work ran out. */
 	gateError: PersistenceWriteTimeoutError | null;
-	inFlightWork: PersistenceWork | null;
+	/** Write that owns the one backend slot; `release` lets the drain go on. */
+	inFlight: { readonly work: PersistenceWork; readonly release: () => void } | null;
+	/** Unexpected error of a write; the generation rejects with it once no write is unfinished. */
+	fault: { readonly reason: unknown } | null;
 	settlement: DrainSettlement | null;
 };
+
+type SendStep = {
+	readonly kind: 'send';
+	readonly work: PersistenceWork;
+	/** Starts the write, or resumes one whose retry is due. */
+	readonly start: () => void;
+};
+
+type DrainStep = SendStep | { readonly kind: 'awaitClear' | 'awaitRetry' | 'close' };
 
 type SessionBarrierState = {
 	tail: Promise<void>;
 	pendingOwners: number;
+	/** Set while a reset waits for the session's work and clears it: failed attempts are final. */
+	resetting?: boolean;
 };
+
+/** One barrier that the current async chain runs under, inside the barrier it was opened in. */
+type BarrierOwnership = ExpiringContext<BarrierOwnership> & { readonly sessionId: SessionId };
 
 type DrainTermination =
 	{ readonly kind: 'result' } | { readonly kind: 'fault'; readonly fault: unknown };
@@ -160,16 +207,22 @@ export class PersistenceBuffer {
 	private readonly _maxPendingThoughtsPerSession: number;
 	private readonly _queue: PersistenceWorkQueue;
 	private readonly _writer: PersistenceWriter;
+	private readonly _yieldTurn: PersistenceYield;
 	private _eventEmitter: PersistenceEventEmitter | null;
 	private readonly _logger: Logger;
 
 	private _flushTimer: ReturnType<typeof setInterval> | null = null;
 	private _activeDrain: ActiveDrain | null = null;
+	/** Writes of the active drain that wait for their next attempt. */
+	private readonly _retryWaits = new PersistenceRetryWaits();
+	/** Set while the active drain has nothing to send until a retry is due or work arrives. */
+	private _resumeDrain: (() => void) | null = null;
 	/** While closed, no backend call is dispatched: at most one call is ever in flight. */
 	private readonly _writeGate = new PersistenceWriteGate();
 	private readonly _sessionBarriers = new Map<SessionId, SessionBarrierState>();
-	private readonly _sessionBarrierOwnership = new AsyncLocalStorage<ReadonlySet<SessionId>>();
-	private readonly _sessionProgressWaiters = new Map<SessionId, Set<() => void>>();
+	private readonly _sessionBarrierOwnership = new AsyncLocalStorage<BarrierOwnership>();
+	/** Barriers by the session they wait for; a global reset waits under `undefined`. */
+	private readonly _sessionProgressWaiters = new Map<SessionId | undefined, Set<() => void>>();
 	private readonly _quarantine = new PersistenceQuarantine();
 	private _globalResetTail: Promise<void> = Promise.resolve();
 	private _globalResetOwners = 0;
@@ -188,7 +241,8 @@ export class PersistenceBuffer {
 		this._queue = new PersistenceWorkQueue(
 			config.durableHistorySize,
 			config.persistBranches,
-			backgroundRetrySchedule(config.clock ?? SYSTEM_CLOCK, config.flushInterval)
+			backgroundRetrySchedule(config.clock ?? SYSTEM_CLOCK, config.flushInterval),
+			(sessionId) => this._isResetQuarantined(sessionId)
 		);
 		this._bufferSize = config.bufferSize;
 		this._flushInterval = config.flushInterval;
@@ -196,12 +250,16 @@ export class PersistenceBuffer {
 			config.maxPendingThoughtsPerSession ?? DEFAULT_MAX_PENDING_THOUGHTS_PER_SESSION;
 		this._eventEmitter = config.eventEmitter ?? null;
 		this._logger = config.logger ?? new NullLogger();
+		this._yieldTurn = config.yieldTurn ?? eventLoopTurn;
 		this._writer = new PersistenceWriter({
 			persistence: config.persistence,
 			maxRetries: config.maxRetries,
 			delay: config.delay,
 			writeTimeout: config.writeTimeout,
-			admitRetry: () => this._retryAdmitted(),
+			followersOf: (work) => this._queue.followersOf(work),
+			onBatchRefused: (work, followers, reason) => this._logRefusedBatch(work, followers, reason),
+			waitForRetry: (work, delay) => this._beginRetryWait(work, delay),
+			admitRetry: (work) => this._retryAdmitted(work),
 		});
 	}
 
@@ -237,6 +295,21 @@ export class PersistenceBuffer {
 		this._eventEmitter = emitter;
 	}
 
+	/** Makes the frozen copy {@link bufferThought} and {@link bufferBacktrack} store as it is. */
+	public prepareThought(thought: ThoughtData): ThoughtData {
+		return this._queue.prepareThought(thought);
+	}
+
+	/** @see PersistenceWorkQueue.shareThoughtCopy */
+	public shareThoughtCopy(live: ThoughtData, prepared: ThoughtData): void {
+		this._queue.shareThoughtCopy(live, prepared);
+	}
+
+	/** @see PersistenceWorkQueue.forgetThoughtCopy */
+	public forgetThoughtCopy(live: ThoughtData): void {
+		this._queue.forgetThoughtCopy(live);
+	}
+
 	/**
 	 * Accepts a thought with authoritative session attribution.
 	 *
@@ -249,6 +322,7 @@ export class PersistenceBuffer {
 	public bufferThought(sessionId: SessionId, thought: ThoughtData): void {
 		this._assertSessionAdmissionOpen(sessionId);
 		this._queue.enqueueThought(sessionId, thought);
+		this._wakeDrain();
 		if (this._queue.pendingThoughtCount >= this._bufferSize) this._triggerBackgroundDrain();
 	}
 
@@ -259,6 +333,7 @@ export class PersistenceBuffer {
 	): void {
 		this._assertSessionAdmissionOpen(sessionId);
 		this._queue.enqueueBacktrack(sessionId, thought, targetThoughtId);
+		this._wakeDrain();
 		if (this._queue.pendingThoughtCount >= this._bufferSize) this._triggerBackgroundDrain();
 	}
 
@@ -267,7 +342,7 @@ export class PersistenceBuffer {
 	 *
 	 * @param sessionId - Session that owns the branch.
 	 * @param branchId - Stable branch coordinate.
-	 * @param thoughts - Branch snapshot copied by the queue.
+	 * @param thoughts - Live branch; the queue shares the copies of thoughts it knows.
 	 */
 	public bufferBranch(
 		sessionId: SessionId,
@@ -276,6 +351,7 @@ export class PersistenceBuffer {
 	): void {
 		this._assertSessionAdmissionOpen(sessionId);
 		this._queue.replaceBranch(sessionId, branchId, thoughts);
+		this._wakeDrain();
 	}
 
 	/**
@@ -285,28 +361,31 @@ export class PersistenceBuffer {
 	public deleteBranch(sessionId: SessionId, branchId: BranchId): void {
 		this._assertSessionAdmissionOpen(sessionId);
 		this._queue.deleteBranch(sessionId, branchId);
+		this._wakeDrain();
 	}
 
 	/**
 	 * Accepts the latest edge snapshot for one session.
 	 *
 	 * @param sessionId - Session that owns the edges.
-	 * @param edges - Edge snapshot copied by the queue.
+	 * @param edges - Live edges; the queue copies the new ones.
 	 */
 	public bufferEdges(sessionId: SessionId, edges: readonly Edge[]): void {
 		this._assertSessionAdmissionOpen(sessionId);
 		this._queue.replaceEdges(sessionId, edges);
+		this._wakeDrain();
 	}
 
 	/**
 	 * Accepts the latest summary snapshot for one session.
 	 *
 	 * @param sessionId - Session that owns the summaries.
-	 * @param summaries - Summary snapshot copied by the queue.
+	 * @param summaries - Live summaries; the queue copies the new ones.
 	 */
 	public bufferSummaries(sessionId: SessionId, summaries: readonly Summary[]): void {
 		this._assertSessionAdmissionOpen(sessionId);
 		this._queue.replaceSummaries(sessionId, summaries);
+		this._wakeDrain();
 	}
 
 	/** Rejects synchronously when lifecycle coordination has closed persistence admission. */
@@ -355,7 +434,9 @@ export class PersistenceBuffer {
 	}
 
 	/**
-	 * Starts or joins an explicit global drain generation.
+	 * Starts or joins an explicit global drain generation. Writes that a joined generation failed
+	 * before the call get one more attempt cycle, once per generation. Work of a session whose reset
+	 * failed is never sent, and the promise rejects as long as there is some.
 	 *
 	 * @returns The exact shared promise for the active generation.
 	 */
@@ -388,6 +469,7 @@ export class PersistenceBuffer {
 		if (timeoutMs === undefined) return this.drain();
 		const outcome = await callWithinDeadline(() => this.drain(), timeoutMs);
 		this._dispatchSealed = true;
+		this._endRefusedRetryWaits();
 		switch (outcome.kind) {
 			case 'fulfilled':
 				return;
@@ -427,7 +509,8 @@ export class PersistenceBuffer {
 	): unknown {
 		if (reason instanceof PersistenceDrainError) {
 			const failures = reason.failures.filter((failure) => failure.sessionId === sessionId);
-			if (failures.length > 0) return new PersistenceDrainError(failures);
+			const withheld = reason.withheldSessions.filter((kept) => kept === sessionId);
+			if (failures.length + withheld.length > 0) return this._drainError(failures, withheld);
 		} else if (!(reason instanceof PersistenceWriteTimeoutError)) {
 			return reason;
 		}
@@ -464,9 +547,8 @@ export class PersistenceBuffer {
 			this._shutdownSealed ||
 			this._dispatchBlocked() ||
 			this._globalResetOwners > 0 ||
-			this._globalQuarantined ||
 			this._sessionBarriers.has(sessionId) ||
-			this._quarantine.hasResetFailure(sessionId) ||
+			this._isResetQuarantined(sessionId) ||
 			this._queue.hasSessionTerminalFailure(sessionId)
 		);
 	}
@@ -476,8 +558,24 @@ export class PersistenceBuffer {
 	 * happened before any barrier of this buffer ran: an invalid reset, or capacity eviction.
 	 */
 	public quarantineFailedSession(sessionId: SessionId, phase: SessionFailurePhase): void {
-		if (phase === 'reset_failed') this._quarantine.addResetFailure(sessionId);
+		if (phase === 'reset_failed') this._quarantineAfterReset(sessionId);
 		else this._quarantine.addEvictionFailure(sessionId);
+	}
+
+	/** Closes admission after a failed reset and withholds what its scope has queued. */
+	private _quarantineAfterReset(sessionId: SessionId | undefined): void {
+		if (sessionId === undefined) this._globalQuarantined = true;
+		else this._quarantine.addResetFailure(sessionId);
+		this._endRefusedRetryWaits();
+	}
+
+	/**
+	 * Whether the session's queued writes may not be sent, because its reset or the last one of all
+	 * sessions failed. They were to be deleted, and the failed clear may have removed what they build
+	 * on. They stay queued and counted until a successful reset discards them.
+	 */
+	private _isResetQuarantined(sessionId: SessionId): boolean {
+		return this._globalQuarantined || this._quarantine.hasResetFailure(sessionId);
 	}
 
 	/**
@@ -492,19 +590,13 @@ export class PersistenceBuffer {
 		operation: () => Promise<T>,
 		options: SessionEvictionBarrierOptions = {}
 	): Promise<T> {
-		if (
-			this._globalResetOwners > 0 ||
-			this._globalQuarantined ||
-			this._quarantine.hasResetFailure(sessionId)
-		) {
+		if (this._globalResetOwners > 0 || this._isResetQuarantined(sessionId)) {
 			return Promise.reject(new PersistenceSessionAdmissionClosedError(sessionId));
 		}
-		const currentOwnership = this._sessionBarrierOwnership.getStore();
-		if (currentOwnership?.has(sessionId) === true) {
+		const ownership = this._openBarrierOwnership(sessionId);
+		if (ownership === null) {
 			return Promise.reject(new PersistenceSessionBarrierReentrancyError(sessionId));
 		}
-		const operationOwnership = new Set(currentOwnership);
-		operationOwnership.add(sessionId);
 		const state = this._sessionBarriers.get(sessionId) ?? {
 			tail: Promise.resolve(),
 			pendingOwners: 0,
@@ -518,7 +610,7 @@ export class PersistenceBuffer {
 					sessionId,
 					options.retry === true ? 'background' : 'explicit'
 				);
-				const value = await this._sessionBarrierOwnership.run(operationOwnership, operation);
+				const value = await this._sessionBarrierOwnership.run(ownership, operation);
 				this._queue.forgetQuiescentSession(sessionId);
 				this._quarantine.liftEvictionFailure(sessionId);
 				return value;
@@ -526,6 +618,7 @@ export class PersistenceBuffer {
 				this._quarantine.addEvictionFailure(sessionId);
 				throw error;
 			} finally {
+				finishContext(ownership);
 				state.pendingOwners -= 1;
 				if (state.pendingOwners === 0) this._sessionBarriers.delete(sessionId);
 			}
@@ -568,12 +661,10 @@ export class PersistenceBuffer {
 	 * attempts to reacquire `sessionId`.
 	 */
 	public withSessionBarrier<T>(sessionId: SessionId, operation: () => Promise<T>): Promise<T> {
-		const currentOwnership = this._sessionBarrierOwnership.getStore();
-		if (currentOwnership?.has(sessionId) === true) {
+		const ownership = this._openBarrierOwnership(sessionId);
+		if (ownership === null) {
 			return Promise.reject(new PersistenceSessionBarrierReentrancyError(sessionId));
 		}
-		const operationOwnership = new Set(currentOwnership);
-		operationOwnership.add(sessionId);
 
 		const state = this._sessionBarriers.get(sessionId) ?? {
 			tail: Promise.resolve(),
@@ -585,8 +676,9 @@ export class PersistenceBuffer {
 		const result = state.tail.then(async () => {
 			try {
 				await this._awaitSessionQuiescence(sessionId);
-				return await this._sessionBarrierOwnership.run(operationOwnership, operation);
+				return await this._sessionBarrierOwnership.run(ownership, operation);
 			} finally {
+				finishContext(ownership);
 				state.pendingOwners -= 1;
 				if (state.pendingOwners === 0) this._sessionBarriers.delete(sessionId);
 			}
@@ -600,19 +692,18 @@ export class PersistenceBuffer {
 
 	/**
 	 * Runs a scoped reset, retaining admission quarantine on failure.
-	 * A retry may pass retained write failures because successful durable deletion
+	 * The first reset sends retained failures once more; a retry after a failed one sends nothing.
+	 * Either may pass writes that are left, because successful durable deletion
 	 * invalidates those stale queue entries before admission reopens.
 	 */
 	public withSessionResetBarrier<T>(sessionId: SessionId, operation: () => Promise<T>): Promise<T> {
 		if (this._globalResetOwners > 0 || this._globalQuarantined) {
 			return Promise.reject(new PersistenceSessionAdmissionClosedError(sessionId));
 		}
-		const currentOwnership = this._sessionBarrierOwnership.getStore();
-		if (currentOwnership?.has(sessionId) === true) {
+		const ownership = this._openBarrierOwnership(sessionId);
+		if (ownership === null) {
 			return Promise.reject(new PersistenceSessionBarrierReentrancyError(sessionId));
 		}
-		const operationOwnership = new Set(currentOwnership);
-		operationOwnership.add(sessionId);
 		const state = this._sessionBarriers.get(sessionId) ?? {
 			tail: Promise.resolve(),
 			pendingOwners: 0,
@@ -622,6 +713,8 @@ export class PersistenceBuffer {
 
 		const result = state.tail.then(async () => {
 			try {
+				state.resetting = true;
+				this._endRefusedRetryWaits();
 				try {
 					await this._awaitSessionQuiescence(sessionId);
 				} catch (error) {
@@ -629,16 +722,18 @@ export class PersistenceBuffer {
 				}
 				return await this._runResetOperation(
 					sessionId,
-					() => this._sessionBarrierOwnership.run(operationOwnership, operation),
+					() => this._sessionBarrierOwnership.run(ownership, operation),
 					() => {
 						this._queue.discardSession(sessionId);
 						this._quarantine.lift(sessionId);
 					}
 				);
 			} catch (error) {
-				this._quarantine.addResetFailure(sessionId);
+				this._quarantineAfterReset(sessionId);
 				throw error;
 			} finally {
+				state.resetting = false;
+				finishContext(ownership);
 				state.pendingOwners -= 1;
 				if (state.pendingOwners === 0) this._sessionBarriers.delete(sessionId);
 			}
@@ -650,9 +745,24 @@ export class PersistenceBuffer {
 		return result;
 	}
 
+	/**
+	 * Opens the ownership a new barrier runs under. It ends when the barrier is released, so code
+	 * that outlives the callback, like a timer it started, can acquire the session again.
+	 *
+	 * @returns null when the calling async chain still holds a barrier of `sessionId`.
+	 */
+	private _openBarrierOwnership(sessionId: SessionId): BarrierOwnership | null {
+		const outer = runningContext(this._sessionBarrierOwnership.getStore());
+		for (let held = outer; held !== undefined; held = runningContext(held.outer)) {
+			if (held.sessionId === sessionId) return null;
+		}
+		return { sessionId, outer, finished: false };
+	}
+
 	/** Runs a trusted global reset behind a global admission barrier. */
 	public withGlobalResetBarrier<T>(operation: () => Promise<T>): Promise<T> {
 		this._globalResetOwners += 1;
+		this._endRefusedRetryWaits();
 		const prior = this._globalResetTail;
 		const result = prior.then(async () => {
 			try {
@@ -669,7 +779,7 @@ export class PersistenceBuffer {
 					this._globalQuarantined = false;
 				});
 			} catch (error) {
-				this._globalQuarantined = true;
+				this._quarantineAfterReset(undefined);
 				throw error;
 			} finally {
 				this._globalResetOwners -= 1;
@@ -689,15 +799,24 @@ export class PersistenceBuffer {
 			quarantinedSessionCount: this._quarantine.resetFailedCount,
 			evictionRetrySessionCount: this._quarantine.evictionRetryCount,
 			blockedSessionCount: this._queue.blockedSessionCount,
-			retainedFailureCount: this._queue.currentFailures().length,
+			retainedFailureCount: this._queue.retainedFailureCount,
 			pendingThoughtCount: this._queue.pendingThoughtCount,
 		});
 	}
 
+	/**
+	 * An explicit caller expects failures to be tried after its call. The first one that joins after
+	 * a write of the generation failed grants all of them one more attempt cycle, and every later
+	 * caller shares it: a cycle per caller would never end while rejected thoughts keep joining.
+	 */
 	private _joinOrStart(mode: PersistenceSelectionMode): ActiveDrain {
 		const active = this._activeDrain;
 		if (active !== null) {
-			if (mode === 'explicit') active.mode = mode;
+			if (mode === 'explicit') {
+				active.mode = mode;
+				active.extraCycleGranted ||= this._queue.rearmFailures(active.selectedTokens);
+			}
+			this._wakeDrain();
 			return active;
 		}
 
@@ -728,12 +847,14 @@ export class PersistenceBuffer {
 			reject: rejectGeneration,
 			selectedTokens: new Set<PersistenceWorkToken>(),
 			mode,
+			extraCycleGranted: false,
 			backgroundObserved: false,
 			retainedNewFailure: false,
 			stalledWrite: null,
 			stalledWriteRetained: false,
 			gateError: null,
-			inFlightWork: null,
+			inFlight: null,
+			fault: null,
 			settlement: null,
 		};
 	}
@@ -748,50 +869,213 @@ export class PersistenceBuffer {
 
 	private async _runDrain(generation: ActiveDrain): Promise<void> {
 		while (true) {
-			while (this._writeGate.clearInFlight && !this._writeGate.isClosed) {
-				await this._writeGate.clearsSettled();
+			const step = this._nextStep(generation);
+			switch (step.kind) {
+				case 'send':
+					await this._send(generation, step);
+					// A clear, a stall or the shutdown seal may begin in this turn: the next step checks again.
+					if (this._hasMoreToSend(generation)) await this._yieldTurn();
+					break;
+				case 'awaitClear':
+					await this._writeGate.clearsSettled();
+					break;
+				case 'awaitRetry':
+					await new Promise<void>((resolve) => {
+						this._resumeDrain = resolve;
+					});
+					break;
+				case 'close':
+					if (generation.fault !== null) throw generation.fault.reason;
+					generation.gateError = this._writeGate.oldestError() ?? null;
+					this._closeGeneration(generation, { kind: 'result' });
+					return;
+				default:
+					assertNever(step);
 			}
-			if (this._dispatchBlocked()) {
-				generation.gateError = this._writeGate.oldestError() ?? null;
-				this._closeGeneration(generation, { kind: 'result' });
-				return;
-			}
-			const work = this._queue.nextEligibleWork(generation.selectedTokens, generation.mode);
-			if (work === undefined) {
-				this._closeGeneration(generation, { kind: 'result' });
-				return;
-			}
-
-			generation.inFlightWork = work;
-			const result = await this._writer.write(work);
-			this._acknowledge(generation, work, result);
-			generation.inFlightWork = null;
-			this._notifySessionProgress();
 		}
+	}
+
+	/** Decides what the drain does next. Retries that are due go before writes never sent. */
+	private _nextStep(generation: ActiveDrain): DrainStep {
+		const idle: DrainStep = { kind: this._retryWaits.size > 0 ? 'awaitRetry' : 'close' };
+		if (generation.fault !== null) return idle;
+		const retry = this._retryWaits.takeDue();
+		if (retry !== undefined) return { kind: 'send', work: retry.work, start: retry.resume };
+		if (this._writeGate.clearInFlight && !this._writeGate.isClosed) return { kind: 'awaitClear' };
+		if (this._dispatchBlocked()) return idle;
+		const work = this._queue.nextEligibleWork(generation.selectedTokens, generation.mode);
+		if (work === undefined) return idle;
+		return { kind: 'send', work, start: () => this._startWrite(generation, work) };
+	}
+
+	/**
+	 * Gives the one backend slot to a write.
+	 *
+	 * @returns A promise that settles when the slot is free again, because the write is finished or
+	 * waits for its next attempt.
+	 */
+	private _send(generation: ActiveDrain, { work, start }: SendStep): Promise<void> {
+		return new Promise((release) => {
+			generation.inFlight = { work, release };
+			start();
+		});
+	}
+
+	private _releaseSlot(generation: ActiveDrain, work: PersistenceWork): void {
+		const { inFlight } = generation;
+		if (inFlight?.work !== work) return;
+		generation.inFlight = null;
+		inFlight.release();
+	}
+
+	private _startWrite(generation: ActiveDrain, work: PersistenceWork): void {
+		this._writer
+			.write(work)
+			.then((result) => {
+				this._acknowledge(generation, work, result);
+				this._forgetRetryWait(work.sessionId);
+				this._finishWrite(generation, work);
+			})
+			.catch((reason: unknown) => {
+				generation.fault ??= { reason };
+				this._forgetRetryWait(work.sessionId);
+				this._endRefusedRetryWaits();
+				this._finishWrite(generation, work);
+			});
+	}
+
+	private _finishWrite(generation: ActiveDrain, work: PersistenceWork): void {
+		this._releaseSlot(generation, work);
+		this._notifySessionProgress();
+		this._wakeDrain();
+	}
+
+	/** Frees the backend slot for other sessions while `work` waits for its next attempt. */
+	private _beginRetryWait(work: PersistenceWork, delay: Promise<void>): Promise<void> {
+		const resumed = this._retryWaits.begin(work, delay, () => this._wakeDrain());
+		this._queue.beginRetryWait(work);
+		this._endRefusedRetryWaits();
+		if (this._activeDrain !== null) this._releaseSlot(this._activeDrain, work);
+		return resumed;
+	}
+
+	private _forgetRetryWait(sessionId: SessionId): void {
+		this._retryWaits.finish(sessionId);
+		this._queue.endRetryWait(sessionId);
+	}
+
+	/** Ends the wait of every write that may not be sent again; each is then retained as failed. */
+	private _endRefusedRetryWaits(): void {
+		this._retryWaits.end((sessionId) => this._refusesRetry(sessionId));
+		this._wakeDrain();
+	}
+
+	/** Makes the drain, and a retry that waits behind a clear, look again at what they may do. */
+	private _wakeDrain(): void {
+		this._writeGate.recheckClears();
+		this._resumeDrain?.();
+		this._resumeDrain = null;
+	}
+
+	/**
+	 * The last write needs no turn after it: the generation closes without another selection. Retries
+	 * that come due together would otherwise run one after the other before any other timer.
+	 */
+	private _hasMoreToSend(generation: ActiveDrain): boolean {
+		return (
+			!this._dispatchBlocked() &&
+			(this._retryWaits.size > 0 ||
+				this._queue.hasEligibleWork(generation.selectedTokens, generation.mode))
+		);
 	}
 
 	private _acknowledge(
 		generation: ActiveDrain,
 		work: PersistenceWork,
-		result: PersistenceWriteResult
+		{ failure, followers }: PersistenceWriteResult
 	): void {
-		if (result === true) {
-			this._queue.acknowledgeSuccess(work);
+		if (failure === undefined) {
+			this._acknowledgeSaved(work, followers);
 			return;
 		}
-		if (this._queue.acknowledgeFailure(work, result)) generation.retainedNewFailure = true;
-		if (result.cause instanceof PersistenceWriteTimeoutError) {
+		const newlyRetained = this._queue.acknowledgeFailure(work, failure);
+		if (newlyRetained) generation.retainedNewFailure = true;
+		if (failure.cause instanceof PersistenceWriteTimeoutError) {
 			generation.stalledWriteRetained = this._queue.isRetainedFailure(work);
-			this._closeWriteGate(generation, { kind: 'work', work, error: result.cause });
+			this._closeWriteGate(generation, { kind: 'work', work, followers, error: failure.cause });
+		} else if (newlyRetained) {
+			this._logRetainedFailure(failure);
 		}
+	}
+
+	/** Acknowledges a write and the thoughts that the same call saved, in accepted order. */
+	private _acknowledgeSaved(work: PersistenceWork, followers: readonly ThoughtWork[]): void {
+		this._queue.acknowledgeSuccess(work);
+		for (const follower of followers) this._queue.acknowledgeSuccess(follower);
+	}
+
+	/** No failure yet: the first thought is sent again alone, and only that attempt counts. */
+	private _logRefusedBatch(
+		{ sessionId }: PersistenceWork,
+		followers: readonly ThoughtWork[],
+		reason: unknown
+	): void {
+		const error = LoggedPersistenceCause.from(reason);
+		this._logger.debug(
+			'Persistence backend refused several thoughts at once; the first goes alone',
+			{
+				sessionId,
+				thoughts: followers.length + 1,
+				code: error.rootCode,
+				error,
+			}
+		);
+	}
+
+	/** Written once per failure: later attempts of the same write, or of its replacement, are silent. */
+	private _logRetainedFailure(failure: PersistenceWorkFailure): void {
+		const error = LoggedPersistenceCause.from(failure.cause);
+		this._logger.error('Persistence write failed; it is kept and retried', {
+			sessionId: failure.sessionId,
+			kind: failure.kind,
+			attempts: failure.attempts,
+			heldWrites: this._queue.heldWriteCount(failure),
+			code: error.rootCode,
+			error,
+		});
+	}
+
+	/**
+	 * @param failures - Failures of the generation or session that the error is for.
+	 * @param withheld - Sessions whose queued work is withheld; their older failures are added, so
+	 * that the error still says why the work was not saved.
+	 */
+	private _drainError(
+		failures: readonly PersistenceWorkFailure[],
+		withheld: readonly SessionId[] = []
+	): PersistenceDrainError {
+		const known = new Set(failures.map(({ token }) => token));
+		const older = withheld
+			.flatMap((sessionId) => this._queue.currentFailures(undefined, sessionId))
+			.filter(({ token }) => !known.has(token));
+		const all = [...failures, ...older];
+		const held = all.map((failure) => this._queue.heldWriteCount(failure));
+		return new PersistenceDrainError(
+			all,
+			held.reduce((sum, count) => sum + count, 0),
+			withheld
+		);
 	}
 
 	/**
 	 * Background generations report a failure only when it is first retained, not per retry.
 	 * A timed-out write that left nothing retained, because a newer version replaced it, is
-	 * reported once by the generation that dispatched it.
+	 * reported once by the generation that dispatched it. Withheld work alone is no report: nothing
+	 * was tried, and the failed reset and readiness already tell of it.
 	 */
 	private _reportsFailures(generation: ActiveDrain): boolean {
+		const { failures } = this._queue.generationResult(generation.selectedTokens);
+		if (failures.length === 0 && generation.stalledWrite === null) return false;
 		return (
 			generation.mode === 'explicit' ||
 			generation.retainedNewFailure ||
@@ -808,22 +1092,36 @@ export class PersistenceBuffer {
 	}
 
 	/**
-	 * Answers a write's retry attempt under the rules of a first dispatch. While a clear is in
-	 * flight and the gate is open the answer is that clear's settlement, and the writer asks again
-	 * afterwards. Otherwise the answer is final and synchronous, so a reset that waited on the same
-	 * clear cannot start its own clear between an admission and the writer's dispatch.
+	 * Answers a write's retry attempt, which already holds the backend slot, under the rules of a
+	 * first dispatch. While a clear is in flight and the gate is open the answer is that clear's
+	 * settlement, and the writer asks again afterwards. Otherwise the answer is final and
+	 * synchronous, so a reset that waited on the same clear cannot start its own clear between an
+	 * admission and the writer's dispatch.
 	 */
-	private _retryAdmitted(): PersistenceRetryAdmission {
-		if (this._writeGate.clearInFlight && !this._writeGate.isClosed) {
-			return this._writeGate.clearsSettled();
-		}
-		return !this._dispatchBlocked();
+	private _retryAdmitted({ sessionId }: PersistenceWork): PersistenceRetryAdmission {
+		if (this._retryWaits.isEnded(sessionId) || this._refusesRetry(sessionId)) return false;
+		if (this._writeGate.clearInFlight) return this._writeGate.clearsSettled();
+		this._queue.resumeRetry(sessionId);
+		return true;
 	}
 
-	private _closeWriteGate(
-		generation: ActiveDrain,
-		stalled: Extract<StalledCall, { kind: 'work' }>
-	): void {
+	/**
+	 * Whether a write of the session that failed an attempt is given up instead of retried: a call
+	 * is stalled, dispatch is sealed, the drain broke down, or a reset is about to clear the session
+	 * or has failed to.
+	 */
+	private _refusesRetry(sessionId: SessionId): boolean {
+		return (
+			this._writeGate.isClosed ||
+			this._dispatchSealed ||
+			this._globalResetOwners > 0 ||
+			this._sessionBarriers.get(sessionId)?.resetting === true ||
+			this._isResetQuarantined(sessionId) ||
+			(this._activeDrain !== null && this._activeDrain.fault !== null)
+		);
+	}
+
+	private _closeWriteGate(generation: ActiveDrain, stalled: StalledWrite): void {
 		generation.stalledWrite = stalled.error;
 		this._logger.warn('Persistence write timed out; later writes wait until it settles', {
 			sessionId: stalled.work.sessionId,
@@ -836,8 +1134,9 @@ export class PersistenceBuffer {
 
 	/**
 	 * Runs a reset barrier's operation, its backend clear, as the only clear in flight, and
-	 * applies `commit` on success. No write is dispatched until both are done, so a retained
-	 * write of the reset scope cannot land after the clear. A clear that outlived the write
+	 * applies `commit` on success. No write is dispatched until both are done, and the clear starts
+	 * only once no write of the reset scope is unfinished: another drain may have sent a retained one
+	 * again after the barrier stopped waiting. So no write of the scope can land after the clear. A clear that outlived the write
 	 * deadline keeps running, so it then closes the gate like a stalled write until its real
 	 * outcome settles. A reset that waited behind another clear across the shutdown seal is
 	 * refused before its clear starts, as a failed reset of `sessionId` (undefined: global).
@@ -847,7 +1146,11 @@ export class PersistenceBuffer {
 		operation: () => Promise<T>,
 		commit: () => void
 	): Promise<T> {
-		while (this._writeGate.clearInFlight) await this._writeGate.clearsSettled();
+		// No await may sit between the last of these checks and the start of the clear.
+		while (this._writeGate.clearInFlight || this._hasUnfinishedWrite(sessionId)) {
+			if (this._writeGate.clearInFlight) await this._writeGate.clearsSettled();
+			else await this._waitForSessionProgress(sessionId);
+		}
 		if (this._shutdownSealed) throw new SessionLifecycleClosedError(sessionId, 'shutting_down');
 		this._assertWriteGateOpen();
 		const finishClear = this._writeGate.beginClear();
@@ -857,6 +1160,8 @@ export class PersistenceBuffer {
 			return value;
 		} catch (error) {
 			this._closeWriteGateOnClear(error);
+			// Before the clear ends: a drain that waits for it selects its next write at once.
+			this._quarantineAfterReset(sessionId);
 			throw error;
 		} finally {
 			finishClear();
@@ -872,6 +1177,7 @@ export class PersistenceBuffer {
 
 	private _holdGateUntilSettled(stalled: StalledCall): void {
 		this._writeGate.close(stalled);
+		this._endRefusedRetryWaits();
 		void stalled.error.lateOutcome.then((outcome) => this._reopenWriteGate(stalled, outcome));
 	}
 
@@ -882,7 +1188,7 @@ export class PersistenceBuffer {
 	private _reopenWriteGate(stalled: StalledCall, outcome: PersistenceCallOutcome): void {
 		switch (stalled.kind) {
 			case 'work':
-				this._applyLateWriteOutcome(stalled.work, outcome);
+				this._applyLateWriteOutcome(stalled, outcome);
 				break;
 			case 'clear':
 				this._logger.info('Timed-out persistence reset clear settled', {
@@ -897,10 +1203,13 @@ export class PersistenceBuffer {
 		this._notifySessionProgress();
 	}
 
-	private _applyLateWriteOutcome(work: PersistenceWork, outcome: PersistenceCallOutcome): void {
+	private _applyLateWriteOutcome(
+		{ work, followers }: StalledWrite,
+		outcome: PersistenceCallOutcome
+	): void {
 		switch (outcome.kind) {
 			case 'fulfilled':
-				this._queue.acknowledgeSuccess(work);
+				this._acknowledgeSaved(work, followers);
 				break;
 			case 'rejected':
 				this._queue.replaceFailureCause(work, outcome.reason);
@@ -934,7 +1243,7 @@ export class PersistenceBuffer {
 				assertNever(termination);
 		}
 
-		generation.inFlightWork = null;
+		generation.inFlight = null;
 		generation.settlement = settlement;
 		this._activeDrain = null;
 		this._notifySessionProgress();
@@ -963,14 +1272,17 @@ export class PersistenceBuffer {
 	 * retained because a newer version superseded that write while its call was in flight.
 	 * Neither does one that the closed gate stopped: it rejects with the gate's oldest stall. One
 	 * that the shutdown dispatch seal stopped with work still eligible rejects as lifecycle-closed.
+	 * An explicit one also rejects while work is withheld: its caller asked for everything to be saved.
 	 */
 	private _generationSettlement(generation: ActiveDrain): DrainSettlement {
 		const { failures } = this._queue.generationResult(generation.selectedTokens);
+		const withheld = generation.mode === 'explicit' ? this._queue.withheldSessions() : [];
 		if (failures.length > 0) {
-			return { kind: 'rejected', reason: new PersistenceDrainError(failures) };
+			return { kind: 'rejected', reason: this._drainError(failures, withheld) };
 		}
 		const timeout = generation.stalledWrite ?? generation.gateError;
 		if (timeout !== null) return { kind: 'rejected', reason: timeout };
+		if (withheld.length > 0) return { kind: 'rejected', reason: this._drainError([], withheld) };
 		if (
 			this._dispatchSealed &&
 			this._queue.hasEligibleWork(generation.selectedTokens, generation.mode)
@@ -1015,7 +1327,10 @@ export class PersistenceBuffer {
 		) {
 			return { kind: 'rejected', reason: generation.settlement.reason };
 		}
-		if (generation.inFlightWork?.sessionId === sessionId) return { kind: 'pending' };
+		if (this._hasUnfinishedWrite(sessionId)) return { kind: 'pending' };
+		if (this._isResetQuarantined(sessionId) && this._queue.hasSessionWork(sessionId)) {
+			return { kind: 'rejected', reason: this._drainError([], [sessionId]) };
+		}
 		if (this._queue.hasEligibleWork(generation.selectedTokens, generation.mode, sessionId)) {
 			return { kind: 'pending' };
 		}
@@ -1025,15 +1340,21 @@ export class PersistenceBuffer {
 			generation.mode === 'background' ? undefined : generation.selectedTokens,
 			sessionId
 		);
-		if (failures.length > 0)
-			return { kind: 'rejected', reason: new PersistenceDrainError(failures) };
+		if (failures.length > 0) return { kind: 'rejected', reason: this._drainError(failures) };
 		const blocking = this._queue.blockingFailure(sessionId);
 		return blocking === undefined
 			? { kind: 'resolved' }
-			: { kind: 'rejected', reason: new PersistenceDrainError([blocking]) };
+			: { kind: 'rejected', reason: this._drainError([blocking]) };
 	}
 
-	private _waitForSessionProgress(sessionId: SessionId): Promise<void> {
+	/** Whether a write of the session, or of any session, is in flight or waits for its retry. */
+	private _hasUnfinishedWrite(sessionId: SessionId | undefined): boolean {
+		const inFlight = this._activeDrain?.inFlight ?? null;
+		if (sessionId === undefined) return inFlight !== null || this._retryWaits.size > 0;
+		return inFlight?.work.sessionId === sessionId || this._retryWaits.has(sessionId);
+	}
+
+	private _waitForSessionProgress(sessionId: SessionId | undefined): Promise<void> {
 		return new Promise((resolve) => {
 			const waiters = this._sessionProgressWaiters.get(sessionId) ?? new Set<() => void>();
 			waiters.add(resolve);

@@ -62,6 +62,72 @@ describe('sanitize', () => {
 		});
 	});
 
+	describe('stripDangerousTags on hostile input', () => {
+		const SIZE = 10 * 1024 * 1024;
+		const fill = (unit: string) => unit.repeat(Math.ceil(SIZE / unit.length));
+
+		it.each([
+			['a tag that is never closed', `<script${fill(' ')}`],
+			['a tag that is never closed, after a closed one', `<b>${`<script ${fill('a')}`}`],
+			['repeated openings', fill('<form ')],
+			['repeated openings without attributes', fill('<form')],
+			['repeated closing tags cut short', fill('</form\n')],
+			['whitespace between unrelated brackets', `<${fill('\t')}`],
+		])('keeps 10 MiB of %s', (_kind, input) => {
+			expect(stripDangerousTags(input) === input).toBe(true);
+			expect(sanitizeString(input) === input).toBe(true);
+		});
+
+		it.each([
+			['one tag with long attributes', `<script${fill(' ')}>`],
+			['openings that share one closing bracket', `${fill('<form ')}>`],
+			['many short tags', fill('<img src=x>')],
+		])('removes 10 MiB of %s', (_kind, input) => {
+			expect(stripDangerousTags(`a${input}b`)).toBe('ab');
+		});
+	});
+
+	describe('stripDangerousTags compared with the expression it replaced', () => {
+		// The former pattern, kept as the definition of the output. It is only safe on short input.
+		const former =
+			/<\/?(script|iframe|img|style|svg|embed|object|link|meta|base|form)(\s[^>]*)?\s*\/?>/gi;
+
+		function expectSameResult(input: string): void {
+			const expected = input.replace(former, '');
+			if (stripDangerousTags(input) !== expected) {
+				expect({ input, output: stripDangerousTags(input) }).toEqual({ input, output: expected });
+			}
+		}
+
+		it('agrees on every sequence of up to six markup pieces', () => {
+			const pieces = ['<', '/', '>', ' ', '\n', 'script', 'IMG', 'x'];
+			let inputs = [''];
+			for (let length = 1; length <= 6; length++) {
+				inputs = inputs.flatMap((input) => pieces.map((piece) => input + piece));
+				for (const input of inputs) expectSameResult(input);
+			}
+			expect(inputs).toHaveLength(8 ** 6);
+		});
+
+		it('agrees on random markup with every listed tag', () => {
+			const tags =
+				'script|iframe|img|style|svg|embed|object|link|meta|base|form|details|string|imgs'.split('|');
+			const pieces = [
+				...tags.flatMap((tag) => [tag, tag.toUpperCase(), `<${tag}`, `</${tag}`, `<${tag} a='b'\r\n`]),
+				...['<', '>', '/>', '/', ' ', '\u00a0', '\u2028', '\t', '"', "='>'", 'x < 5 && y > 3', 'Array<'],
+			];
+			let state = 7;
+			const random = (limit: number) => {
+				state = (state * 1103515245 + 12345) % 2147483648;
+				return Math.floor((state / 2147483648) * limit);
+			};
+			for (let round = 0; round < 50_000; round++) {
+				const input = Array.from({ length: 1 + random(12) }, () => pieces[random(pieces.length)]);
+				expectSameResult(input.join(''));
+			}
+		});
+	});
+
 	describe('stripControlChars', () => {
 		it('should strip null bytes', () => {
 			expect(stripControlChars('a\x00b')).toBe('ab');

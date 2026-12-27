@@ -34,8 +34,9 @@ Not `listForBranch`. Also `clearAll` / `size` on the contract.
 `compressBranch(sessionId, branchId, rootThoughtId)`:
 
 - **Idempotent** on `(branchId, rootThoughtId)` — existing summary returned unchanged.
+- **Covered root**: with no summary for that exact root, a summary of the same session and branch whose `coveredIds` holds the root is returned instead of a new one. A branch over `maxBranchSize` changes its first retained thought with every step, so without this check each step would add an overlapping summary. Nothing is added or queued for a covered root; restored summaries count as cover.
 - **Additive**: writes a `Summary`; does **not** dehydrate or mutate history. Caller dehydrates.
-- Covered set = root + `GraphView.descendants` (all edge kinds).
+- Covered set = root + `GraphView.descendants` (all edge kinds) + the thoughts the branch retains after the root. The last part matters when every branch thought names the fork in `branch_from_thought`: those thoughts have no edges between them.
 - Lookup is `historyManager.inspectSession()` — main history first, then branch copies. Branch-only nodes can be covered.
 
 Deterministic reducers:

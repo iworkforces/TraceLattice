@@ -32,7 +32,8 @@ See `contracts/features.ts`. `ServerConfig.validateFeatures()` fills booleans **
 ## NOTES
 
 - CLI does **not** parse config args. Env + files only.
-- `load()` is declared `| null` and the JSDoc says `null`, but it always returns `applyEnvironmentOverrides(...)`. A bad file is logged and skipped.
+- `load()` is declared `| null` and the JSDoc says `null`, but it always returns `applyEnvironmentOverrides(...)`. A bad file is logged and skipped, and so is a missing file that the constructor or `TRACELATTICE_CONFIG` names. Missing default files stay silent.
+- The schema here checks top-level types only. `ServerConfig` refuses values inside `persistence` and `features` that are not booleans, before a backend exists.
 - Startup reads the chosen file with `readFileSync` (not only `existsSync`).
 - `maxHistorySize` default and cap are **10000** (`ServerConfig`). This loader does not apply defaults.
 - `src/types/server-config.ts` is an unused `{ available_tools, available_skills }` type. Not this loader, not `ServerConfig`.

@@ -6,12 +6,21 @@ import type { BranchId, SessionId, ThoughtId } from './ids.js';
 export interface PersistenceBackend {
 	saveThoughtForSession(sessionId: SessionId, thought: ThoughtData): Promise<void>;
 	/**
+	 * Append several thoughts of one session, in the given order, as one all-or-none operation.
+	 *
+	 * Optional: the server calls it for queued ordinary thoughts of one session when it exists and
+	 * saves them one at a time when it does not. Implement it when a save costs much more than the
+	 * thoughts in it, like the File backend, which writes its whole file every time. The result must
+	 * be what single saves in this order leave behind. The call may only reject when it stored none
+	 * of the thoughts, because they are then sent again, the first one alone.
+	 */
+	saveThoughtsForSession?(sessionId: SessionId, thoughts: readonly ThoughtData[]): Promise<void>;
+	/**
 	 * Atomically persist a backtrack correction for one session.
 	 *
 	 * Implementations must retract every retained stable-ID copy of `targetThoughtId`, append
 	 * `thought`, and apply retention as one all-or-none operation. This is a required contract,
 	 * including for custom backends: callers do not probe for it or fall back to ordinary writes.
-	 * The ordinary persistence methods keep their existing contracts.
 	 */
 	saveBacktrackForSession(
 		sessionId: SessionId,
@@ -19,6 +28,13 @@ export interface PersistenceBackend {
 		targetThoughtId: ThoughtId
 	): Promise<void>;
 	loadHistoryForSession(sessionId: SessionId): Promise<ThoughtData[]>;
+	/**
+	 * Replace one stored branch.
+	 *
+	 * A saved thought can be retracted while other stored copies of it are not marked yet, in data
+	 * from before 2.2.0. An implementation that refuses copies that differ must mark those copies in
+	 * the same write, otherwise every later save of such a branch fails.
+	 */
 	saveBranchForSession(
 		sessionId: SessionId,
 		branchId: BranchId,

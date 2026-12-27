@@ -17,6 +17,7 @@ import { asSessionId, type BranchId, type SessionId, type ThoughtId } from '../c
 import type { ISummaryStore } from '../contracts/summary.js';
 import {
 	ERROR_CODES,
+	getErrorMessage,
 	InvalidBacktrackError,
 	MaxSessionsReachedError,
 	SequentialThinkingError,
@@ -39,9 +40,11 @@ import type {
 	IHistoryManager,
 	ThoughtAdmissionContext,
 } from './IHistoryManager.js';
+import { InheritedLists } from './InheritedLists.js';
 import { PersistenceBuffer, type PersistenceEventEmitter } from './PersistenceBuffer.js';
+import { LoggedPersistenceCause } from './PersistenceBufferErrors.js';
 import { SessionManager } from './SessionManager.js';
-import { SessionResetCoordinator } from './SessionResetCoordinator.js';
+import { SessionResetCoordinator, type ReplacementSlot } from './SessionResetCoordinator.js';
 import { stagePersistenceRestore, type RestoredSession } from './PersistenceRestore.js';
 import type { ThoughtData } from './thought.js';
 import { getOwner } from '../context/RequestContext.js';
@@ -49,6 +52,7 @@ import { ThoughtReferenceIndex, type ThoughtReferenceResolution } from './Though
 import { resolveThoughtReferencesForAdmission } from './CrossReferenceValidator.js';
 import { SessionLifecycleCoordinator } from './SessionLifecycleCoordinator.js';
 import { resolvedVerificationTarget } from './evaluator/VerificationLinks.js';
+import { VerificationTargetIndex } from './VerificationTargetIndex.js';
 import { reconstructVerificationTargets } from './VerificationTargetRestore.js';
 
 /** Absolute maximum history size (~20MB at 2KB/thought). Cannot be overridden. */
@@ -57,12 +61,14 @@ export const ABSOLUTE_MAX_HISTORY_SIZE = 10_000;
 interface SessionState {
 	thought_history: ThoughtData[];
 	branches: Record<string, ThoughtData[]>;
-	verificationTargets: Map<ThoughtId, ThoughtId>;
-	availableMcpTools: string[] | undefined;
-	availableSkills: string[] | undefined;
+	verificationTargets: VerificationTargetIndex;
+	lists: InheritedLists;
 	lastAccessedAt: number;
 	branchIdentities: Set<BranchId>;
-	pendingRestoreBranchDeletes: Set<BranchId>;
+	/** Branches that changed since they were last queued: saved while live, deleted otherwise. */
+	changedBranchIds: Set<BranchId>;
+	/** Live branches whose last queued save may not have reached storage yet. */
+	unsavedBranchIds: Set<BranchId>;
 	/** Owner identifier set on first owner-aware access. Immutable thereafter. */
 	owner?: string;
 	/** Non-persisted startup provenance used to block unverified network ownership. */
@@ -108,6 +114,18 @@ export interface HistoryManagerConfig {
 	clearAllAuxiliaryState?: () => void;
 }
 
+function assertBranchNamed(branchId: BranchId): void {
+	if (typeof branchId !== 'string' || branchId.length === 0) {
+		throw new ValidationError('branch_id', 'branch_id must be a non-empty string');
+	}
+}
+
+function assertBranchUnused(session: SessionState | undefined, branchId: BranchId): void {
+	if (session?.branchIdentities.has(branchId) === true) {
+		throw new ValidationError('branch_id', `Branch already exists: ${branchId}`);
+	}
+}
+
 /**
  * Manages thought history and branching for sequential thinking.
  *
@@ -122,6 +140,8 @@ export class HistoryManager implements IHistoryManager {
 	private _sessions: Map<SessionId, SessionState> = new Map();
 	private readonly _expiredSessions = new Map<SessionId, { readonly owner: string | undefined }>();
 	private _maxHistorySize: number;
+	/** Thoughts that both live and stored history keep; one of them carries each current list. */
+	private readonly _sharedHistorySize: number;
 	private _maxBranches: number;
 	private _maxBranchSize: number;
 	private _logger: Logger;
@@ -156,6 +176,12 @@ export class HistoryManager implements IHistoryManager {
 				applied: ABSOLUTE_MAX_HISTORY_SIZE,
 			});
 		}
+		const storedHistorySize = config.persistenceHistorySize ?? ABSOLUTE_MAX_HISTORY_SIZE;
+		// Storage without a positive limit keeps every thought.
+		this._sharedHistorySize =
+			storedHistorySize > 0
+				? Math.min(this._maxHistorySize, storedHistorySize)
+				: this._maxHistorySize;
 		this._maxBranches = config.maxBranches ?? 50;
 		this._maxBranchSize = config.maxBranchSize || 100;
 		this._persistence = config.persistence ?? null;
@@ -194,7 +220,7 @@ export class HistoryManager implements IHistoryManager {
 				maxRetries: config.persistenceMaxRetries ?? 3,
 				maxPendingThoughtsPerSession: config.persistenceMaxPendingThoughtsPerSession ?? 10_000,
 				writeTimeout: config.persistenceWriteTimeout,
-				durableHistorySize: config.persistenceHistorySize ?? ABSOLUTE_MAX_HISTORY_SIZE,
+				durableHistorySize: storedHistorySize,
 				persistBranches: config.persistBranches ?? true,
 				eventEmitter: this._eventEmitter,
 				logger: this._logger,
@@ -213,12 +239,7 @@ export class HistoryManager implements IHistoryManager {
 			summaryStore: this._summaryStore,
 			sessions: this._sessions,
 			createSessionState: (owner) => this._createSessionState(owner),
-			assertReplacementCapacity: (sessionId, owner) => {
-				if (!this._sessions.has(sessionId)) this._planCapacityForSession(owner);
-			},
-			admitReplacement: (sessionId, owner) => {
-				if (!this._sessions.has(sessionId)) this._makeCapacityForSession(owner);
-			},
+			holdReplacementSlot: (sessionId, owner) => this._holdReplacementSlot(sessionId, owner),
 			logger: this._logger,
 		});
 
@@ -253,8 +274,10 @@ export class HistoryManager implements IHistoryManager {
 
 	/** @internal Public for test coupling. */
 	public _flushBuffer(): Promise<void> {
-		this._stageAllRestoreBranchReconciliation();
-		return this._persistenceBuffer?.flush() ?? Promise.resolve();
+		const stagingFailures = this._stageAllChangedBranches();
+		const flushed = this._persistenceBuffer?.flush() ?? Promise.resolve();
+		if (stagingFailures.length === 0) return flushed;
+		return this._rejectAfterSaving(stagingFailures, flushed);
 	}
 
 	/**
@@ -265,7 +288,7 @@ export class HistoryManager implements IHistoryManager {
 	 */
 	public drainSession(sessionId: SessionId): Promise<void> {
 		const session = this._sessions.get(sessionId);
-		if (session !== undefined) this._stageRestoreBranchReconciliation(sessionId, session);
+		if (session !== undefined) this._stageChangedBranches(sessionId, session);
 		return this._persistenceBuffer?.drainSession(sessionId) ?? Promise.resolve();
 	}
 
@@ -280,7 +303,7 @@ export class HistoryManager implements IHistoryManager {
 		this._lifecycle.runMutation(sessionId, () => {
 			this._persistenceBuffer?.bufferSummaries(sessionId, summaries);
 			const session = this._sessions.get(sessionId);
-			if (session !== undefined) this._stageRestoreBranchReconciliation(sessionId, session);
+			if (session !== undefined) this._stageChangedBranches(sessionId, session);
 		});
 	}
 
@@ -299,32 +322,42 @@ export class HistoryManager implements IHistoryManager {
 	}
 
 	/**
-	 * Gets or creates session state; updates lastAccessedAt.
+	 * Looks up session state for a read and updates its lastAccessedAt. Never creates a session:
+	 * a name without live state yields `undefined`, after the same refusals as a write.
 	 *
 	 * Ownership semantics:
-	 * - `owner === undefined` (stdio path): bypasses ownership checks without setting
+	 * - no owner in the request context (stdio path): bypasses ownership checks without setting
 	 *   owner; expired sessions still reject access.
-	 * - `owner !== undefined`: if session has a different owner, throws
+	 * - an owner in the request context: if session has a different owner, throws
 	 *   `SessionAccessDeniedError`. If session was created without an owner
 	 *   (e.g. by stdio), the owner is set on first owner-aware access.
 	 */
-	private _getSession(sessionId: string, owner?: string): SessionState {
+	private _findSession(sessionId: string): SessionState | undefined {
 		const key = asSessionId(sessionId);
+		const owner = this._getCurrentOwner();
 		this._authorizeExistingSession(key, owner);
 		const existing = this._sessions.get(key);
-		if (existing !== undefined) {
-			this._assertSessionOwner(key, existing, owner);
-			existing.lastAccessedAt = Date.now();
-			return existing;
+		if (existing === undefined) {
+			// An empty mutation: refuses a session that is resetting, evicting or quarantined.
+			this._lifecycle.runMutation(key, () => undefined);
+			return undefined;
 		}
-		return this._lifecycle.runMutation(key, () => this._getSessionWithinOperation(key, owner));
+		this._assertSessionOwner(key, existing, owner);
+		existing.lastAccessedAt = Date.now();
+		return existing;
 	}
 
-	private _getSessionWithinOperation(key: SessionId, owner?: string): SessionState {
+	/**
+	 * Gets or creates session state for an admitted write; updates lastAccessedAt.
+	 *
+	 * @param staysIdle - Whether the write leaves a new session idle and saved, so that a running
+	 * reset may still evict it.
+	 */
+	private _getOrCreateSession(key: SessionId, owner?: string, staysIdle = false): SessionState {
 		this._authorizeExistingSession(key, owner);
 		let session = this._sessions.get(key);
 		if (!session) {
-			this._makeCapacityForSession(owner);
+			this._makeCapacityForSession(owner, staysIdle);
 			session = this._createSessionState(owner);
 			this._sessions.set(key, session);
 		} else {
@@ -346,21 +379,69 @@ export class HistoryManager implements IHistoryManager {
 		if (session.owner !== undefined && session.owner !== owner) {
 			throw new SessionAccessDeniedError(sessionId, session.owner, owner);
 		}
-		if (session.owner === undefined) session.owner = owner;
+		if (session.owner === undefined) {
+			if (this._sessionManager.heldSlotCount > 0) {
+				this._assertHeldSlotsFit(new Map(this._sessions).set(sessionId, { ...session, owner }));
+			}
+			session.owner = owner;
+		}
 	}
 
-	private _planCapacityForSession(owner: string | undefined): readonly SessionId[] {
+	/**
+	 * Holds the room a reset needs to install a session that is not live, so that its delete
+	 * cannot be followed by a capacity error. A live session already has its place, except a
+	 * restored one: it counts for no limit, but its replacement does.
+	 */
+	private _holdReplacementSlot(sessionId: SessionId, owner: string | undefined): ReplacementSlot {
+		const live = this._sessions.get(sessionId);
+		if (live !== undefined && live.provenance !== 'restored') {
+			return { claim: () => undefined, release: () => undefined };
+		}
+		const slot = this._sessionManager.holdSlot(this._sessions, owner, (candidate) =>
+			this._isCapacityEvictionEligible(candidate)
+		);
+		if (slot === undefined) throw new MaxSessionsReachedError(HistoryManager.MAX_SESSIONS);
+		const release = (): void => this._sessionManager.releaseSlot(slot);
+		return {
+			release,
+			claim: () => {
+				release();
+				// A global reset or shutdown that waits for this reset admits nothing until it has
+				// cleared every live session, so there is no room to make.
+				if (this._lifecycle.globalPhase === 'open') this._makeCapacityForSession(owner);
+			},
+		};
+	}
+
+	/**
+	 * Refuses new work on an idle session while a running reset has no other session to evict for
+	 * the slot it holds.
+	 */
+	private _assertMayBecomeBusy(sessionId: SessionId): void {
+		if (this._sessionManager.heldSlotCount === 0) return;
+		if (!this._sessions.has(sessionId) || !this._isCapacityEvictionEligible(sessionId)) return;
+		this._assertHeldSlotsFit(this._sessions, sessionId);
+	}
+
+	private _assertHeldSlotsFit(
+		sessions: ReadonlyMap<SessionId, SessionState>,
+		busySessionId?: SessionId
+	): void {
+		const fits = this._sessionManager.heldSlotsFit(
+			sessions,
+			(sessionId) => sessionId !== busySessionId && this._isCapacityEvictionEligible(sessionId)
+		);
+		if (!fits) throw new MaxSessionsReachedError(HistoryManager.MAX_SESSIONS);
+	}
+
+	private _makeCapacityForSession(owner: string | undefined, staysIdle = false): void {
 		const victims = this._sessionManager.planProspectiveAdmission(
 			this._sessions,
 			owner,
-			(sessionId) => this._isCapacityEvictionEligible(sessionId)
+			(sessionId) => this._isCapacityEvictionEligible(sessionId),
+			staysIdle
 		);
 		if (victims === undefined) throw new MaxSessionsReachedError(HistoryManager.MAX_SESSIONS);
-		return victims;
-	}
-
-	private _makeCapacityForSession(owner: string | undefined): void {
-		const victims = this._planCapacityForSession(owner);
 		if (victims.length === 0) return;
 		const evicted = this._lifecycle.tryEvictIdleSessions(victims, (sessionIds) => {
 			if (sessionIds.some((sessionId) => !this._isPersistenceQuiescent(sessionId))) {
@@ -396,8 +477,9 @@ export class HistoryManager implements IHistoryManager {
 			sessionIds.map((sessionId) => this._evictSession(sessionId))
 		);
 		const failures = results.flatMap((result) =>
-			result.status === 'rejected' ? [result.reason] : []
+			result.status === 'rejected' ? [LoggedPersistenceCause.from(result.reason)] : []
 		);
+		// The cleanup timer logs this error, so it must not carry what a backend put into its own.
 		if (failures.length > 0) throw new AggregateError(failures, 'Session eviction failed');
 	}
 
@@ -423,7 +505,7 @@ export class HistoryManager implements IHistoryManager {
 					return;
 				}
 				const session = this._sessions.get(sessionId);
-				if (session !== undefined) this._stageRestoreBranchReconciliation(sessionId, session);
+				if (session !== undefined) this._stageChangedBranches(sessionId, session);
 				await this._persistenceBuffer.withSessionEvictionBarrier(
 					sessionId,
 					async () => this._removeLiveSession(sessionId),
@@ -450,12 +532,12 @@ export class HistoryManager implements IHistoryManager {
 		return {
 			thought_history: [],
 			branches: {},
-			verificationTargets: new Map<ThoughtId, ThoughtId>(),
-			availableMcpTools: undefined,
-			availableSkills: undefined,
+			verificationTargets: new VerificationTargetIndex(),
+			lists: new InheritedLists(),
 			lastAccessedAt: Date.now(),
 			branchIdentities: new Set<BranchId>(),
-			pendingRestoreBranchDeletes: new Set<BranchId>(),
+			changedBranchIds: new Set<BranchId>(),
+			unsavedBranchIds: new Set<BranchId>(),
 			owner,
 			provenance,
 		};
@@ -486,7 +568,9 @@ export class HistoryManager implements IHistoryManager {
 	}
 
 	public assertSessionResetAuthorized(sessionId: string): void {
-		this._authorizeSessionReset(asSessionId(sessionId), this._getCurrentOwner());
+		const canonicalSessionId = asSessionId(sessionId);
+		this._authorizeSessionReset(canonicalSessionId, this._getCurrentOwner());
+		this._assertMayBecomeBusy(canonicalSessionId);
 	}
 
 	private _assertOwnerlessResetAll(): void {
@@ -504,11 +588,12 @@ export class HistoryManager implements IHistoryManager {
 
 	/**
 	 * Adds a thought to the history. Routes per-session, applies retraction for backtrack,
-	 * caches tools/skills, trims, branches, emits DAG edges, and buffers for persistence.
+	 * tracks the tool and skill lists, trims, branches, emits DAG edges, and buffers for persistence.
 	 */
 	public addThought(thought: ThoughtData, context?: ThoughtAdmissionContext): void {
 		const sessionId = asSessionId(thought.session_id);
 		this._authorizeExistingSession(sessionId, this._getCurrentOwner());
+		this._assertMayBecomeBusy(sessionId);
 		this._lifecycle.runMutation(sessionId, () =>
 			this._addThoughtWithinOperation(sessionId, thought, context)
 		);
@@ -544,7 +629,29 @@ export class HistoryManager implements IHistoryManager {
 		this._authorizeExistingSession(sessionId, owner);
 		this.assertThoughtIdentityAvailable(thought);
 		const resolvedReferences = this._resolveAdmissionReferences(sessionId, thought, context);
-		const session = this._getSessionWithinOperation(sessionId, owner);
+		const registerBranchId = context?.registerBranchId;
+		if (registerBranchId !== undefined) {
+			assertBranchNamed(registerBranchId);
+			assertBranchUnused(this._sessions.get(sessionId), registerBranchId);
+		}
+		// Only admission names the target of a backtrack, so a value of the caller does not count.
+		const targetId = resolvedReferences.backtrackTargetThoughtId;
+		delete thought.backtrack_target_id;
+		const added: Partial<ThoughtData> = {
+			...this._sessions.get(sessionId)?.lists.dueOn(thought, this._sharedHistorySize),
+			...(targetId === undefined ? {} : { backtrack_target_id: targetId }),
+		};
+		// Copying can fail on the thought's own values, so it comes before any change.
+		const queuedThought =
+			this._persistenceBuffer?.prepareThought({ ...thought, ...added }) ?? thought;
+		const session = this._getOrCreateSession(sessionId, owner);
+		// Fails for a frozen thought.
+		Object.assign(thought, added);
+		// Nothing below refuses the thought, so its branch can be registered and evict another one.
+		const droppedIds = new Set<ThoughtId>();
+		if (registerBranchId !== undefined) {
+			this._admitBranch(sessionId, session, registerBranchId, droppedIds);
+		}
 		this._metrics?.counter(
 			'thought_requests_total',
 			1,
@@ -552,25 +659,18 @@ export class HistoryManager implements IHistoryManager {
 			'Total thought requests added to history'
 		);
 
+		session.lists.record(thought);
 		session.thought_history.push(thought);
-		this._recordVerificationTarget(session, thought, resolvedReferences);
+		this._referenceIndex.add(sessionId, thought);
+		this._recordVerificationTarget(sessionId, session, thought, resolvedReferences);
 
 		// Logical retraction: when a backtrack thought is added, mark its target
 		// as retracted (append-only — target remains in history).
-		if (resolvedReferences.backtrackTargetThoughtId !== undefined) {
-			this._applyRetraction(session, resolvedReferences.backtrackTargetThoughtId);
-		}
-
-		// Cache available_mcp_tools/available_skills for cross-call persistence
-		if (thought.available_mcp_tools) {
-			session.availableMcpTools = thought.available_mcp_tools;
-		}
-		if (thought.available_skills) {
-			session.availableSkills = thought.available_skills;
-		}
+		if (targetId !== undefined) this._applyRetraction(sessionId, session, targetId);
 
 		if (thought.branch_from_thought && thought.branch_id) {
-			this._addToSessionBranch(session, thought.branch_id, thought);
+			this._addToSessionBranch(sessionId, session, thought.branch_id, thought);
+			this._persistenceBuffer?.shareThoughtCopy(thought, queuedThought);
 		}
 
 		if (thought.merge_from_thoughts?.length || thought.merge_branch_ids?.length) {
@@ -586,19 +686,9 @@ export class HistoryManager implements IHistoryManager {
 			...context,
 			resolvedReferences,
 		});
-		const evictedBranchIds = this._enforceRetention(session, thought.branch_id);
-		this._pruneVerificationTargets(session);
-		this._rebuildReferenceIndex(sessionId, session);
-		const prunedEdges = this._pruneUnretainedEdges(sessionId, session);
-		this._bufferRetainedState(
-			sessionId,
-			session,
-			thought,
-			evictedBranchIds,
-			edgeAdded,
-			prunedEdges,
-			resolvedReferences.backtrackTargetThoughtId
-		);
+		this._enforceRetention(sessionId, session, thought.branch_id, droppedIds);
+		const prunedEdges = this._releaseUnretained(sessionId, session, droppedIds);
+		this._bufferRetainedState(sessionId, session, queuedThought, edgeAdded, prunedEdges, targetId);
 	}
 
 	private _resolveAdmissionReferences(
@@ -623,127 +713,173 @@ export class HistoryManager implements IHistoryManager {
 		return resolved;
 	}
 
+	/** Applies the size limits and adds the id of every dropped copy to `droppedIds`. */
 	private _enforceRetention(
+		sessionId: SessionId,
 		session: SessionState,
-		branchId: BranchId | undefined
-	): readonly BranchId[] {
-		if (session.thought_history.length > this._maxHistorySize) {
-			session.thought_history = session.thought_history.slice(-this._maxHistorySize);
-			this.log(`History trimmed to ${this._maxHistorySize} items`, {
+		branchId: BranchId | undefined,
+		droppedIds: Set<ThoughtId>
+	): void {
+		const excess = session.thought_history.length - this._maxHistorySize;
+		if (excess > 0) {
+			const dropped = session.thought_history.splice(0, excess);
+			this._forgetCopies(sessionId, dropped, false, droppedIds);
+			this._logger.debug(`History trimmed to ${this._maxHistorySize} items`, {
 				maxSize: this._maxHistorySize,
 			});
 		}
-		if (branchId !== undefined) this._trimSessionBranchSize(session, branchId);
-		return this._cleanupSessionBranches(session);
+		if (branchId !== undefined) {
+			this._trimSessionBranchSize(sessionId, session, branchId, droppedIds);
+		}
+		this._cleanupSessionBranches(sessionId, session, droppedIds);
+	}
+
+	/** Takes dropped copies out of the index; `_releaseUnretained` then frees what hung on them. */
+	private _forgetCopies(
+		sessionId: SessionId,
+		dropped: readonly ThoughtData[],
+		inBranch: boolean,
+		droppedIds: Set<ThoughtId>
+	): void {
+		for (const thought of dropped) {
+			this._referenceIndex.remove(sessionId, thought, inBranch);
+			if (thought.id !== undefined) droppedIds.add(thought.id);
+		}
 	}
 
 	private _recordVerificationTarget(
+		sessionId: SessionId,
 		session: SessionState,
 		thought: ThoughtData,
 		references: NonNullable<ThoughtAdmissionContext['resolvedReferences']>
 	): void {
 		const targetId = resolvedVerificationTarget(thought, references);
-		if (thought.id !== undefined && targetId !== undefined) {
-			session.verificationTargets.set(thought.id, targetId);
+		if (thought.id === undefined || targetId === undefined) return;
+		if (this._referenceIndex.has(sessionId, targetId)) {
+			session.verificationTargets.link(thought.id, targetId);
 		}
 	}
 
-	private _pruneVerificationTargets(session: SessionState): void {
-		const retainedIds = new Set(
-			[session.thought_history, ...Object.values(session.branches)]
-				.flat()
-				.flatMap((thought) => (thought.id === undefined ? [] : [thought.id]))
-		);
-		for (const [verifierId, targetId] of session.verificationTargets) {
-			if (!retainedIds.has(verifierId) || !retainedIds.has(targetId)) {
-				session.verificationTargets.delete(verifierId);
+	/**
+	 * Frees what depended on copies that are gone: the links of ids without any copy, and edges.
+	 *
+	 * @param droppedIds - Every id that lost a copy; the others still hold what they held
+	 * @returns The number of removed edges
+	 */
+	private _releaseUnretained(
+		sessionId: SessionId,
+		session: SessionState,
+		droppedIds: ReadonlySet<ThoughtId>
+	): number {
+		for (const thoughtId of droppedIds) {
+			if (!this._referenceIndex.has(sessionId, thoughtId)) {
+				session.verificationTargets.dropThought(thoughtId);
 			}
 		}
+		return this._pruneEdges(sessionId, droppedIds);
 	}
 
-	private _pruneUnretainedEdges(sessionId: SessionId, session: SessionState): number {
+	/** Prunes the new edges and those of thoughts that lost a copy, or all of them after a restore. */
+	private _pruneEdges(sessionId: SessionId, droppedIds?: ReadonlySet<ThoughtId>): number {
 		if (this._edgeStore === undefined) return 0;
-		const retainedIds = new Set<ThoughtId>();
-		const retainedBranchThoughtIds = new Set<ThoughtId>();
-		for (const thought of [session.thought_history, ...Object.values(session.branches)].flat()) {
-			if (thought.id !== undefined) retainedIds.add(thought.id);
-		}
-		for (const thought of Object.values(session.branches).flat()) {
-			if (thought.id !== undefined) retainedBranchThoughtIds.add(thought.id);
-		}
-		return this._edgeStore.pruneSession(sessionId, retainedIds, retainedBranchThoughtIds);
+		const index = this._referenceIndex;
+		return this._edgeStore.pruneSession(
+			sessionId,
+			{ has: (thoughtId) => index.has(sessionId, thoughtId) },
+			{ has: (thoughtId) => index.hasInBranch(sessionId, thoughtId) },
+			droppedIds
+		);
 	}
 
 	private _bufferRetainedState(
 		sessionId: SessionId,
 		session: SessionState,
 		thought: ThoughtData,
-		evictedBranchIds: readonly BranchId[],
 		edgeAdded: boolean,
 		prunedEdges: number,
 		backtrackTargetThoughtId?: ThoughtId
 	): void {
 		const buffer = this._persistenceBuffer;
-		if (buffer === null) return;
-		if (backtrackTargetThoughtId === undefined) buffer.bufferThought(sessionId, thought);
-		else buffer.bufferBacktrack(sessionId, thought, backtrackTargetThoughtId);
-		if (
-			thought.branch_id !== undefined ||
-			backtrackTargetThoughtId !== undefined ||
-			evictedBranchIds.length > 0 ||
-			session.pendingRestoreBranchDeletes.size > 0
-		) {
-			this._stageBranchPersistence(sessionId, session, evictedBranchIds);
-		}
+		if (backtrackTargetThoughtId === undefined) buffer?.bufferThought(sessionId, thought);
+		else buffer?.bufferBacktrack(sessionId, thought, backtrackTargetThoughtId);
+		this._stageChangedBranches(sessionId, session);
 		if (this._edgeStore !== undefined && (edgeAdded || prunedEdges > 0)) {
-			buffer.bufferEdges(sessionId, this._edgeStore.edgesForSession(sessionId));
+			buffer?.bufferEdges(sessionId, this._edgeStore.edgesForSession(sessionId));
 		}
 	}
 
-	private _stageAllRestoreBranchReconciliation(): void {
+	/**
+	 * Queues what the restore changed, session by session. A session that refuses staging, such as
+	 * a quarantined one, does not keep the others from being saved.
+	 *
+	 * @returns The staging failures; the caller rejects with them once the others are saved.
+	 */
+	private _stageAllChangedBranches(): readonly unknown[] {
+		const failures: unknown[] = [];
 		for (const [sessionId, session] of this._sessions) {
-			this._stageRestoreBranchReconciliation(sessionId, session);
-		}
-	}
-
-	private _stageRestoreBranchReconciliation(sessionId: SessionId, session: SessionState): void {
-		if (session.pendingRestoreBranchDeletes.size === 0) return;
-		this._stageBranchPersistence(sessionId, session, []);
-	}
-
-	private _stageBranchPersistence(
-		sessionId: SessionId,
-		session: SessionState,
-		ordinaryDeletes: readonly BranchId[]
-	): void {
-		const buffer = this._persistenceBuffer;
-		if (buffer === null) return;
-		for (const branchId of session.branchIdentities) {
-			const branch = session.branches[branchId];
-			if (branch !== undefined) buffer.bufferBranch(sessionId, branchId, branch);
-		}
-		const branchIdsToDelete = new Set([...session.pendingRestoreBranchDeletes, ...ordinaryDeletes]);
-		for (const branchId of branchIdsToDelete) {
-			if (session.branches[branchId] === undefined) buffer.deleteBranch(sessionId, branchId);
-		}
-		session.pendingRestoreBranchDeletes.clear();
-	}
-
-	/** Marks the thought as retracted within the session (append-only). */
-	private _applyRetraction(session: SessionState, targetId: ThoughtId): void {
-		for (const t of session.thought_history) {
-			if (t.id === targetId) t.retracted = true;
-		}
-		for (const branchThoughts of Object.values(session.branches)) {
-			for (const t of branchThoughts) {
-				if (t.id === targetId) t.retracted = true;
+			try {
+				this._stageChangedBranches(sessionId, session);
+			} catch (error) {
+				failures.push(error);
 			}
 		}
+		return failures;
 	}
 
-	private _rebuildReferenceIndex(sessionId: SessionId, session: SessionState): void {
-		const retained = [session.thought_history, ...Object.values(session.branches)].flat();
-		this._referenceIndex.replaceSession(sessionId, retained);
+	/** Awaits `saved`, then rejects with the only failure or an `AggregateError` of all of them. */
+	private async _rejectAfterSaving(
+		stagingFailures: readonly unknown[],
+		saved: Promise<void>
+	): Promise<void> {
+		const failures = [...stagingFailures];
+		try {
+			await saved;
+		} catch (error) {
+			failures.push(error);
+		}
+		if (failures.length === 1) throw failures[0];
+		throw new AggregateError(failures, failures.map(getErrorMessage).join('; '));
+	}
+
+	/**
+	 * Queues one save or delete per changed branch, and nothing for the others. The code that
+	 * changes a branch records it in `changedBranchIds`: the restore, a thought that joins it, its
+	 * eviction, and a retraction that a queued or failed save of it does not contain yet.
+	 */
+	private _stageChangedBranches(sessionId: SessionId, session: SessionState): void {
+		const buffer = this._persistenceBuffer;
+		if (buffer !== null) {
+			for (const branchId of session.changedBranchIds) {
+				const branch = session.branches[branchId];
+				if (branch === undefined) {
+					buffer.deleteBranch(sessionId, branchId);
+					session.unsavedBranchIds.delete(branchId);
+				} else {
+					buffer.bufferBranch(sessionId, branchId, branch);
+					session.unsavedBranchIds.add(branchId);
+				}
+			}
+		}
+		session.changedBranchIds.clear();
+	}
+
+	/**
+	 * Marks the thought as retracted within the session (append-only). The backend corrects every
+	 * stored copy together with the backtrack, so a saved branch needs no write. A branch whose own
+	 * save is still queued or failed does: that older snapshot could be written after the
+	 * correction and would undo it.
+	 */
+	private _applyRetraction(sessionId: SessionId, session: SessionState, targetId: ThoughtId): void {
+		for (const copy of this._referenceIndex.copies(sessionId, targetId)) {
+			copy.retracted = true;
+			this._persistenceBuffer?.forgetThoughtCopy(copy);
+		}
+		if (this._isPersistenceQuiescent(sessionId)) session.unsavedBranchIds.clear();
+		for (const branchId of session.unsavedBranchIds) {
+			if (session.branches[branchId]?.some((thought) => thought.id === targetId)) {
+				session.changedBranchIds.add(branchId);
+			}
+		}
 	}
 
 	public resolveThoughtReference(
@@ -755,6 +891,7 @@ export class HistoryManager implements IHistoryManager {
 	}
 
 	private _addToSessionBranch(
+		sessionId: SessionId,
 		session: SessionState,
 		branchId: BranchId,
 		thought: ThoughtData
@@ -764,31 +901,39 @@ export class HistoryManager implements IHistoryManager {
 		}
 		session.branchIdentities.add(branchId);
 		session.branches[branchId].push(thought);
+		this._referenceIndex.add(sessionId, thought, true);
+		session.changedBranchIds.add(branchId);
 	}
 
-	private _cleanupSessionBranches(session: SessionState): readonly BranchId[] {
-		const branchCount = session.branchIdentities.size;
-		if (branchCount <= this._maxBranches) return [];
-		const identitiesToRemove = Array.from(session.branchIdentities).slice(
-			0,
-			branchCount - this._maxBranches
-		);
-		const branchesToDelete: BranchId[] = [];
-		for (const branchId of identitiesToRemove) {
+	private _cleanupSessionBranches(
+		sessionId: SessionId,
+		session: SessionState,
+		droppedIds: Set<ThoughtId>
+	): void {
+		for (const branchId of session.branchIdentities) {
+			if (session.branchIdentities.size <= this._maxBranches) return;
 			session.branchIdentities.delete(branchId);
-			if (session.branches[branchId] !== undefined) branchesToDelete.push(branchId);
+			const dropped = session.branches[branchId];
+			if (dropped !== undefined) {
+				session.changedBranchIds.add(branchId);
+				this._forgetCopies(sessionId, dropped, true, droppedIds);
+			}
 			delete session.branches[branchId];
-			this.log(`Removed old branch: ${branchId}`, { branchId });
+			this._logger.debug(`Removed old branch: ${branchId}`, { branchId });
 		}
-		return branchesToDelete;
 	}
 
-	private _trimSessionBranchSize(session: SessionState, branchId: BranchId): void {
+	private _trimSessionBranchSize(
+		sessionId: SessionId,
+		session: SessionState,
+		branchId: BranchId,
+		droppedIds: Set<ThoughtId>
+	): void {
 		const branch = session.branches[branchId];
 		if (branch !== undefined && branch.length > this._maxBranchSize) {
 			const removed = branch.length - this._maxBranchSize;
-			session.branches[branchId] = branch.slice(-this._maxBranchSize);
-			this.log(`Trimmed branch '${branchId}': removed ${removed} old thoughts`, {
+			this._forgetCopies(sessionId, branch.splice(0, removed), true, droppedIds);
+			this._logger.debug(`Trimmed branch '${branchId}': removed ${removed} old thoughts`, {
 				branchId,
 				removed,
 			});
@@ -796,7 +941,7 @@ export class HistoryManager implements IHistoryManager {
 	}
 
 	public getHistory(sessionId: string): ThoughtData[] {
-		return this._getSession(sessionId, this._getCurrentOwner()).thought_history;
+		return this._findSession(sessionId)?.thought_history ?? [];
 	}
 
 	/**
@@ -813,15 +958,15 @@ export class HistoryManager implements IHistoryManager {
 	}
 
 	public getHistoryLength(sessionId: string): number {
-		return this._getSession(sessionId, this._getCurrentOwner()).thought_history.length;
+		return this._findSession(sessionId)?.thought_history.length ?? 0;
 	}
 
 	public getBranches(sessionId: string): Record<BranchId, ThoughtData[]> {
-		return this._getSession(sessionId, this._getCurrentOwner()).branches;
+		return this._findSession(sessionId)?.branches ?? {};
 	}
 
 	public getBranchIds(sessionId: string): BranchId[] {
-		return Array.from(this._getSession(sessionId, this._getCurrentOwner()).branchIdentities);
+		return Array.from(this._findSession(sessionId)?.branchIdentities ?? []);
 	}
 
 	/** Returns validation state without creating a session, binding an owner, or updating LRU data. */
@@ -844,68 +989,79 @@ export class HistoryManager implements IHistoryManager {
 			branches: Object.fromEntries(
 				Object.entries(session.branches).map(([branchId, thoughts]) => [branchId, [...thoughts]])
 			) as Record<BranchId, readonly ThoughtData[]>,
-			verificationTargets: new Map(session.verificationTargets),
+			verificationTargets: new Map(session.verificationTargets.targets),
 			branchIds: Array.from(session.branchIdentities),
-			availableMcpTools:
-				session.availableMcpTools === undefined ? undefined : [...session.availableMcpTools],
-			availableSkills:
-				session.availableSkills === undefined ? undefined : [...session.availableSkills],
+			availableMcpTools: session.lists.get('available_mcp_tools'),
+			availableSkills: session.lists.get('available_skills'),
 		};
 	}
 
 	public assertSessionAccessible(sessionId: string): void {
-		this._authorizeExistingSession(asSessionId(sessionId), this._getCurrentOwner());
+		const canonicalSessionId = asSessionId(sessionId);
+		this._authorizeExistingSession(canonicalSessionId, this._getCurrentOwner());
+		this._assertMayBecomeBusy(canonicalSessionId);
 	}
 
 	public getVerificationTargets(sessionId: string): ReadonlyMap<ThoughtId, ThoughtId> {
-		return this._getSession(sessionId, this._getCurrentOwner()).verificationTargets;
+		return this._findSession(sessionId)?.verificationTargets.targets ?? new Map();
 	}
 
 	/** @throws {ValidationError} If branchId is empty or already exists. */
 	public registerBranch(sessionId: string, branchId: BranchId): void {
 		this._authorizeExistingSession(asSessionId(sessionId), this._getCurrentOwner());
-		if (typeof branchId !== 'string' || branchId.length === 0) {
-			throw new ValidationError('branch_id', 'branch_id must be a non-empty string');
-		}
+		assertBranchNamed(branchId);
 		const canonicalSessionId = asSessionId(sessionId);
+		const registered = this._sessions.get(canonicalSessionId)?.branchIdentities.size ?? 0;
+		// Past the limit an old branch is dropped, the only case that can queue a write.
+		if (registered >= this._maxBranches) this._assertMayBecomeBusy(canonicalSessionId);
+		const staysIdle = this._lifecycle.isIdle(canonicalSessionId);
 		this._lifecycle.runMutation(canonicalSessionId, () => {
 			this._persistenceBuffer?.assertSessionAdmissionOpen(canonicalSessionId);
-			const session = this._getSessionWithinOperation(canonicalSessionId, this._getCurrentOwner());
-			if (session.branchIdentities.has(branchId)) {
-				throw new ValidationError('branch_id', `Branch already exists: ${branchId}`);
-			}
-			session.branchIdentities.add(branchId);
-			const evictedBranchIds = this._cleanupSessionBranches(session);
-			this._rebuildReferenceIndex(canonicalSessionId, session);
-			const prunedEdges = this._pruneUnretainedEdges(canonicalSessionId, session);
-			if (evictedBranchIds.length > 0 || session.pendingRestoreBranchDeletes.size > 0) {
-				this._stageBranchPersistence(canonicalSessionId, session, evictedBranchIds);
-			}
+			const session = this._getOrCreateSession(
+				canonicalSessionId,
+				this._getCurrentOwner(),
+				staysIdle
+			);
+			assertBranchUnused(session, branchId);
+			const droppedIds = new Set<ThoughtId>();
+			this._admitBranch(canonicalSessionId, session, branchId, droppedIds);
+			const prunedEdges = this._releaseUnretained(canonicalSessionId, session, droppedIds);
+			this._stageChangedBranches(canonicalSessionId, session);
 			if (this._edgeStore !== undefined && prunedEdges > 0) {
 				this._persistenceBuffer?.bufferEdges(
 					canonicalSessionId,
 					this._edgeStore.edgesForSession(canonicalSessionId)
 				);
 			}
-			this.log('Registered branch', { branchId, sessionId });
 		});
 	}
 
+	/** Adds a checked branch identity and evicts the oldest ones above the limit. */
+	private _admitBranch(
+		sessionId: SessionId,
+		session: SessionState,
+		branchId: BranchId,
+		droppedIds: Set<ThoughtId>
+	): void {
+		session.branchIdentities.add(branchId);
+		this._logger.debug('Registered branch', { branchId, sessionId });
+		this._cleanupSessionBranches(sessionId, session, droppedIds);
+	}
+
 	public branchExists(sessionId: string, branchId: BranchId): boolean {
-		const session = this._getSession(sessionId, this._getCurrentOwner());
-		return session.branchIdentities.has(branchId);
+		return this._findSession(sessionId)?.branchIdentities.has(branchId) ?? false;
 	}
 
 	public getAvailableMcpTools(sessionId: string): string[] | undefined {
-		return this._getSession(sessionId, this._getCurrentOwner()).availableMcpTools;
+		return this._findSession(sessionId)?.lists.get('available_mcp_tools');
 	}
 
 	public getAvailableSkills(sessionId: string): string[] | undefined {
-		return this._getSession(sessionId, this._getCurrentOwner()).availableSkills;
+		return this._findSession(sessionId)?.lists.get('available_skills');
 	}
 
 	public getBranch(branchId: BranchId, sessionId: string): ThoughtData[] | undefined {
-		return this._getSession(sessionId, this._getCurrentOwner()).branches[branchId];
+		return this._findSession(sessionId)?.branches[branchId];
 	}
 
 	/** Awaitably deletes one authorized durable namespace before replacing its live state. */
@@ -926,15 +1082,12 @@ export class HistoryManager implements IHistoryManager {
 		clearAuxiliaryState?: () => void
 	): Promise<void> {
 		const preservedOwner = this._authorizeSessionReset(sessionId, this._getCurrentOwner());
-		await this._resetCoordinator.resetSession(
-			sessionId,
-			preservedOwner,
-			clearAuxiliaryState ??
-				(this._clearSessionAuxiliaryState === undefined
-					? undefined
-					: () => this._clearSessionAuxiliaryState?.(sessionId))
-		);
-		this._referenceIndex.clearSession(sessionId);
+		// Runs together with the live replacement: later steps only add to and remove from the index.
+		await this._resetCoordinator.resetSession(sessionId, preservedOwner, () => {
+			this._referenceIndex.clearSession(sessionId);
+			if (clearAuxiliaryState !== undefined) clearAuxiliaryState();
+			else this._clearSessionAuxiliaryState?.(sessionId);
+		});
 		this._expiredSessions.delete(sessionId);
 	}
 
@@ -949,8 +1102,10 @@ export class HistoryManager implements IHistoryManager {
 	/** Performs global reset work while its lifecycle exclusive is already owned. */
 	public async resetAllWithinExclusive(clearAuxiliaryState?: () => void): Promise<void> {
 		this._assertOwnerlessResetAll();
-		await this._resetCoordinator.resetAll(clearAuxiliaryState ?? this._clearAllAuxiliaryState);
-		this._referenceIndex.clearAll();
+		await this._resetCoordinator.resetAll(() => {
+			this._referenceIndex.clearAll();
+			(clearAuxiliaryState ?? this._clearAllAuxiliaryState)?.();
+		});
 		this._expiredSessions.clear();
 	}
 
@@ -962,35 +1117,45 @@ export class HistoryManager implements IHistoryManager {
 		return this._sessions.size;
 	}
 
-	private _restoredState(restored: RestoredSession): SessionState {
+	/** Builds the live state of a stored session and its entries in `referenceIndex` in one pass. */
+	private _restoredState(
+		restored: RestoredSession,
+		referenceIndex: ThoughtReferenceIndex
+	): SessionState {
 		const session = this._createSessionState(undefined, 'restored');
-		session.verificationTargets = reconstructVerificationTargets(
-			restored.sessionId,
-			restored.history,
-			restored.branches
-		);
-		for (let index = restored.history.length - 1; index >= 0; index--) {
-			const thought = restored.history[index];
-			if (thought === undefined) continue;
-			if (session.availableMcpTools === undefined && thought.available_mcp_tools !== undefined) {
-				session.availableMcpTools = [...thought.available_mcp_tools];
-			}
-			if (session.availableSkills === undefined && thought.available_skills !== undefined) {
-				session.availableSkills = [...thought.available_skills];
-			}
-			if (session.availableMcpTools !== undefined && session.availableSkills !== undefined) break;
-		}
+		// Live state may keep fewer thoughts than storage, so the lists come from all of them.
+		session.lists = InheritedLists.fromHistory(restored.history);
 		session.thought_history = restored.history.slice(-this._maxHistorySize);
 		const retainedStart = Math.max(0, restored.branches.length - this._maxBranches);
-		const retainedBranches = restored.branches.slice(retainedStart);
-		for (const branch of restored.branches.slice(0, retainedStart)) {
-			session.pendingRestoreBranchDeletes.add(branch.branchId);
+		// Storage still holds the older content of the branches recorded as changed here; the first
+		// save or flush deletes the excluded ones, then saves the trimmed and repaired ones.
+		for (const { branchId } of restored.branches.slice(0, retainedStart)) {
+			session.changedBranchIds.add(branchId);
 		}
-		for (const branch of retainedBranches) {
-			session.branchIdentities.add(branch.branchId);
-			session.branches[branch.branchId] = branch.thoughts.slice(-this._maxBranchSize);
+		const repairedIds = new Set(restored.repairedBranchIds);
+		for (const { branchId, thoughts: stored } of restored.branches.slice(retainedStart)) {
+			const thoughts = stored.slice(-this._maxBranchSize);
+			session.branchIdentities.add(branchId);
+			session.branches[branchId] = thoughts;
+			if (thoughts.length < stored.length || repairedIds.has(branchId)) {
+				session.changedBranchIds.add(branchId);
+			}
 		}
-		this._pruneVerificationTargets(session);
+		const { sessionId, history, branches } = restored;
+		referenceIndex.replaceSession(
+			sessionId,
+			session.thought_history,
+			Object.values(session.branches).flat()
+		);
+		for (const [verifierId, targetId] of reconstructVerificationTargets(
+			sessionId,
+			history,
+			branches
+		)) {
+			if (!referenceIndex.has(sessionId, verifierId)) continue;
+			if (!referenceIndex.has(sessionId, targetId)) continue;
+			session.verificationTargets.link(verifierId, targetId);
+		}
 		return session;
 	}
 
@@ -1001,28 +1166,10 @@ export class HistoryManager implements IHistoryManager {
 		}
 
 		const restored = await stagePersistenceRestore(this._persistence);
-		const sessions = restored.sessions.map(
-			(session) => [session.sessionId, this._restoredState(session)] as const
-		);
 		const referenceIndex = new ThoughtReferenceIndex();
-		const retainedThoughtIds = new Map<SessionId, ReadonlySet<ThoughtId>>();
-		const retainedBranchThoughtIds = new Map<SessionId, ReadonlySet<ThoughtId>>();
-		for (const [sessionId, session] of sessions) {
-			const retained = [session.thought_history, ...Object.values(session.branches)].flat();
-			referenceIndex.replaceSession(sessionId, retained);
-			retainedThoughtIds.set(
-				sessionId,
-				new Set(retained.flatMap((thought) => (thought.id === undefined ? [] : [thought.id])))
-			);
-			retainedBranchThoughtIds.set(
-				sessionId,
-				new Set(
-					Object.values(session.branches).flatMap((branch) =>
-						branch.flatMap((thought) => (thought.id === undefined ? [] : [thought.id]))
-					)
-				)
-			);
-		}
+		const sessions = restored.sessions.map(
+			(session) => [session.sessionId, this._restoredState(session, referenceIndex)] as const
+		);
 		this._persistenceBuffer?.replaceDurableThoughtIdentities(restored.sessions);
 
 		this._edgeStore?.clearAll();
@@ -1031,14 +1178,8 @@ export class HistoryManager implements IHistoryManager {
 		for (const [sessionId, session] of sessions) this._sessions.set(sessionId, session);
 		this._referenceIndex = referenceIndex;
 		for (const session of restored.sessions) {
-			const retainedIds = retainedThoughtIds.get(session.sessionId) ?? new Set<ThoughtId>();
-			const retainedBranchIds =
-				retainedBranchThoughtIds.get(session.sessionId) ?? new Set<ThoughtId>();
-			for (const edge of session.edges) {
-				if (!retainedIds.has(edge.from) || !retainedIds.has(edge.to)) continue;
-				if (edge.kind === 'branch' && !retainedBranchIds.has(edge.to)) continue;
-				this._edgeStore?.addEdge(edge);
-			}
+			for (const edge of session.edges) this._edgeStore?.addEdge(edge);
+			this._pruneEdges(session.sessionId);
 			for (const summary of session.summaries) this._summaryStore?.add(summary);
 		}
 		this.log(`Restored ${restored.sessions.length} persistence namespaces`);
@@ -1083,15 +1224,20 @@ export class HistoryManager implements IHistoryManager {
 
 	/**
 	 * Stops timers, stages restore-branch reconciliation, then seals the persistence buffer and
-	 * drains it while the caller owns global shutdown.
+	 * drains it while the caller owns global shutdown. Rejects at the end with every failure, so a
+	 * session that refuses staging does not cost the others their accepted thoughts.
 	 *
 	 * @param flushTimeoutMs - Optional bound for the drain; omitted, the drain is unbounded.
 	 */
 	public async shutdownWithinLifecycle(flushTimeoutMs?: number): Promise<void> {
 		this._stopFlushTimer();
 		this._sessionManager.stopCleanupTimer();
-		this._stageAllRestoreBranchReconciliation();
-		await this._persistenceBuffer?.closeForShutdown(flushTimeoutMs);
+		// Only a reset this shutdown stopped waiting for can still hold one.
+		this._sessionManager.releaseAllSlots();
+		const stagingFailures = this._stageAllChangedBranches();
+		const drained = this._persistenceBuffer?.closeForShutdown(flushTimeoutMs) ?? Promise.resolve();
+		if (stagingFailures.length === 0) await drained;
+		else await this._rejectAfterSaving(stagingFailures, drained);
 	}
 
 	/** Clears non-durable state after every shutdown resource has closed successfully. */

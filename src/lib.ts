@@ -162,6 +162,8 @@ interface ServerEvents {
 
 type CleanupOperation = () => void | Promise<void>;
 
+type DiscoveryCounts = { tools: number; skills: number };
+
 async function closeOwnedPersistence(
 	persistence: PersistenceBackend | null,
 	borrowed: PersistenceBackend | null
@@ -216,11 +218,18 @@ export interface IToolAwareSequentialThinkingServer extends IDisposable {
 	 */
 	discoverSkillsAsync(): Promise<number>;
 
-	/** Rescan configured tool and skill directories. */
+	/**
+	 * Rescan configured tool and skill directories. The result includes every file that existed when
+	 * this was called: a call during a scan waits for one follow-up scan, which it shares with the
+	 * other calls made before that scan begins.
+	 *
+	 * @returns The number of tools and skills found, or a rejection once shutdown has begun.
+	 */
 	refreshDiscovery(): Promise<{ tools: number; skills: number }>;
 
 	/**
-	 * Get all branches for one explicit thought session.
+	 * Get all branches for one explicit thought session. Never creates it: an unknown name gives
+	 * an empty record.
 	 *
 	 * @param sessionId - Valid thought-session identifier
 	 * @returns Map of branch IDs to thought arrays
@@ -357,7 +366,10 @@ export class ToolAwareSequentialThinkingServer
 	private _toolWatcher: ToolWatcher | null = null;
 	private _config: ServerConfig;
 	private _acceptingDiscoveryRefreshes = true;
-	private _refreshPromise: Promise<{ tools: number; skills: number }> | null = null;
+	/** The running refresh and at most one that waits for it. */
+	private readonly _acceptedRefreshes = new Set<Promise<DiscoveryCounts>>();
+	/** The accepted refresh whose scan has not begun. */
+	private _upcomingRefresh: Promise<DiscoveryCounts> | null = null;
 	private _stopPromise: Promise<void> | null = null;
 	private _discoveryTeardown: Promise<unknown[]> | null = null;
 	private _disposePromise: Promise<void> | null = null;
@@ -456,27 +468,17 @@ export class ToolAwareSequentialThinkingServer
 	 * This method contains all common initialization logic between sync and async paths.
 	 */
 	private static _createContainerCore(
-		options: ServerOptions,
+		options: ServerOptions & { readonly logger: StructuredLogger },
 		fileConfig: ConfigFileOptions | null,
-		persistence: PersistenceBackend | null
+		persistence: PersistenceBackend | null,
+		metrics: Metrics
 	): Container {
 		const container = new Container();
-		const metrics = new Metrics({
-			prefix: 'sequentialthinking',
-		});
 
 		const config = ToolAwareSequentialThinkingServer._resolveEffectiveConfig(options, fileConfig);
 
-		// Initialize logger
-		const logger =
-			options.logger ??
-			new StructuredLogger({
-				level: fileConfig?.logLevel ?? 'info',
-				context: 'SequentialThinking',
-				pretty: fileConfig?.prettyLog ?? true,
-			});
-
 		// Register all services in the container
+		const { logger } = options;
 		container.registerInstance('Logger', logger);
 		container.registerInstance('Config', config);
 		container.registerInstance('FileConfig', fileConfig || {});
@@ -703,14 +705,25 @@ export class ToolAwareSequentialThinkingServer
 			config = ToolAwareSequentialThinkingServer._resolveEffectiveConfig(options, fileConfig);
 		}
 
+		const logger =
+			options.logger ??
+			new StructuredLogger({
+				level: fileConfig?.logLevel ?? 'info',
+				context: 'SequentialThinking',
+				pretty: fileConfig?.prettyLog ?? true,
+			});
+
+		const metrics = new Metrics({ prefix: 'sequentialthinking' });
 		let persistence: PersistenceBackend | null = null;
 		try {
 			persistence =
-				options.persistenceBackend ?? (await createPersistenceBackend(config.persistence));
+				options.persistenceBackend ??
+				(await createPersistenceBackend(config.persistence, { logger, metrics }));
 			return ToolAwareSequentialThinkingServer._createContainerCore(
-				{ ...options, config },
+				{ ...options, config, logger },
 				fileConfig,
-				persistence
+				persistence,
+				metrics
 			);
 		} catch (error) {
 			const acquiredPersistence = persistence;
@@ -749,39 +762,57 @@ export class ToolAwareSequentialThinkingServer
 		return discovered;
 	}
 
-	/** Rescan configured tool and skill directories. */
-	public refreshDiscovery(): Promise<{ tools: number; skills: number }> {
+	/**
+	 * Rescan configured tool and skill directories. The result includes every file that existed when
+	 * this was called: a call during a scan waits for one follow-up scan, which it shares with the
+	 * other calls made before that scan begins.
+	 *
+	 * @returns The number of tools and skills found, or a rejection once shutdown has begun.
+	 */
+	public refreshDiscovery(): Promise<DiscoveryCounts> {
 		if (!this._acceptingDiscoveryRefreshes) {
 			return Promise.reject(new SessionLifecycleClosedError(undefined, 'shutting_down'));
 		}
-		if (this._refreshPromise !== null) return this._refreshPromise;
+		if (this._upcomingRefresh !== null) return this._upcomingRefresh;
 
-		const refreshPromise = Promise.allSettled([
+		const scan = (): Promise<DiscoveryCounts> => this._scanRegistries();
+		const [running] = this._acceptedRefreshes;
+		const refresh = running === undefined ? scan() : running.then(scan, scan);
+		this._upcomingRefresh = refresh;
+		this._acceptedRefreshes.add(refresh);
+		const forget = (): void => {
+			this._acceptedRefreshes.delete(refresh);
+		};
+		void refresh.then(forget, forget);
+		return refresh;
+	}
+
+	private async _scanRegistries(): Promise<DiscoveryCounts> {
+		// Queued ahead of the registries, which read nothing before their own microtask: every call
+		// that still shares this refresh is made before its scan begins.
+		queueMicrotask(() => {
+			this._upcomingRefresh = null;
+		});
+		const [toolResult, skillResult] = await Promise.allSettled([
 			this.tools.refreshAsync(),
 			this.skills.refreshAsync(),
-		]).then(([toolResult, skillResult]) => {
-			if (toolResult.status === 'rejected') {
-				if (skillResult.status === 'rejected') {
-					throw new AggregateError(
-						[toolResult.reason, skillResult.reason],
-						'Failed to refresh tool and skill discovery'
-					);
-				}
-				throw toolResult.reason;
+		]);
+		if (toolResult.status === 'rejected') {
+			if (skillResult.status === 'rejected') {
+				throw new AggregateError(
+					[toolResult.reason, skillResult.reason],
+					'Failed to refresh tool and skill discovery'
+				);
 			}
-			if (skillResult.status === 'rejected') throw skillResult.reason;
-			return { tools: toolResult.value, skills: skillResult.value };
-		});
-		this._refreshPromise = refreshPromise;
-		const clearRefreshPromise = (): void => {
-			if (this._refreshPromise === refreshPromise) this._refreshPromise = null;
-		};
-		void refreshPromise.then(clearRefreshPromise, clearRefreshPromise);
-		return refreshPromise;
+			throw toolResult.reason;
+		}
+		if (skillResult.status === 'rejected') throw skillResult.reason;
+		return { tools: toolResult.value, skills: skillResult.value };
 	}
 
 	/**
-	 * Get all branches for one explicit thought session.
+	 * Get all branches for one explicit thought session. Never creates it: an unknown name gives
+	 * an empty record.
 	 * @param sessionId - Valid thought-session identifier
 	 * @returns Record<string, ThoughtData[]> - Map of branch IDs to thought arrays
 	 */
@@ -831,12 +862,12 @@ export class ToolAwareSequentialThinkingServer
 			timeoutMs === undefined
 				? null
 				: serverStopDeadlines(Date.now(), timeoutMs, this._config.persistenceWriteTimeout);
-		const acceptedRefresh = this._refreshPromise;
+		const acceptedRefreshes = [...this._acceptedRefreshes];
 		this._stopPromise = this._container
 			.resolve('sessionLifecycle')
 			.shutdown((idle) => this._shutdownOwnedResources(idle, deadlines), {
 				idleTimeoutMs: deadlines?.idleMs,
-				onAdmissionClosed: () => this._startDiscoveryTeardown(acceptedRefresh),
+				onAdmissionClosed: () => this._startDiscoveryTeardown(acceptedRefreshes),
 			});
 		return this._stopPromise;
 	}
@@ -860,32 +891,30 @@ export class ToolAwareSequentialThinkingServer
 		this._logger.info('Server stopped, watchers cleaned up');
 	}
 
-	/** Starts the watcher stops and joins the accepted refresh; the promise never rejects. */
+	/** Starts the watcher stops and joins the accepted refreshes; the promise never rejects. */
 	private _startDiscoveryTeardown(
-		acceptedRefresh: Promise<{ tools: number; skills: number }> | null
+		acceptedRefreshes: readonly Promise<DiscoveryCounts>[]
 	): Promise<void> {
-		const teardown = this._stopDiscovery(acceptedRefresh).catch((error: unknown) => [error]);
+		const teardown = this._stopDiscovery(acceptedRefreshes).catch((error: unknown) => [error]);
 		this._discoveryTeardown = teardown;
 		return teardown.then(() => undefined);
 	}
 
 	private async _stopDiscovery(
-		acceptedRefresh: Promise<{ tools: number; skills: number }> | null
+		acceptedRefreshes: readonly Promise<DiscoveryCounts>[]
 	): Promise<unknown[]> {
 		const failures: unknown[] = [];
-		const [skillWatcherResult, toolWatcherResult, refreshResult] = await Promise.allSettled([
+		const [skillWatcherResult, toolWatcherResult, ...refreshResults] = await Promise.allSettled([
 			this._skillWatcher?.stop() ?? Promise.resolve(),
 			this._toolWatcher?.stop() ?? Promise.resolve(),
-			acceptedRefresh ?? Promise.resolve(),
+			...acceptedRefreshes,
 		]);
 		for (const result of [skillWatcherResult, toolWatcherResult]) {
 			this._collectSettledFailure(failures, result, 'Error stopping watcher');
 		}
-		this._collectSettledFailure(
-			failures,
-			refreshResult,
-			'Error refreshing discovery during shutdown'
-		);
+		for (const result of refreshResults) {
+			this._collectSettledFailure(failures, result, 'Error refreshing discovery during shutdown');
+		}
 		return failures;
 	}
 

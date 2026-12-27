@@ -1,8 +1,8 @@
 /**
  * Tests for owner identity propagation in transports (WU-3.2).
  *
- * Verifies that each transport sets the owner identifier in AsyncLocalStorage
- * (`runWithContext`) for the duration of the MCP request processing.
+ * Verifies that every transport runs the MCP request inside `runWithContext` with its own request
+ * id, that a stateful transport session is the owner, and that stateless requests have no owner.
  */
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
@@ -12,7 +12,7 @@ import { ValibotJsonSchemaAdapter } from '@tmcp/adapter-valibot';
 import { HttpTransport } from '../transport/HttpTransport.js';
 import { StreamableHttpTransport } from '../transport/StreamableHttpTransport.js';
 import { getOwner, getRequestId } from '../context/RequestContext.js';
-import { getListeningPort } from './integration/ProtocolHarness.js';
+import { INITIALIZE_PARAMS, getListeningPort } from './integration/ProtocolHarness.js';
 
 interface CapturedContext {
 	owner: string | undefined;
@@ -97,6 +97,33 @@ function spyContext(transport: { _mcpServer?: unknown }): CapturedContext[] {
 	return captured;
 }
 
+/** Posts a request that names a client in every untrusted way, then a plain one. */
+async function postStatelessPair(port: number, path: string): Promise<void> {
+	await postJson(
+		port,
+		path,
+		{
+			jsonrpc: '2.0',
+			id: 1,
+			method: 'initialize',
+			params: {
+				protocolVersion: '2025-03-26',
+				capabilities: {},
+				clientInfo: { name: 'claimed-identity', version: '1.0.0' },
+			},
+		},
+		{ 'x-forwarded-for': '203.0.113.7' }
+	);
+	await postJson(port, path, { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
+}
+
+function expectOwnerlessRequests(captured: readonly CapturedContext[]): void {
+	expect(captured.map(({ owner }) => owner)).toEqual([undefined, undefined]);
+	const requestIds = captured.map(({ requestId }) => requestId);
+	expect(requestIds).not.toContain(undefined);
+	expect(new Set(requestIds).size).toBe(2);
+}
+
 describe('Transport owner identity propagation (WU-3.2)', () => {
 	describe('HttpTransport', () => {
 		let transport: HttpTransport | undefined;
@@ -120,25 +147,10 @@ describe('Transport owner identity propagation (WU-3.2)', () => {
 			if (transport !== undefined) await transport.stop();
 		});
 
-		it('sets a unique owner per request (stateless UUID)', async () => {
-			await postJson(port, '/messages', {
-				jsonrpc: '2.0',
-				id: 1,
-				method: 'tools/list',
-				params: {},
-			});
-			await postJson(port, '/messages', {
-				jsonrpc: '2.0',
-				id: 2,
-				method: 'tools/list',
-				params: {},
-			});
+		it('runs every request ownerless under its own request id', async () => {
+			await postStatelessPair(port, '/messages');
 
-			expect(captured).toHaveLength(2);
-			expect(captured[0]!.owner).toBeDefined();
-			expect(captured[1]!.owner).toBeDefined();
-			expect(captured[0]!.owner).not.toBe(captured[1]!.owner);
-			expect(captured[0]!.requestId).toBeDefined();
+			expectOwnerlessRequests(captured);
 		});
 	});
 
@@ -170,8 +182,8 @@ describe('Transport owner identity propagation (WU-3.2)', () => {
 			const res1 = await postJson(port, '/mcp', {
 				jsonrpc: '2.0',
 				id: 1,
-				method: 'tools/list',
-				params: {},
+				method: 'initialize',
+				params: INITIALIZE_PARAMS,
 			});
 			const sessionId = res1.headers['mcp-session-id'] as string | undefined;
 			expect(sessionId).toBeDefined();
@@ -216,14 +228,10 @@ describe('Transport owner identity propagation (WU-3.2)', () => {
 			if (transport !== undefined) await transport.stop();
 		});
 
-		it('sets a unique owner per request (UUID)', async () => {
-			await postJson(port, '/mcp', { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} });
-			await postJson(port, '/mcp', { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
+		it('runs every request ownerless under its own request id', async () => {
+			await postStatelessPair(port, '/mcp');
 
-			expect(captured).toHaveLength(2);
-			expect(captured[0]!.owner).toBeDefined();
-			expect(captured[1]!.owner).toBeDefined();
-			expect(captured[0]!.owner).not.toBe(captured[1]!.owner);
+			expectOwnerlessRequests(captured);
 		});
 	});
 });

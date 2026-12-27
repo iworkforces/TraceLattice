@@ -1,5 +1,6 @@
 import { access } from 'node:fs/promises';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { hideHostSettings } from '../helpers/factories.js';
 import {
 	assertInitializedTransportDrain,
 	assertResetJoinsQueuedWrites,
@@ -26,6 +27,8 @@ import {
 	assertFiveCycleBoundedChurn,
 	assertMalformedIdentityRejected,
 } from './ReliabilityStateScenarios.js';
+
+beforeEach(() => hideHostSettings());
 
 afterEach(async () => {
 	vi.restoreAllMocks();

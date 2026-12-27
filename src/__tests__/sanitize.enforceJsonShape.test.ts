@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { enforceJsonShape, JsonShapeError } from '../sanitize.js';
+import { enforceJsonDepth, enforceJsonShape, JsonShapeError } from '../sanitize.js';
 
 describe('enforceJsonShape (WU-1.3)', () => {
 	describe('prototype pollution keys', () => {
@@ -55,7 +55,9 @@ describe('enforceJsonShape (WU-1.3)', () => {
 		});
 
 		it('respects custom maxBytes', () => {
-			expect(() => enforceJsonShape({ q: 'hello' }, { maxBytes: 5 })).toThrow(/max serialized size/);
+			expect(() => enforceJsonShape({ q: 'hello' }, { maxBytes: 5 })).toThrow(
+				/max serialized size/
+			);
 		});
 	});
 
@@ -79,11 +81,60 @@ describe('enforceJsonShape (WU-1.3)', () => {
 		});
 
 		it('accepts primitives, arrays, and nested plain objects', () => {
-			expect(() => enforceJsonShape({ a: 1, b: 'x', c: true, d: null, e: [1, 2, { f: 3 }] })).not.toThrow();
+			expect(() =>
+				enforceJsonShape({ a: 1, b: 'x', c: true, d: null, e: [1, 2, { f: 3 }] })
+			).not.toThrow();
 		});
 
 		it('accepts undefined values (JSON.stringify drops them)', () => {
 			expect(() => enforceJsonShape({ a: undefined })).not.toThrow();
 		});
+	});
+});
+
+describe('enforceJsonDepth', () => {
+	const nestedArrays = (levels: number): unknown => {
+		let value: unknown = 1;
+		for (let level = 0; level < levels; level++) value = [value];
+		return value;
+	};
+
+	it('accepts the maximum depth and refuses one more', () => {
+		expect(() => enforceJsonDepth(nestedArrays(3), 3)).not.toThrow();
+		expect(() => enforceJsonDepth(nestedArrays(4), 3)).toThrow(JsonShapeError);
+		expect(() => enforceJsonDepth({ a: [{ b: 1 }] }, 3)).not.toThrow();
+		expect(() => enforceJsonDepth({ a: [{ b: {} }] }, 3)).toThrow(/exceeds max depth of 3/);
+	});
+
+	it('finds the deepest path behind shallow siblings', () => {
+		expect(() => enforceJsonDepth({ a: 1, b: [], c: { d: nestedArrays(9) } }, 10)).toThrow(
+			JsonShapeError
+		);
+	});
+
+	it.each([null, undefined, 'text', 1, true])('accepts %s at any limit', (value) => {
+		expect(() => enforceJsonDepth(value, 0)).not.toThrow();
+	});
+
+	it('handles a million levels without overflowing the stack', () => {
+		const deep = nestedArrays(1_000_000);
+		expect(() => enforceJsonDepth(deep, 256)).toThrow(JsonShapeError);
+		expect(() => enforceJsonDepth(deep, 1_000_000)).not.toThrow();
+	});
+
+	it('visits a shared value once per level and refuses a cycle', () => {
+		// 200 levels that hold the level below twice: 2^200 paths, 200 objects.
+		let shared: unknown = 1;
+		for (let level = 0; level < 200; level++) shared = [shared, shared];
+		const cycle: unknown[] = [];
+		cycle.push(cycle, cycle);
+
+		expect(() => enforceJsonDepth(shared, 256)).not.toThrow();
+		expect(() => enforceJsonDepth(cycle, 256)).toThrow(JsonShapeError);
+	});
+
+	it('has no size limit', () => {
+		const rows = Array.from({ length: 50_000 }, () => ({ text: 'x'.repeat(20) }));
+		expect(() => enforceJsonDepth(rows, 2)).not.toThrow();
 	});
 });

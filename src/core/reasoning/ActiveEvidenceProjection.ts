@@ -3,8 +3,9 @@ import type { ActiveEvidenceProjection } from '../../contracts/strategy.js';
 import type { SessionId, ThoughtId } from '../../contracts/ids.js';
 import {
 	collectActiveEvidence,
+	type ActiveEvidence,
 	type ActiveThoughtBranches,
-} from '../evaluator/VerificationLinks.js';
+} from '../evaluator/ActiveEvidence.js';
 import { GraphView } from '../graph/GraphView.js';
 import type { Edge } from '../graph/Edge.js';
 import type { ThoughtData } from '../thought.js';
@@ -13,6 +14,8 @@ export interface ActiveEvidenceProjectionInput {
 	readonly sessionId: SessionId;
 	readonly history: readonly ThoughtData[];
 	readonly branches: ActiveThoughtBranches;
+	/** Evidence already collected from `history` and `branches`, if the caller has it. */
+	readonly active?: ActiveEvidence;
 	readonly edgeStore: IEdgeStore | undefined;
 }
 
@@ -48,6 +51,26 @@ class ProjectedGraphStore implements IGraphViewStore {
 	}
 }
 
+/** The graph of one admission. It never changes, so each root distance is computed only once. */
+class ProjectedGraphView extends GraphView {
+	private readonly _sessionId: SessionId;
+	/** Hidden from every reader: to a strategy, the evidence looks the same before and after a query. */
+	readonly #rootDistances = new Map<ThoughtId, number | undefined>();
+
+	constructor(sessionId: SessionId, store: ProjectedGraphStore) {
+		super(store);
+		this._sessionId = sessionId;
+	}
+
+	override depthFromRoots(sessionId: SessionId, thoughtId: ThoughtId): number | undefined {
+		if (sessionId !== this._sessionId) return undefined;
+		if (!this.#rootDistances.has(thoughtId)) {
+			this.#rootDistances.set(thoughtId, super.depthFromRoots(sessionId, thoughtId));
+		}
+		return this.#rootDistances.get(thoughtId);
+	}
+}
+
 /**
  * Build immutable, deep-copied active evidence for strategy reads.
  *
@@ -58,7 +81,8 @@ class ProjectedGraphStore implements IGraphViewStore {
 export function buildActiveEvidenceProjection(
 	input: ActiveEvidenceProjectionInput
 ): ActiveEvidenceProjection {
-	const { thoughts, mainCount } = collectActiveEvidence(input.history, input.branches);
+	const { thoughts, mainCount } =
+		input.active ?? collectActiveEvidence(input.history, input.branches);
 	const activeThoughts = freezeThoughts(thoughts);
 	const mainHistory = Object.freeze(activeThoughts.slice(0, mainCount));
 	const graph = input.edgeStore
@@ -80,7 +104,10 @@ function projectGraph(
 		if (activeIds.has(edge.to)) visibleNodes.add(edge.to);
 	}
 	const edges = auditEdges.filter((edge) => activeIds.has(edge.from) && activeIds.has(edge.to));
-	return new GraphView(new ProjectedGraphStore(sessionId, edges, [...visibleNodes]));
+	return new ProjectedGraphView(
+		sessionId,
+		new ProjectedGraphStore(sessionId, edges, [...visibleNodes])
+	);
 }
 
 function freezeThoughts(thoughts: readonly ThoughtData[]): readonly ThoughtData[] {

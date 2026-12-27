@@ -3,9 +3,10 @@
  * and per-type / per-session isolation.
  */
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { Calibrator } from '../../core/evaluator/Calibrator.js';
 import { ALL_THOUGHT_TYPES } from '../../core/evaluator/internals.js';
+import { OutcomeRecorder } from '../../core/reasoning/OutcomeRecorder.js';
 import type { IOutcomeRecorder, VerificationOutcome } from '../../contracts/interfaces.js';
 import type { ThoughtType } from '../../contracts/reasoning-types.js';
 import { asSessionId, asThoughtId } from '../../contracts/ids.js';
@@ -1120,5 +1121,129 @@ describe('Calibrator — ECE mathematical accuracy', () => {
 		for (let i = 0; i < 5; i++) recorder.recordVerification(makeOutcome(1, 1));
 		const m = calibrator.metrics(asSessionId('s1'));
 		expect(m.ece as number).toBeLessThan(0.01);
+	});
+});
+
+describe('Calibrator — stored statistics', () => {
+	const types = ALL_THOUGHT_TYPES;
+
+	/** Deterministic pseudo-random integers in `[0, limit)`. */
+	function seeded(seed: number): (limit: number) => number {
+		let state = seed;
+		return (limit) => {
+			state = (state * 1103515245 + 12345) % 2147483648;
+			return Math.floor((state / 2147483648) * limit);
+		};
+	}
+
+	it.each([3, 3000])('reads %i outcomes once until the next outcome or a clear', (outcomeCount) => {
+		const sessionId = asSessionId('reads');
+		const recorder = new OutcomeRecorder({ enabled: true });
+		for (let index = 0; index < outcomeCount; index++) {
+			recorder.recordVerification(makeOutcome(0.7, 1, 'hypothesis', sessionId, `t${index}`));
+		}
+		const calibrator = new Calibrator(recorder, true);
+		const reads = vi.spyOn(recorder, 'getOutcomes');
+		const think = () => {
+			const { priorWeight } = calibrator.calibrate(0.9, 'hypothesis', sessionId);
+			return [priorWeight, calibrator.metrics(sessionId).sampleCount];
+		};
+
+		expect(think()).toEqual([10 / (10 + outcomeCount), outcomeCount]);
+		expect(think()).toEqual([10 / (10 + outcomeCount), outcomeCount]);
+		expect(reads).toHaveBeenCalledTimes(1);
+
+		recorder.recordVerification(makeOutcome(0.7, 0, 'hypothesis', sessionId, 'next'));
+		expect(think()).toEqual([10 / (11 + outcomeCount), outcomeCount + 1]);
+		expect(think()).toEqual([10 / (11 + outcomeCount), outcomeCount + 1]);
+		expect(reads).toHaveBeenCalledTimes(2);
+
+		recorder.clearOutcomes(sessionId);
+		expect(think()).toEqual([1, 0]);
+		recorder.recordVerification(makeOutcome(0.7, 0, 'verification', sessionId, 'fresh'));
+		expect(think()).toEqual([1, 1]);
+	});
+
+	it('equals a full computation bit for bit after random outcomes, clears and refits', () => {
+		const random = seeded(56);
+		const stored = new OutcomeRecorder({ enabled: true });
+		const full = new MockOutcomeRecorder();
+		const recorders = [stored, full];
+		const calibrators = recorders.map((recorder) => new Calibrator(recorder, true));
+		const sessions = ['sA', 'sB', 'sC'].map((name) => asSessionId(name));
+
+		for (let step = 0; step < 1500; step++) {
+			const sessionId = sessions[random(sessions.length)]!;
+			const action = random(100);
+			if (action < 70) {
+				const outcome = makeOutcome(
+					random(1_000_001) / 1_000_000,
+					random(2) === 0 ? 0 : 1,
+					types[random(types.length)],
+					sessionId,
+					`t${step}`
+				);
+				for (const recorder of recorders) recorder.recordVerification(outcome);
+				for (const calibrator of calibrators) calibrator.refit(sessionId);
+			} else if (action < 72) {
+				for (const recorder of recorders) recorder.clearOutcomes(sessionId);
+			} else if (action < 74) {
+				for (const recorder of recorders) recorder.clearOutcomes(sessionId);
+				for (const calibrator of calibrators) calibrator.clearSession(sessionId);
+			} else if (action === 74) {
+				for (const recorder of recorders) recorder.clearAllOutcomes();
+				for (const calibrator of calibrators) calibrator.clearAll();
+			}
+			const raw = random(1_000_001) / 1_000_000;
+			const type = types[random(types.length)]!;
+			const [actual, expected] = calibrators.map((calibrator) => [
+				...sessions.map((id) => [calibrator.calibrate(raw, type, id), calibrator.metrics(id)]),
+				calibrator.metrics(),
+			]);
+			expect(actual).toEqual(expected);
+		}
+	});
+
+	it('recomputes every time for a recorder without a version', () => {
+		const recorder = new MockOutcomeRecorder();
+		const sessionId = asSessionId('s1');
+		const calibrator = new Calibrator(recorder, true);
+		recorder.recordVerification(makeOutcome(0.8, 1));
+		expect(calibrator.metrics(sessionId).sampleCount).toBe(1);
+
+		recorder.recordVerification(makeOutcome(0.8, 0));
+
+		expect(calibrator.metrics(sessionId).sampleCount).toBe(2);
+		expect(calibrator.calibrate(0.9, 'hypothesis', sessionId).priorWeight).toBe(10 / 12);
+	});
+
+	it('hands out metrics a caller can change without touching the stored ones', () => {
+		const recorder = new OutcomeRecorder({ enabled: true });
+		const sessionId = asSessionId('s1');
+		recorder.recordVerification(makeOutcome(0.8, 1));
+		const calibrator = new Calibrator(recorder, true);
+		const first = calibrator.metrics(sessionId);
+		const expected = structuredClone(first);
+
+		Object.assign(first, { sampleCount: 99 });
+		Object.assign(first.perTypeBrier, { hypothesis: 99 });
+
+		expect(calibrator.metrics(sessionId)).toEqual(expected);
+	});
+
+	it('stores nothing for a session without outcomes', () => {
+		const recorder = new OutcomeRecorder({ enabled: true });
+		const sessionId = asSessionId('s1');
+		const calibrator = new Calibrator(recorder, true);
+		recorder.recordVerification(makeOutcome(0.8, 1));
+		calibrator.metrics(sessionId);
+		recorder.clearOutcomes(sessionId);
+		calibrator.clearSession(sessionId);
+		const reads = vi.spyOn(recorder, 'getOutcomes');
+
+		calibrator.metrics(sessionId);
+		calibrator.metrics(sessionId);
+
+		expect(reads).toHaveBeenCalledTimes(2);
 	});
 });

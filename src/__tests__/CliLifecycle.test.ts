@@ -1,3 +1,4 @@
+import { EventEmitter } from 'node:events';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
 	CLI_SHUTDOWN_DEADLINE_MS,
@@ -568,6 +569,186 @@ describe('CliLifecycle shutdown budget', () => {
 	});
 });
 
+describe('mixed shutdown triggers', () => {
+	const triggers = ['SIGHUP', 'SIGINT', 'SIGTERM', 'stdin end', 'stdout EPIPE'];
+
+	function connectTriggers(serverStop: () => Promise<void>) {
+		const source = new EventEmitter();
+		const server = { stop: vi.fn(serverStop) } satisfies CliOwnedResource;
+		const transport = { stop: vi.fn(async () => undefined) } satisfies CliOwnedResource;
+		const lifecycle = new CliLifecycle(server);
+		lifecycle.attachTransport(transport);
+		const exited = Promise.withResolvers<0 | 1>();
+		const exit = vi.fn((code: 0 | 1) => exited.resolve(code));
+		const reportFailure = vi.fn();
+		const shutdown = createCliShutdownHandler(lifecycle, { exit, reportFailure });
+		for (const trigger of triggers) source.on(trigger, () => void shutdown());
+		return { source, server, transport, exit, reportFailure, exited: exited.promise };
+	}
+
+	it.each(triggers)(
+		'runs one shutdown when %s comes first and every other one follows',
+		async (first) => {
+			const gate = deferred();
+			const rig = connectTriggers(() => gate.promise);
+			const others = triggers.filter((trigger) => trigger !== first);
+
+			rig.source.emit(first);
+			rig.source.emit(first);
+			for (const trigger of others) rig.source.emit(trigger);
+			gate.resolve();
+			expect(await rig.exited).toBe(0);
+			for (const trigger of triggers) rig.source.emit(trigger);
+
+			expect(rig.transport.stop).toHaveBeenCalledOnce();
+			expect(rig.server.stop).toHaveBeenCalledOnce();
+			expect(rig.exit).toHaveBeenCalledOnce();
+			expect(rig.reportFailure).not.toHaveBeenCalled();
+		}
+	);
+
+	it('reports a failed drain once and exits with code 1', async () => {
+		const failure = new LifecycleFixtureError('drain failed');
+		const rig = connectTriggers(() => Promise.reject(failure));
+
+		for (const trigger of triggers) rig.source.emit(trigger);
+
+		expect(await rig.exited).toBe(1);
+		expect(rig.server.stop).toHaveBeenCalledOnce();
+		expect(rig.reportFailure).toHaveBeenCalledOnce();
+		expect(rig.exit).toHaveBeenCalledOnce();
+	});
+
+	it('waits for the report of a failure before it exits', async () => {
+		const asked = deferred();
+		const reported = deferred();
+		const server = { stop: () => Promise.reject(new LifecycleFixtureError('drain failed')) };
+		const exit = vi.fn();
+		const reportFailure = vi.fn(() => {
+			asked.resolve();
+			return reported.promise;
+		});
+		const finished = createCliShutdownHandler(new CliLifecycle(server), { exit, reportFailure })();
+
+		await asked.promise;
+		expect(exit).not.toHaveBeenCalled();
+		reported.resolve();
+		await finished;
+		expect(exit).toHaveBeenCalledExactlyOnceWith(1);
+	});
+});
+describe('a server that is still being created', () => {
+	function createStartingRig(options: { deadlineMs: number; serverStop?: () => Promise<void> }) {
+		const creation = Promise.withResolvers<CliOwnedResource>();
+		const server = { stop: vi.fn(options.serverStop ?? (async () => undefined)) };
+		const lifecycle = new CliLifecycle(creation.promise, { deadlineMs: options.deadlineMs });
+		const exit = vi.fn<(code: 0 | 1) => void>();
+		const reportFailure = vi.fn<(error: unknown) => void>();
+		const handler = createCliShutdownHandler(lifecycle, { exit, reportFailure });
+		return { creation, server, lifecycle, exit, reportFailure, handler };
+	}
+
+	it('waits for the server after an early signal, stops it once and exits 0', async () => {
+		const rig = createStartingRig({ deadlineMs: 30_000 });
+		expect(rig.lifecycle.isShuttingDown).toBe(false);
+
+		const signalled = rig.handler();
+		void rig.handler();
+		expect(rig.lifecycle.isShuttingDown).toBe(true);
+		expect(rig.exit).not.toHaveBeenCalled();
+		rig.creation.resolve(rig.server);
+		await signalled;
+
+		expect(rig.server.stop).toHaveBeenCalledOnce();
+		expect(rig.exit).toHaveBeenCalledExactlyOnceWith(0);
+		expect(rig.reportFailure).not.toHaveBeenCalled();
+	});
+
+	it('runs one shutdown when the server becomes available between two signals', async () => {
+		const stopping = deferred();
+		const stopGate = deferred();
+		const rig = createStartingRig({
+			deadlineMs: 30_000,
+			serverStop: () => {
+				stopping.resolve();
+				return stopGate.promise;
+			},
+		});
+
+		const first = rig.handler();
+		rig.creation.resolve(rig.server);
+		await stopping.promise;
+		const second = rig.handler();
+		stopGate.resolve();
+		await first;
+
+		expect(second).toBe(first);
+		expect(rig.server.stop).toHaveBeenCalledOnce();
+		expect(rig.exit).toHaveBeenCalledExactlyOnceWith(0);
+	});
+
+	it('stops a server that was available before the signal with the fixed budget', async () => {
+		const rig = createStartingRig({ deadlineMs: 30_000 });
+		rig.creation.resolve(rig.server);
+		await rig.creation.promise;
+
+		await rig.handler();
+
+		expect(rig.server.stop).toHaveBeenCalledExactlyOnceWith(serverStopBudgetMs(30_000));
+		expect(rig.exit).toHaveBeenCalledExactlyOnceWith(0);
+	});
+
+	it('gives a late server only what its creation left of the deadline', async () => {
+		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+		const rig = createStartingRig({ deadlineMs: 30_000 });
+
+		const signalled = rig.handler();
+		await vi.advanceTimersByTimeAsync(20_000);
+		rig.creation.resolve(rig.server);
+		await signalled;
+
+		expect(rig.server.stop).toHaveBeenCalledExactlyOnceWith(9000);
+	});
+
+	it('fails with the typed deadline when the server never becomes available', async () => {
+		useTimersOnly();
+		const rig = createStartingRig({ deadlineMs: 100 });
+
+		const signalled = rig.handler();
+		await vi.advanceTimersByTimeAsync(50);
+		void rig.handler();
+		await vi.advanceTimersByTimeAsync(49);
+		expect(rig.exit).not.toHaveBeenCalled();
+		await vi.advanceTimersByTimeAsync(1);
+		await signalled;
+
+		expect(rig.reportFailure).toHaveBeenCalledOnce();
+		expect(rig.reportFailure.mock.calls[0]?.[0]).toBeInstanceOf(CliShutdownTimeoutError);
+		expect(rig.exit).toHaveBeenCalledExactlyOnceWith(1);
+	});
+
+	it('leaves the exit to the failed start when creation fails after a signal', async () => {
+		const rig = createStartingRig({ deadlineMs: 30_000 });
+		const failure = new LifecycleFixtureError('restore failed');
+
+		const signalled = rig.handler();
+		rig.creation.reject(failure);
+		await expect(rig.lifecycle.rollbackStartup(failure)).rejects.toBe(failure);
+		await signalled;
+
+		expect(rig.exit).not.toHaveBeenCalled();
+		expect(rig.reportFailure).not.toHaveBeenCalled();
+	});
+
+	it('keeps the reason when creation fails without a signal', async () => {
+		const rig = createStartingRig({ deadlineMs: 30_000 });
+		const failure = new LifecycleFixtureError('restore failed');
+		rig.creation.reject(failure);
+		await expect(rig.creation.promise).rejects.toBe(failure);
+
+		await expect(rig.lifecycle.rollbackStartup(failure)).rejects.toBe(failure);
+	});
+});
 describe('stopWithin', () => {
 	it('settles with a close that finishes inside the slice and clears its guard', async () => {
 		// Given

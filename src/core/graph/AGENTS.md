@@ -38,7 +38,8 @@ Direction: `branch`, `merge`, `derives_from`, `tool_invocation`, and `sequence` 
 
 `addEdge` · `getEdge` · `outgoing` · `incoming` · `edgesForSession` · `pruneSession` · `clearSession` · `clearAll` · `size`
 
-- Append-only: **no `removeEdge`**. `pruneSession` drops edges whose endpoints left the retained set. When `retainedBranchThoughtIds` is passed, a `branch` edge is also dropped if `to` is outside that set.
+- Append-only: **no public `removeEdge`**. `pruneSession` drops edges whose endpoints left the retained set. When `retainedBranchThoughtIds` is passed, a `branch` edge is also dropped if `to` is outside that set. With `droppedThoughtIds` it checks only the edges of those thoughts and the ones added since the last prune (`unchecked`); without it, every edge (restore).
+- `findEdge` looks up a duplicate in the shorter of the two adjacency lists. Never scan the list of a thought that others hang on.
 - Self-edge (`from === to`) → `InvalidEdgeError`.
 - Same `(from, to, kind)` in a session is silently deduped.
 - Session-scoped Maps. No cross-session edges. Query via `edgesForSession`.

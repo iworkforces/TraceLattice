@@ -8,7 +8,11 @@
  * @module core/tools/InMemorySuspensionStore
  */
 
-import type { ISuspensionStore, SuspensionRecord } from '../../contracts/suspension.js';
+import {
+	MAX_PENDING_TOOL_CALLS_PER_SESSION,
+	type ISuspensionStore,
+	type SuspensionRecord,
+} from '../../contracts/suspension.js';
 import {
 	generateSuspensionToken,
 	asSessionId,
@@ -16,17 +20,21 @@ import {
 	type SuspensionToken,
 } from '../../contracts/ids.js';
 import type { Logger } from '../../logger/StructuredLogger.js';
-import { SuspensionExpiredError, SuspensionNotFoundError } from '../../errors.js';
+import {
+	SuspensionExpiredError,
+	SuspensionLimitReachedError,
+	SuspensionNotFoundError,
+} from '../../errors.js';
+import { MAX_TIMER_DELAY_MS } from '../../utils.js';
 
 /**
  * Configuration for {@link InMemorySuspensionStore}.
  */
 export interface InMemorySuspensionStoreConfig {
-	/** Default TTL applied to records that omit `ttlMs`. Defaults to 60_000ms. */
+	/** Default TTL applied to records that omit `ttlMs`. Defaults to 300_000ms. */
 	ttlMs?: number;
-	/** Sweep interval for the background expiry timer. Defaults to 60_000ms. */
+	/** Sweep interval for the background expiry timer, at most 2147483647. Defaults to 60_000ms. */
 	sweepIntervalMs?: number;
-	/** Optional logger; reserved for future diagnostic output. */
 	/** Optional logger for diagnostic output. */
 	logger?: Logger;
 }
@@ -61,14 +69,19 @@ export class InMemorySuspensionStore implements ISuspensionStore {
 	private readonly _sweepIntervalMs: number;
 	private _timer: ReturnType<typeof setInterval> | null = null;
 
+	/** @throws {RangeError} When `sweepIntervalMs` is longer than a timer can hold. */
 	constructor(config: InMemorySuspensionStoreConfig = {}) {
 		this._ttlMs = config.ttlMs ?? DEFAULT_TTL_MS;
 		this._sweepIntervalMs = config.sweepIntervalMs ?? DEFAULT_SWEEP_INTERVAL_MS;
+		if (!(this._sweepIntervalMs <= MAX_TIMER_DELAY_MS)) {
+			throw new RangeError(`sweepIntervalMs must be at most ${MAX_TIMER_DELAY_MS}`);
+		}
 	}
 
 	suspend(
 		record: Omit<SuspensionRecord, 'token' | 'createdAt'> & { ttlMs?: number }
 	): SuspensionRecord {
+		this.assertCanSuspend(record.sessionId);
 		const token = generateSuspensionToken();
 		const createdAt = Date.now();
 		const ttlMs = record.ttlMs ?? this._ttlMs;
@@ -94,6 +107,19 @@ export class InMemorySuspensionStore implements ISuspensionStore {
 		bucket.add(token);
 
 		return full;
+	}
+
+	assertCanSuspend(sessionId: SessionId): void {
+		const pending = this._bySession.get(sessionId);
+		if (pending === undefined || pending.size < MAX_PENDING_TOOL_CALLS_PER_SESSION) return;
+		const now = Date.now();
+		for (const token of pending) {
+			const record = this._byToken.get(token);
+			if (record !== undefined && record.expiresAt <= now) this._delete(token, sessionId);
+		}
+		if (pending.size >= MAX_PENDING_TOOL_CALLS_PER_SESSION) {
+			throw new SuspensionLimitReachedError(MAX_PENDING_TOOL_CALLS_PER_SESSION);
+		}
 	}
 
 	resume(token: string): SuspensionRecord | null {

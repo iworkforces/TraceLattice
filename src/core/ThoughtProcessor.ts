@@ -37,9 +37,15 @@ import {
 	ValidationError,
 } from '../errors.js';
 import { getErrorMessage, WARNING_CODES } from '../errors.js';
-import { enforceJsonShape, JsonShapeError } from '../sanitize.js';
+import {
+	enforceJsonDepth,
+	enforceJsonShape,
+	JsonShapeError,
+	MAX_TOOL_RESULT_DEPTH,
+} from '../sanitize.js';
 import { SequentialThinkingSchema } from '../schema.js';
 import { GraphView } from './graph/GraphView.js';
+import { collectActiveEvidence, type ActiveEvidence } from './evaluator/ActiveEvidence.js';
 import { buildActiveEvidenceProjection } from './reasoning/ActiveEvidenceProjection.js';
 import { buildGraphContext, type GraphContext } from './reasoning/GraphContext.js';
 import { assertNever } from '../utils.js';
@@ -77,6 +83,8 @@ type ReasoningSignalBundle = {
 
 type ProcessedThoughtResponseState = {
 	readonly thought: ThoughtData;
+	readonly availableMcpTools: readonly string[] | undefined;
+	readonly availableSkills: readonly string[] | undefined;
 	readonly reasoning: {
 		readonly confidenceSignals: ConfidenceSignalsResult;
 		readonly reasoningStats: ReasoningStatsResult;
@@ -193,14 +201,16 @@ export class ThoughtProcessor {
 		this._logger = logger ?? new NullLogger();
 	}
 
-	/**
-	 * Internal logging method.
-	 * @param message - The message to log
-	 * @param meta - Optional metadata
-	 * @private
-	 */
-	private log(message: string, meta?: Record<string, unknown>): void {
-		this._logger.info(message, meta);
+	/** Logs one short info line per accepted thought. Its text is formatted for debug only. */
+	private _logAcceptedThought(thought: ThoughtData): void {
+		const sessionId = thought.session_id;
+		this._logger.info('Thought accepted', {
+			sessionId,
+			thought_number: thought.thought_number,
+			thought_type: thought.thought_type,
+		});
+		if (this._logger.getLevel() !== 'debug') return;
+		this._logger.debug(this.thoughtFormatter.formatThought(thought), { sessionId });
 	}
 
 	/**
@@ -355,6 +365,10 @@ export class ThoughtProcessor {
 	}
 
 	private _prepareInput(input: ThoughtProcessInput): PreparedThought {
+		// Before normalization, which already recurses into every nested value.
+		this._validateJsonShape('tool_result', () =>
+			enforceJsonDepth(input?.tool_result, MAX_TOOL_RESULT_DEPTH)
+		);
 		const normalized = normalizeInput(input);
 		if (typeof normalized === 'object' && normalized !== null) {
 			this._validateToolArgumentsShape(normalized.tool_arguments);
@@ -434,12 +448,14 @@ export class ThoughtProcessor {
 	}
 
 	private _validateToolArgumentsShape(toolArguments: unknown): void {
+		this._validateJsonShape('tool_arguments', () => enforceJsonShape(toolArguments ?? {}));
+	}
+
+	private _validateJsonShape(field: string, enforce: () => void): void {
 		try {
-			enforceJsonShape(toolArguments ?? {});
+			enforce();
 		} catch (error) {
-			if (error instanceof JsonShapeError) {
-				throw new ValidationError('tool_arguments', error.reason);
-			}
+			if (error instanceof JsonShapeError) throw new ValidationError(field, error.reason);
 			throw error;
 		}
 	}
@@ -451,14 +467,6 @@ export class ThoughtProcessor {
 		const validationSnapshot = resetState
 			? ThoughtProcessor._emptySessionSnapshot()
 			: this.historyManager.inspectSession(sessionId);
-		if (!resetState) {
-			if (!thought.available_mcp_tools && validationSnapshot.availableMcpTools) {
-				thought.available_mcp_tools = [...validationSnapshot.availableMcpTools];
-			}
-			if (!thought.available_skills && validationSnapshot.availableSkills) {
-				thought.available_skills = [...validationSnapshot.availableSkills];
-			}
-		}
 		const resolveThoughtReference = resetState
 			? () => ({ kind: 'missing' as const })
 			: (thoughtNumber: number) =>
@@ -482,7 +490,7 @@ export class ThoughtProcessor {
 		});
 		const allWarnings = [...prepared.validationWarnings, ...refWarnings];
 		const validated = this._validateNewTypes(checkedInput);
-		const admissionContext: ThoughtAdmissionContext = { resolvedReferences };
+		const admissionContext: ThoughtAdmissionContext = { resolvedReferences, registerBranchId };
 		if (resetState && validated.thought_type === 'tool_observation') {
 			throw new ValidationError(
 				'thought_type',
@@ -494,11 +502,12 @@ export class ThoughtProcessor {
 			await this.historyManager.resetSessionWithinExclusive(sessionId, () =>
 				this.clearSessionAuxiliaryState(sessionId)
 			);
-			this.log('State reset for session', { sessionId });
+			this._logger.debug('State reset for session', { sessionId });
 		}
 		this.historyManager.assertThoughtIdentityAvailable(checkedInput);
-		if (registerBranchId !== undefined) {
-			this.historyManager.registerBranch(sessionId, registerBranchId);
+		// No await between this check and `suspend`, so two calls cannot share the last place.
+		if (validated.thought_type === 'tool_call') {
+			this._suspensionStore?.assertCanSuspend?.(sessionId);
 		}
 
 		// Tool-interleave suspend path: persist the tool_call thought, then return
@@ -516,8 +525,7 @@ export class ThoughtProcessor {
 		}
 		this._recordVerificationOutcome(verificationOutcome, sessionId);
 
-		const formattedThought = this.thoughtFormatter.formatThought(checkedInput);
-		this.log(formattedThought, { sessionId });
+		this._logAcceptedThought(checkedInput);
 
 		const signals = this._collectReasoningSignals(checkedInput);
 
@@ -527,6 +535,9 @@ export class ThoughtProcessor {
 
 		return this._buildSuccessResponse({
 			thought: checkedInput,
+			// The thought itself carries a list only now and then; the client always sees the current one.
+			availableMcpTools: checkedInput.available_mcp_tools ?? validationSnapshot.availableMcpTools,
+			availableSkills: checkedInput.available_skills ?? validationSnapshot.availableSkills,
 			reasoning: {
 				confidenceSignals: signals.confidenceSignals,
 				reasoningStats: signals.reasoningStats,
@@ -556,7 +567,8 @@ export class ThoughtProcessor {
 		const sessionId = input.session_id;
 		const history = this.historyManager.getHistory(sessionId);
 		const branches = this.historyManager.getBranches(sessionId);
-		const evidence = this._buildActiveEvidence(sessionId, history, branches);
+		const activeEvidence = collectActiveEvidence(history, branches);
+		const evidence = this._buildActiveEvidence(sessionId, history, branches, activeEvidence);
 		const graphScope =
 			evidence?.graph === undefined ? {} : { activeGraph: { sessionId, view: evidence.graph } };
 		const verificationTargets = this.historyManager.getVerificationTargets(sessionId);
@@ -565,6 +577,7 @@ export class ThoughtProcessor {
 				currentThought: input,
 				sessionId,
 				verificationTargets,
+				activeEvidence,
 				...graphScope,
 			});
 		const reasoningHints = this._generateHints(patternSignals, input.thought_number, sessionId);
@@ -580,13 +593,15 @@ export class ThoughtProcessor {
 	private _buildActiveEvidence(
 		sessionId: SessionId,
 		history: readonly ThoughtData[],
-		branches: Record<BranchId, ThoughtData[]>
+		branches: Record<BranchId, ThoughtData[]>,
+		active: ActiveEvidence
 	): ActiveEvidenceProjection | undefined {
 		try {
 			return buildActiveEvidenceProjection({
 				sessionId,
 				history,
 				branches,
+				active,
 				edgeStore: this._getEdgeStore(),
 			});
 		} catch (error) {
@@ -611,8 +626,8 @@ export class ThoughtProcessor {
 							next_thought_needed: state.thought.next_thought_needed ?? true,
 							branches: this.historyManager.getBranchIds(sessionId),
 							thought_history_length: this.historyManager.getHistoryLength(sessionId),
-							available_mcp_tools: state.thought.available_mcp_tools,
-							available_skills: state.thought.available_skills,
+							available_mcp_tools: state.availableMcpTools,
+							available_skills: state.availableSkills,
 							current_step: state.thought.current_step,
 							previous_steps: state.thought.previous_steps,
 							remaining_steps: state.thought.remaining_steps,

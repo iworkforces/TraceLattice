@@ -18,26 +18,38 @@
  * ```
  */
 
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { McpServer } from 'tmcp';
-import { safeParse } from 'valibot';
 import type { IMetrics } from '../contracts/interfaces.js';
 import { getErrorMessage } from '../errors.js';
-import { JsonRpcRequestSchema } from '../schema.js';
 import { BaseTransport, type TransportOptions } from './BaseTransport.js';
 import type { ITransport, TransportKind } from '../contracts/transport.js';
 import { asSessionId, type SessionId } from '../contracts/ids.js';
-import { readRequestBody } from './HttpHelpers.js';
-import { runWithContext } from '../context/RequestContext.js';
+import {
+	echoableRequestId,
+	parseJsonRpcBody,
+	readRequestBody,
+	type JsonRpcRequestMessage,
+} from './HttpHelpers.js';
+import { createOneOffOwner, runWithContext } from '../context/RequestContext.js';
 import {
 	AcceptedWorkTracker,
+	ConnectionTracker,
 	LifecycleFailureReporter,
 	PreDispatchTracker,
 	ResponseFinalizer,
 	boundStop,
 	type PreDispatchLease,
 } from './HttpRequestLifecycle.js';
+
+/**
+ * Names a session in the log. The id itself opens the session, so it must never be written: this
+ * is a digest, and its colon makes it no valid `Mcp-Session-Id`.
+ */
+function loggableSession(id: SessionId): string {
+	return `sha256:${createHash('sha256').update(id).digest('hex').slice(0, 12)}`;
+}
 
 /**
  * MCP Streamable HTTP transport options extending base TransportOptions.
@@ -62,7 +74,8 @@ export interface StreamableHttpTransportOptions extends TransportOptions {
 	/**
 	 * Enable stateful session-based mode.
 	 * When true, sessions are tracked via Mcp-Session-Id header.
-	 * When false, each request is processed independently (stateless).
+	 * When false, each request is processed independently (stateless) and has no owner, so any
+	 * client that knows a thought `session_id` can use it.
 	 * @default true
 	 */
 	stateful?: boolean;
@@ -167,6 +180,32 @@ type AcceptedPostSession = {
 	readonly state: SessionState | null;
 };
 
+/** A request that runs without a transport session. */
+const NO_SESSION: AcceptedPostSession = { id: undefined, state: null };
+
+type McpResponse = Awaited<ReturnType<McpServer['receive']>>;
+
+/** The `_meta` keys that make tmcp read the protocol context from the request, not a session. */
+const PER_REQUEST_PROTOCOL_KEYS = [
+	'io.modelcontextprotocol/protocolVersion',
+	'io.modelcontextprotocol/clientCapabilities',
+	'io.modelcontextprotocol/clientInfo',
+	'io.modelcontextprotocol/logLevel',
+] as const;
+
+/** tmcp's error codes for per-request metadata it cannot use: invalid, or an unsupported version. */
+const PER_REQUEST_REFUSAL_CODES: ReadonlySet<number> = new Set([-32602, -32022]);
+
+function carriesPerRequestProtocol(request: JsonRpcRequestMessage): boolean {
+	const meta: unknown = request.params?.['_meta'];
+	if (typeof meta !== 'object' || meta === null) return false;
+	return PER_REQUEST_PROTOCOL_KEYS.some((key) => Reflect.get(meta, key) !== undefined);
+}
+
+function refusesPerRequestProtocol(response: McpResponse): boolean {
+	return !!response && 'error' in response && PER_REQUEST_REFUSAL_CODES.has(response.error.code);
+}
+
 /**
  * Streamable HTTP Transport for MCP server.
  *
@@ -219,6 +258,7 @@ export class StreamableHttpTransport extends BaseTransport implements ITransport
 	private readonly _lifecycleFailureReporter: LifecycleFailureReporter;
 	private readonly _acceptedWork: AcceptedWorkTracker;
 	private readonly _preDispatch = new PreDispatchTracker();
+	private readonly _connections = new ConnectionTracker();
 	private readonly _sessionRetention: SessionRetentionOptions | null;
 	private _sessionSweepIntervalId: NodeJS.Timeout | null = null;
 	private _stopPromise: Promise<void> | null = null;
@@ -278,6 +318,7 @@ export class StreamableHttpTransport extends BaseTransport implements ITransport
 	async connect(mcpServer: McpServer): Promise<void> {
 		this._mcpServer = mcpServer;
 		const server = createServer((req, res) => {
+			if (!this._connections.admit(req, res)) return;
 			const responseFinalizer = new ResponseFinalizer(res, this._lifecycleFailureReporter);
 			void this._handleRequest(req, res).catch((error: unknown) => {
 				this._lifecycleFailureReporter.report(error);
@@ -288,6 +329,7 @@ export class StreamableHttpTransport extends BaseTransport implements ITransport
 				});
 			});
 		});
+		this._connections.track(server);
 		this._server = server;
 
 		return new Promise((resolve, reject) => {
@@ -474,36 +516,14 @@ export class StreamableHttpTransport extends BaseTransport implements ITransport
 	private _parseJsonRpcRequest(
 		body: string,
 		responseFinalizer: ResponseFinalizer
-	): Parameters<McpServer['receive']>[0] | null {
-		let rawBody: unknown;
-		try {
-			rawBody = JSON.parse(body) as unknown;
-		} catch {
-			responseFinalizer.finalize((response) => {
-				this._sendJsonRpcError(response, 200, -32700, 'Parse error');
-			});
-			return null;
-		}
-
-		const parseResult = safeParse(JsonRpcRequestSchema, rawBody);
-		const rawId =
-			rawBody && typeof rawBody === 'object' && 'id' in rawBody
-				? ((rawBody as { id?: unknown }).id ?? null)
-				: null;
-		if (!parseResult.success) {
-			responseFinalizer.finalize((response) => {
-				this._sendJsonRpcError(
-					response,
-					200,
-					-32600,
-					'Invalid Request',
-					rawId as string | number | null,
-					{ data: parseResult.issues }
-				);
-			});
-			return null;
-		}
-		return parseResult.output as Parameters<McpServer['receive']>[0];
+	): JsonRpcRequestMessage | null {
+		const parsed = parseJsonRpcBody(body);
+		if (parsed.success) return parsed.request;
+		const { code, message, id, data } = parsed.error;
+		responseFinalizer.finalize((response) => {
+			this._sendJsonRpcError(response, 200, code, message, id, { data });
+		});
+		return null;
 	}
 
 	/**
@@ -511,8 +531,10 @@ export class StreamableHttpTransport extends BaseTransport implements ITransport
 	 *
 	 * Per the MCP Streamable HTTP spec:
 	 * - Accepts JSON-RPC request bodies
-	 * - Returns Mcp-Session-Id header for new sessions (stateful mode)
+	 * - Opens a session only for `initialize` and returns its Mcp-Session-Id (stateful mode)
 	 * - Validates Mcp-Session-Id for existing sessions (stateful mode)
+	 * - Answers 400 to other requests without that header, unless their `_meta` carries the whole
+	 *   protocol context; those run without a session (stateful mode)
 	 * - Content-Type: application/json for responses
 	 */
 	private async _handleMcpPost(
@@ -528,6 +550,7 @@ export class StreamableHttpTransport extends BaseTransport implements ITransport
 		req.once('aborted', onAborted);
 
 		const timeout = setTimeout(() => {
+			this._connections.closeAfterAnswers(req.socket);
 			responseFinalizer.finalize((response) => {
 				this._sendJsonRpcError(response, 500, -32603, 'Request timeout');
 			});
@@ -550,13 +573,13 @@ export class StreamableHttpTransport extends BaseTransport implements ITransport
 			const jsonRpcRequest = this._parseJsonRpcRequest(body, responseFinalizer);
 			if (jsonRpcRequest === null) return;
 
-			const session = this._acceptPostSession(req, responseFinalizer);
+			const session = this._acceptPostSession(req, jsonRpcRequest, responseFinalizer);
 			if (!session) return;
 			acceptedSession = session.state;
 
 			// Check if MCP server is ready
 			if (!this._mcpServer) {
-				const requestId = 'id' in jsonRpcRequest ? (jsonRpcRequest.id ?? null) : null;
+				const requestId = echoableRequestId(jsonRpcRequest);
 				responseFinalizer.finalize((response) => {
 					this._sendJsonRpcError(response, 503, -32603, 'Server not ready', requestId);
 				});
@@ -579,6 +602,7 @@ export class StreamableHttpTransport extends BaseTransport implements ITransport
 		} catch (error) {
 			if (lease.signal.aborted) {
 				if (lease.cancellationReason === 'shutdown') {
+					this._connections.closeAfterAnswers(req.socket);
 					responseFinalizer.finalize((response) => {
 						this._sendJsonRpcError(response, 503, -32603, 'Server is shutting down');
 					});
@@ -601,41 +625,57 @@ export class StreamableHttpTransport extends BaseTransport implements ITransport
 
 	private _acceptPostSession(
 		req: IncomingMessage,
+		jsonRpcRequest: JsonRpcRequestMessage,
 		responseFinalizer: ResponseFinalizer
 	): AcceptedPostSession | null {
-		if (!this._stateful) return { id: undefined, state: null };
+		if (!this._stateful) return NO_SESSION;
 		if (this.isShuttingDown) {
 			responseFinalizer.finalize((response) => {
 				this._sendJsonRpcError(response, 503, -32603, 'Server is shutting down');
 			});
 			return null;
 		}
-		const session = this._resolveSession(req);
+		const session = this._resolveSession(req, jsonRpcRequest);
 		if (!('state' in session)) {
+			const { statusCode, code, message } = session;
+			const requestId = echoableRequestId(jsonRpcRequest);
 			responseFinalizer.finalize((response) => {
-				this._sendJsonRpcError(response, session.statusCode, session.code, session.message);
+				this._sendJsonRpcError(response, statusCode, code, message, requestId);
 			});
 			return null;
 		}
-		session.state.acceptedPostCount++;
-		return { id: session.id, state: session.state };
+		if (session.state) session.state.acceptedPostCount++;
+		return session;
+	}
+
+	/**
+	 * Owner of the thought sessions one request may touch.
+	 *
+	 * Stateful requests act as their transport session, or as a one-off owner when they have none.
+	 * Stateless requests have no owner: nothing they carry identifies a client the server can trust.
+	 */
+	private _requestOwner(sessionId: string | undefined): string | undefined {
+		if (!this._stateful) return undefined;
+		return sessionId ?? createOneOffOwner();
 	}
 
 	private async _receiveAndFinalize(
-		jsonRpcRequest: Parameters<McpServer['receive']>[0],
+		jsonRpcRequest: JsonRpcRequestMessage,
 		sessionId: string | undefined,
 		responseFinalizer: ResponseFinalizer
 	): Promise<void> {
-		const owner = this._stateful ? (sessionId ?? randomUUID()) : randomUUID();
+		const owner = this._requestOwner(sessionId);
 		const response = await runWithContext({ requestId: randomUUID(), owner }, () =>
 			this._requireMcpServer().receive(jsonRpcRequest, { sessionInfo: {} })
 		);
 		const responseHeaders: Record<string, string> = { 'Content-Type': 'application/json' };
 		if (sessionId) responseHeaders['Mcp-Session-Id'] = sessionId;
+		const lacksSession = this._stateful && sessionId === undefined;
+		const statusCode = lacksSession && refusesPerRequestProtocol(response) ? 400 : 200;
 
 		responseFinalizer.finalize((httpResponse) => {
 			if (response) {
-				httpResponse.writeHead(200, responseHeaders);
+				httpResponse.writeHead(statusCode, responseHeaders);
 				httpResponse.end(JSON.stringify(response));
 				return;
 			}
@@ -646,13 +686,18 @@ export class StreamableHttpTransport extends BaseTransport implements ITransport
 	}
 
 	/**
-	 * Resolve or create a session for a stateful request.
+	 * Find the session of a stateful request, or open one for `initialize`.
 	 *
-	 * @returns Session ID string on success, or the response error to finalize.
+	 * Without a session header, the method and `_meta` decide before anything is created: a request
+	 * whose `_meta` carries its protocol context runs without a session, and any other method is
+	 * refused.
+	 *
+	 * @returns The session to run in, or the response error to finalize.
 	 */
 	private _resolveSession(
-		req: IncomingMessage
-	): { readonly id: SessionId; readonly state: SessionState } | SessionError {
+		req: IncomingMessage,
+		jsonRpcRequest: JsonRpcRequestMessage
+	): AcceptedPostSession | SessionError {
 		const headerSessionId = this._getSessionIdFromHeader(req);
 
 		if (headerSessionId) {
@@ -676,7 +721,18 @@ export class StreamableHttpTransport extends BaseTransport implements ITransport
 			return { statusCode: 404, code: -32001, message: 'Session not found' };
 		}
 
-		// No session header — create new session
+		if (carriesPerRequestProtocol(jsonRpcRequest)) return NO_SESSION;
+		if (jsonRpcRequest.method !== 'initialize') {
+			return {
+				statusCode: 400,
+				code: -32600,
+				message: 'Missing Mcp-Session-Id header: send initialize first to open a session',
+			};
+		}
+		return this._openSession();
+	}
+
+	private _openSession(): AcceptedPostSession | SessionError {
 		if (this._sessionRetention && this._sessions.size >= this._sessionRetention.maxSessions) {
 			return { statusCode: 503, code: -32000, message: 'Session capacity reached' };
 		}
@@ -689,7 +745,7 @@ export class StreamableHttpTransport extends BaseTransport implements ITransport
 			acceptedPostCount: 0,
 		};
 		this._sessions.set(newSessionId, sessionState);
-		this.log('info', `New session created: ${newSessionId}`);
+		this.log('debug', 'Transport session opened', { session: loggableSession(newSessionId) });
 		this._updateSessionMetrics();
 
 		return { id: newSessionId, state: sessionState };
@@ -800,6 +856,7 @@ export class StreamableHttpTransport extends BaseTransport implements ITransport
 	/**
 	 * Stop transport server with graceful shutdown.
 	 *
+	 * A connection without an accepted request is closed at once, also in the middle of a request.
 	 * Accepted work is joined until the timeout. At the timeout the transport's own timer force-closes
 	 * connections and settles: it rejects with `TransportStopTimeoutError` while accepted work is
 	 * still pending and resolves otherwise. A later `stop()` starts a new bounded join.
@@ -819,23 +876,14 @@ export class StreamableHttpTransport extends BaseTransport implements ITransport
 
 		const server = this._server;
 		const needsDeadline = Boolean(server?.listening) || this._acceptedWork.size > 0;
-		const serverClosed = new Promise<void>((resolve, reject) => {
-			if (!server?.listening) {
-				resolve();
-				return;
-			}
-			server.close((error) => {
-				if (error) {
-					reject(error);
-					return;
-				}
-				resolve();
-			});
+		const serverClosed = server?.listening
+			? this._connections.closeServer(server)
+			: Promise.resolve();
+		const workJoined = this._preDispatch.join().then(() => {
+			this._connections.closeConnections();
+			return this._acceptedWork.join();
 		});
-		const joined = Promise.all([
-			serverClosed,
-			this._preDispatch.join().then(() => this._acceptedWork.join()),
-		]).then(() => {
+		const joined = Promise.all([serverClosed, workJoined]).then(() => {
 			this.log('info', 'Streamable HTTP transport stopped');
 		});
 		const stopPromise = needsDeadline

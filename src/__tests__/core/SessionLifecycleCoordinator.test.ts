@@ -1,3 +1,5 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { asSessionId } from '../../contracts/ids.js';
@@ -799,5 +801,405 @@ describe('SessionLifecycleCoordinator eviction_failed recovery', () => {
 			[capacityB, 'eviction_failed'],
 		]);
 		expect(coordinator.sessionsInPhase('eviction_failed')).toEqual([capacityA, capacityB]);
+	});
+});
+
+describe('SessionLifecycleCoordinator record retention', () => {
+	const NAMES = 2000;
+
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+
+	it('holds no record after rejected and finished operations under different names', async () => {
+		// Given
+		const coordinator = new SessionLifecycleCoordinator();
+		const rejection = new Error('validation failed');
+
+		// When
+		for (let index = 0; index < NAMES; index++) {
+			const rejected = asSessionId(`rejected-${index}`);
+			await expect(
+				coordinator.runOperation(rejected, async () => Promise.reject(rejection))
+			).rejects.toBe(rejection);
+			await coordinator.runOperation(asSessionId(`finished-${index}`), async () => undefined);
+			expect(() =>
+				coordinator.runMutation(asSessionId(`mutation-${index}`), () => {
+					throw rejection;
+				})
+			).toThrow(rejection);
+		}
+
+		// Then
+		expect(coordinator.trackedSessionCount).toBe(0);
+		expect(coordinator.phaseFor(asSessionId('rejected-0'))).toBe('open');
+		expect(coordinator.isIdle(asSessionId('rejected-0'))).toBe(true);
+		expect(coordinator.sessionsInPhase('open')).toEqual([]);
+	});
+
+	it('holds no record for exclusives refused by a closed global phase', async () => {
+		// Given
+		const coordinator = new SessionLifecycleCoordinator();
+		await coordinator.shutdown(async () => undefined);
+
+		// When
+		const refused = Array.from({ length: 50 }, (_unused, index) => {
+			const sessionId = asSessionId(`refused-${index}`);
+			return index % 2 === 0
+				? coordinator.withSessionReset(sessionId, async () => undefined)
+				: coordinator.withSessionEviction(sessionId, async () => undefined);
+		});
+
+		// Then
+		for (const result of refused) {
+			await expect(result).rejects.toBeInstanceOf(SessionLifecycleClosedError);
+		}
+		expect(coordinator.trackedSessionCount).toBe(0);
+	});
+
+	it('shares one record between overlapping operations until the last one ends', async () => {
+		// Given
+		const sessionId = asSessionId('overlapping');
+		const coordinator = new SessionLifecycleCoordinator();
+		const firstGate = deferred();
+		const secondGate = deferred();
+		const first = coordinator.runOperation(sessionId, async () => firstGate.promise);
+		const second = coordinator.runOperation(sessionId, async () => secondGate.promise);
+
+		// When
+		expect(coordinator.trackedSessionCount).toBe(1);
+		firstGate.resolve();
+		await first;
+
+		// Then
+		expect(coordinator.trackedSessionCount).toBe(1);
+		expect(coordinator.isIdle(sessionId)).toBe(false);
+		secondGate.resolve();
+		await second;
+		expect(coordinator.trackedSessionCount).toBe(0);
+		expect(coordinator.isIdle(sessionId)).toBe(true);
+	});
+
+	it('wakes a waiting reset exactly once and drops the record when it succeeds', async () => {
+		// Given
+		const sessionId = asSessionId('waiting-reset');
+		const coordinator = new SessionLifecycleCoordinator();
+		const gates = [deferred(), deferred()];
+		const operations = gates.map((gate) =>
+			coordinator.runOperation(sessionId, async () => gate.promise)
+		);
+		const resetBody = vi.fn(async () => undefined);
+		const reset = coordinator.withSessionReset(sessionId, resetBody);
+
+		// When
+		gates[0]?.resolve();
+		await operations[0];
+		await flushMicrotasks();
+		expect(resetBody).not.toHaveBeenCalled();
+		expect(coordinator.phaseFor(sessionId)).toBe('resetting');
+		gates[1]?.resolve();
+		await operations[1];
+		await reset;
+
+		// Then
+		expect(resetBody).toHaveBeenCalledTimes(1);
+		expect(coordinator.trackedSessionCount).toBe(0);
+	});
+
+	it('keeps the records of both failure phases through refused operations', async () => {
+		// Given
+		const resetFailed = asSessionId('kept-reset-failed');
+		const evictionFailed = asSessionId('kept-eviction-failed');
+		const coordinator = new SessionLifecycleCoordinator();
+		const failure = new Error('backend refused');
+		await expect(
+			coordinator.withSessionReset(resetFailed, async () => Promise.reject(failure))
+		).rejects.toBe(failure);
+		await expect(
+			coordinator.withSessionEviction(evictionFailed, async () => Promise.reject(failure))
+		).rejects.toBe(failure);
+
+		// When
+		for (const sessionId of [resetFailed, evictionFailed]) {
+			await expect(
+				coordinator.runOperation(sessionId, async () => undefined)
+			).rejects.toBeInstanceOf(SessionLifecycleClosedError);
+		}
+		await coordinator.runOperation(asSessionId('unrelated'), async () => undefined);
+
+		// Then
+		expect(coordinator.trackedSessionCount).toBe(2);
+		expect(coordinator.sessionsInPhase('reset_failed')).toEqual([resetFailed]);
+		expect(coordinator.sessionsInPhase('eviction_failed')).toEqual([evictionFailed]);
+		await coordinator.withSessionReset(resetFailed, async () => undefined);
+		await coordinator.withSessionEviction(evictionFailed, async () => undefined, {
+			retryFailed: true,
+		});
+		expect(coordinator.trackedSessionCount).toBe(0);
+	});
+
+	it('leaves no record or negative count when an operation outlives an overrun shutdown', async () => {
+		// Given
+		vi.useFakeTimers();
+		const open = asSessionId('outlived-open');
+		const resetting = asSessionId('outlived-reset');
+		const coordinator = new SessionLifecycleCoordinator();
+		const gate = deferred();
+		const operations = [open, resetting].map((sessionId) =>
+			coordinator.runOperation(sessionId, async () => gate.promise)
+		);
+		const reset = coordinator.withSessionReset(resetting, async () => undefined);
+		const resetRefused = expect(reset).rejects.toBeInstanceOf(SessionLifecycleClosedError);
+		const stopped = expect(
+			coordinator.shutdown(async () => undefined, { idleTimeoutMs: 10 })
+		).rejects.toBeInstanceOf(AggregateError);
+		await vi.advanceTimersByTimeAsync(10);
+		await stopped;
+
+		// When
+		gate.resolve();
+		await Promise.all(operations);
+		await resetRefused;
+
+		// Then
+		expect(coordinator.trackedSessionCount).toBe(1);
+		expect(coordinator.phaseFor(resetting)).toBe('reset_failed');
+		expect(coordinator.isIdle(open)).toBe(true);
+		expect(coordinator.hasMaintenance).toBe(false);
+	});
+});
+
+describe('SessionLifecycleCoordinator context expiry', () => {
+	const SESSION = asSessionId('context-session');
+	const OTHER = asSessionId('context-other');
+	const GLOBAL_UPGRADE = 'Cannot upgrade an active lifecycle context to';
+
+	/** Runs work the way a timer or a promise started in the captured context would. */
+	type Inherited = <T>(work: () => T) => T;
+
+	const contexts = [
+		{
+			kind: 'operation',
+			enter: (coordinator: SessionLifecycleCoordinator, body: () => void) =>
+				coordinator.runOperation(SESSION, async () => body()),
+			resetOther: "Cannot upgrade an admitted operation for session 'context-other' to reset",
+		},
+		{
+			kind: 'synchronous mutation',
+			enter: async (coordinator: SessionLifecycleCoordinator, body: () => void) =>
+				coordinator.runMutation(SESSION, body),
+			resetOther: "Cannot upgrade an admitted operation for session 'context-other' to reset",
+		},
+		{
+			kind: 'session exclusive',
+			enter: (coordinator: SessionLifecycleCoordinator, body: () => void) =>
+				coordinator.withSessionReset(SESSION, async () => body()),
+			resetOther: `${GLOBAL_UPGRADE} session reset`,
+		},
+		{
+			kind: 'global exclusive',
+			enter: (coordinator: SessionLifecycleCoordinator, body: () => void) =>
+				coordinator.withGlobalReset(async () => body()),
+			resetOther: "Session 'context-other' lifecycle admission is closed in phase 'resetting'",
+		},
+	] as const;
+
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+
+	it.each(contexts)(
+		'refuses resets and a stop inside a running $kind and accepts them after its end',
+		async ({ enter, resetOther }) => {
+			// Given
+			const coordinator = new SessionLifecycleCoordinator();
+			const refused: Promise<unknown>[] = [];
+			const work = vi.fn(async () => 'done');
+			let inherited: Inherited | undefined;
+			const attempts = (): Promise<unknown>[] => [
+				coordinator.withSessionReset(OTHER, work),
+				coordinator.withGlobalReset(work),
+				coordinator.shutdown(async () => void (await work())),
+			];
+
+			// When
+			await enter(coordinator, () => {
+				inherited = AsyncLocalStorage.snapshot();
+				refused.push(...attempts().map(rejectionOf));
+			});
+
+			// Then: the running context is refused before any callback
+			expect(await Promise.all(refused)).toMatchObject([
+				{ message: resetOther },
+				{ message: `${GLOBAL_UPGRADE} global reset` },
+				{ message: `${GLOBAL_UPGRADE} shutdown` },
+			]);
+			expect(work).not.toHaveBeenCalled();
+
+			// Then: the same code runs once the context has ended
+			await expect(inherited?.(() => coordinator.withSessionReset(SESSION, work))).resolves.toBe(
+				'done'
+			);
+			await expect(inherited?.(() => coordinator.withGlobalReset(work))).resolves.toBe('done');
+			await inherited?.(() => coordinator.shutdown(async () => void (await work())));
+			expect(work).toHaveBeenCalledTimes(3);
+			expect(coordinator.globalPhase).toBe('stopped');
+		}
+	);
+
+	it.each(contexts)('admits a mutation from an ended $kind like any other', async ({ enter }) => {
+		// Given
+		const coordinator = new SessionLifecycleCoordinator();
+		const mutation = vi.fn(() => 'mutated');
+		const inside: string[] = [];
+		let inherited: Inherited | undefined;
+		await enter(coordinator, () => {
+			inherited = AsyncLocalStorage.snapshot();
+			inside.push(coordinator.runMutation(SESSION, () => 'nested'));
+		});
+		const mutateLate = (): string | undefined =>
+			inherited?.(() => coordinator.runMutation(SESSION, mutation));
+
+		// When/Then: refused while another reset or eviction owns the session
+		for (const exclusive of ['withSessionReset', 'withSessionEviction'] as const) {
+			const gate = deferred();
+			const running = coordinator[exclusive](SESSION, async () => gate.promise);
+			expect(mutateLate).toThrow(
+				expect.objectContaining({
+					code: 'SESSION_LIFECYCLE_CLOSED',
+					phase: exclusive === 'withSessionReset' ? 'resetting' : 'evicting',
+				})
+			);
+			gate.resolve();
+			await running;
+		}
+		expect(mutation).not.toHaveBeenCalled();
+
+		// When/Then: admitted and released again while the session is open
+		expect(inside).toEqual(['nested']);
+		expect(mutateLate()).toBe('mutated');
+		expect(coordinator.trackedSessionCount).toBe(0);
+
+		// When/Then: refused after the stop
+		await coordinator.shutdown(async () => undefined);
+		expect(mutateLate).toThrow(SessionLifecycleClosedError);
+		expect(mutation).toHaveBeenCalledOnce();
+	});
+
+	it('does not let an ended reset join a later reset of the same session', async () => {
+		// Given
+		const coordinator = new SessionLifecycleCoordinator();
+		const gate = deferred();
+		const joined = vi.fn(async () => undefined);
+		let inherited: Inherited | undefined;
+		await coordinator.withSessionReset(SESSION, async () => {
+			inherited = AsyncLocalStorage.snapshot();
+		});
+		const later = coordinator.withSessionReset(SESSION, async () => gate.promise);
+
+		// When
+		const refused = inherited?.(() => coordinator.withSessionReset(SESSION, joined));
+
+		// Then
+		await expect(refused).rejects.toMatchObject({ phase: 'resetting' });
+		expect(joined).not.toHaveBeenCalled();
+		gate.resolve();
+		await later;
+	});
+
+	it('lets a timer and a promise of an operation reset and stop only after its end', async () => {
+		// Given
+		const coordinator = new SessionLifecycleCoordinator();
+		const firstAttempt = Promise.withResolvers<unknown>();
+		const ended = deferred();
+		const attempt = (): Promise<unknown> =>
+			rejectionOf(coordinator.withSessionReset(SESSION, async () => undefined));
+		let late: Promise<unknown[]> | undefined;
+
+		// When
+		await coordinator.runOperation(SESSION, async () => {
+			late = ended.promise.then(async () => [
+				await attempt(),
+				await rejectionOf(coordinator.shutdown(async () => undefined)),
+			]);
+			setTimeout(() => firstAttempt.resolve(attempt()), 0);
+			await firstAttempt.promise;
+		});
+		ended.resolve();
+
+		// Then
+		expect(await firstAttempt.promise).toBeInstanceOf(TypeError);
+		expect(await late).toEqual([null, null]);
+		expect(coordinator.globalPhase).toBe('stopped');
+	});
+
+	it('keeps the guard of the enclosing operation after a nested mutation has ended', async () => {
+		// Given
+		const coordinator = new SessionLifecycleCoordinator();
+		const reset = vi.fn(async () => undefined);
+		let inherited: Inherited | undefined;
+		let refused: unknown;
+		let mutated: string | undefined;
+
+		// When
+		await coordinator.runOperation(SESSION, async () => {
+			coordinator.runMutation(OTHER, () => {
+				inherited = AsyncLocalStorage.snapshot();
+			});
+			// Awaiting this reset would wait for the operation that awaits it.
+			refused = await inherited?.(() => rejectionOf(coordinator.withSessionReset(SESSION, reset)));
+			mutated = inherited?.(() => coordinator.runMutation(SESSION, () => 'owned'));
+		});
+
+		// Then
+		expect(refused).toMatchObject({
+			message: "Cannot upgrade an admitted operation for session 'context-session' to reset",
+		});
+		expect(mutated).toBe('owned');
+		expect(reset).not.toHaveBeenCalled();
+		await inherited?.(() => coordinator.withSessionReset(SESSION, reset));
+		expect(reset).toHaveBeenCalledOnce();
+	});
+
+	it('refuses every request from work that an overrun stop gave up on', async () => {
+		// Given
+		useTimersOnly();
+		const coordinator = new SessionLifecycleCoordinator();
+		const gate = deferred();
+		const work = vi.fn(async () => undefined);
+		const mutation = vi.fn();
+		const inherited: Inherited[] = [];
+		const held = coordinator.runOperation(SESSION, async () => {
+			inherited.push(AsyncLocalStorage.snapshot());
+			coordinator.runMutation(OTHER, () => inherited.push(AsyncLocalStorage.snapshot()));
+			await gate.promise;
+		});
+		const stopped = rejectionOf(
+			coordinator.shutdown(async () => undefined, { idleTimeoutMs: 100 })
+		);
+		await vi.advanceTimersByTimeAsync(100);
+		await stopped;
+		const requests = async (run: Inherited): Promise<unknown[]> => {
+			expect(() => run(() => coordinator.runMutation(SESSION, mutation))).toThrow(
+				SessionLifecycleClosedError
+			);
+			return Promise.all([
+				run(() => rejectionOf(coordinator.withSessionReset(SESSION, work))),
+				run(() => rejectionOf(coordinator.withGlobalReset(work))),
+			]);
+		};
+		const closed = [
+			expect.objectContaining({ code: 'SESSION_LIFECYCLE_CLOSED', phase: 'shutdown_failed' }),
+			expect.objectContaining({ code: 'SESSION_LIFECYCLE_CLOSED', phase: 'shutdown_failed' }),
+		];
+
+		// When/Then: while the abandoned operation still runs, and after its end
+		for (const run of inherited) expect(await requests(run)).toEqual(closed);
+		gate.resolve();
+		await held;
+		for (const run of inherited) expect(await requests(run)).toEqual(closed);
+		expect(inherited).toHaveLength(2);
+		expect(work).not.toHaveBeenCalled();
+		expect(mutation).not.toHaveBeenCalled();
 	});
 });

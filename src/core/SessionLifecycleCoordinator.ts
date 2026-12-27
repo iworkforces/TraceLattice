@@ -8,6 +8,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 
 import type { SessionId } from '../contracts/ids.js';
 import { ServerStopTimeoutError } from '../errors.js';
+import { finishContext, runningContext, type ExpiringContext } from './ExpiringContext.js';
 import { SessionLifecycleClosedError } from './SessionErrors.js';
 
 /** Global lifecycle phases owned by the coordinator. */
@@ -60,15 +61,15 @@ type SessionState = {
 	activeOperations: number;
 };
 
-type SessionExclusiveContext = {
-	readonly kind: 'session_exclusive';
-	readonly sessionId: SessionId;
-};
-
-type LifecycleContext =
-	| { readonly kind: 'operation'; readonly sessionId: SessionId }
-	| SessionExclusiveContext
-	| { readonly kind: 'global_exclusive' };
+/**
+ * What the current async chain is running. It ends when that work settles: the guards then see
+ * the work it was started in, or nothing.
+ */
+type LifecycleContext = ExpiringContext<LifecycleContext> &
+	(
+		| { readonly kind: 'operation' | 'session_exclusive'; readonly sessionId: SessionId }
+		| { readonly kind: 'global_exclusive'; readonly sessionId?: undefined }
+	);
 
 type SessionExclusive = {
 	readonly active: 'resetting' | 'evicting';
@@ -124,12 +125,17 @@ export class SessionLifecycleCoordinator {
 		return this._maintenanceOwners > 0;
 	}
 
+	/** @returns How many sessions have a lifecycle record; open idle sessions have none. */
+	public get trackedSessionCount(): number {
+		return this._sessions.size;
+	}
+
 	/** @returns The current phase for a session, defaulting to `open`. */
 	public phaseFor(sessionId: SessionId): SessionLifecyclePhase {
 		return this._sessions.get(sessionId)?.phase ?? 'open';
 	}
 
-	/** @returns Sessions currently in `phase`, in the order the coordinator first tracked them. */
+	/** @returns Sessions currently in `phase`, in the order their records were created. */
 	public sessionsInPhase(phase: SessionLifecyclePhase): SessionId[] {
 		const sessionIds: SessionId[] = [];
 		for (const [sessionId, state] of this._sessions) {
@@ -153,22 +159,22 @@ export class SessionLifecycleCoordinator {
 	public runOperation<T>(sessionId: SessionId, operation: () => Promise<T>): Promise<T> {
 		const admissionError = this._admissionError(sessionId);
 		if (admissionError !== undefined) return Promise.reject(admissionError);
-		this._admit(sessionId);
-		const context: LifecycleContext = { kind: 'operation', sessionId };
+		const state = this._admit(sessionId);
+		const context = this._openContext({ kind: 'operation', sessionId });
 		this._liveContexts.add(context);
 		return this._context.run(context, async () => {
 			try {
 				return await operation();
 			} finally {
-				this._liveContexts.delete(context);
-				this._release(sessionId);
+				this._endContext(context);
+				this._release(sessionId, state);
 			}
 		});
 	}
 
 	/**
-	 * Guards direct synchronous mutation, reusing a valid owning lifecycle context. A context
-	 * abandoned by an overrun shutdown is refused before the mutation runs.
+	 * Guards direct synchronous mutation, reusing an owning lifecycle context that still runs. A
+	 * context abandoned by an overrun shutdown is refused before the mutation runs.
 	 */
 	public runMutation<T>(sessionId: SessionId, mutation: () => T): T {
 		const abandonedError = this._abandonedError(sessionId);
@@ -176,11 +182,13 @@ export class SessionLifecycleCoordinator {
 		if (this._contextOwnsSession(sessionId)) return mutation();
 		const admissionError = this._admissionError(sessionId);
 		if (admissionError !== undefined) throw admissionError;
-		this._admit(sessionId);
+		const state = this._admit(sessionId);
+		const context = this._openContext({ kind: 'operation', sessionId });
 		try {
-			return this._context.run({ kind: 'operation', sessionId }, mutation);
+			return this._context.run(context, mutation);
 		} finally {
-			this._release(sessionId);
+			this._endContext(context);
+			this._release(sessionId, state);
 		}
 	}
 
@@ -210,8 +218,9 @@ export class SessionLifecycleCoordinator {
 	public withGlobalReset<T>(operation: () => Promise<T>): Promise<T> {
 		const abandonedError = this._abandonedError(undefined);
 		if (abandonedError !== undefined) return Promise.reject(abandonedError);
-		const context = this._context.getStore();
-		if (context !== undefined) return Promise.reject(this._globalUpgradeError('global reset'));
+		if (this._runningContext() !== undefined) {
+			return Promise.reject(this._globalUpgradeError('global reset'));
+		}
 		if (this._globalPhase !== 'open' && this._globalPhase !== 'reset_failed') {
 			return Promise.reject(new SessionLifecycleClosedError(undefined, this._globalPhase));
 		}
@@ -231,8 +240,9 @@ export class SessionLifecycleCoordinator {
 	 */
 	public shutdown(operation: ShutdownOperation, options: ShutdownOptions = {}): Promise<void> {
 		if (this._shutdownPromise !== null) return this._shutdownPromise;
-		const context = this._context.getStore();
-		if (context !== undefined) return Promise.reject(this._globalUpgradeError('shutdown'));
+		if (this._runningContext() !== undefined) {
+			return Promise.reject(this._globalUpgradeError('shutdown'));
+		}
 		if (this._globalPhase !== 'open' && this._globalPhase !== 'reset_failed') {
 			return Promise.reject(new SessionLifecycleClosedError(undefined, this._globalPhase));
 		}
@@ -279,7 +289,7 @@ export class SessionLifecycleCoordinator {
 	): Promise<T> {
 		const abandonedError = this._abandonedError(sessionId);
 		if (abandonedError !== undefined) return Promise.reject(abandonedError);
-		const context = this._context.getStore();
+		const context = this._runningContext();
 		if (
 			context?.kind === 'session_exclusive' &&
 			context.sessionId === sessionId &&
@@ -299,27 +309,27 @@ export class SessionLifecycleCoordinator {
 				)
 			);
 		}
-		const state = this._state(sessionId);
-		const retrying = allowFailedRetry && exclusive.retryFrom.some((phase) => phase === state.phase);
+		const phase = this.phaseFor(sessionId);
+		const retrying = allowFailedRetry && exclusive.retryFrom.some((failed) => failed === phase);
 		if (this._globalPhase !== 'open') {
 			return Promise.reject(new SessionLifecycleClosedError(sessionId, this._globalPhase));
 		}
-		if (state.phase !== 'open' && !retrying) {
-			return Promise.reject(new SessionLifecycleClosedError(sessionId, state.phase));
+		if (phase !== 'open' && !retrying) {
+			return Promise.reject(new SessionLifecycleClosedError(sessionId, phase));
 		}
-		state.phase = exclusive.active;
+		this._state(sessionId).phase = exclusive.active;
 		this._maintenanceOwners += 1;
-		const exclusiveContext: SessionExclusiveContext = { kind: 'session_exclusive', sessionId };
+		const exclusiveContext = this._openContext({ kind: 'session_exclusive', sessionId });
 		this._liveContexts.add(exclusiveContext);
-		return this._runSessionExclusive(exclusiveContext, exclusive, operation);
+		return this._runSessionExclusive(sessionId, exclusiveContext, exclusive, operation);
 	}
 
 	private async _runSessionExclusive<T>(
-		context: SessionExclusiveContext,
+		sessionId: SessionId,
+		context: LifecycleContext,
 		exclusive: SessionExclusive,
 		operation: () => Promise<T>
 	): Promise<T> {
-		const { sessionId } = context;
 		try {
 			await this._waitSessionIdle(sessionId);
 			const abandonedError = this._abandonedError(sessionId, context);
@@ -331,7 +341,7 @@ export class SessionLifecycleCoordinator {
 			this._fail(sessionId, exclusive.failed);
 			throw error;
 		} finally {
-			this._liveContexts.delete(context);
+			this._endContext(context);
 			this._maintenanceOwners -= 1;
 			this._notifyGlobalIdle();
 		}
@@ -340,13 +350,22 @@ export class SessionLifecycleCoordinator {
 	private async _runGlobalReset<T>(operation: () => Promise<T>): Promise<T> {
 		try {
 			await this._waitGlobalIdle();
-			const result = await this._context.run({ kind: 'global_exclusive' }, operation);
+			const result = await this._runGlobalExclusive(operation);
 			this._sessions.clear();
 			this._globalPhase = 'open';
 			return result;
 		} catch (error) {
 			this._globalPhase = 'reset_failed';
 			throw error;
+		}
+	}
+
+	private async _runGlobalExclusive<T>(operation: () => Promise<T>): Promise<T> {
+		const context = this._openContext({ kind: 'global_exclusive' });
+		try {
+			return await this._context.run(context, operation);
+		} finally {
+			this._endContext(context);
 		}
 	}
 
@@ -363,7 +382,7 @@ export class SessionLifecycleCoordinator {
 			admissionClosedSettled: wait.admissionClosedSettled,
 		};
 		try {
-			await this._context.run({ kind: 'global_exclusive' }, () => operation(idle));
+			await this._runGlobalExclusive(() => operation(idle));
 		} catch (error) {
 			this._globalPhase = 'shutdown_failed';
 			if (wait.overrun === null) throw error;
@@ -457,25 +476,33 @@ export class SessionLifecycleCoordinator {
 		return phase === 'open' ? undefined : new SessionLifecycleClosedError(sessionId, phase);
 	}
 
-	private _admit(sessionId: SessionId): void {
-		this._state(sessionId).activeOperations += 1;
+	/** @returns The record the matching {@link _release} must be given. */
+	private _admit(sessionId: SessionId): SessionState {
+		const state = this._state(sessionId);
+		state.activeOperations += 1;
 		this._activeOperations += 1;
+		return state;
 	}
 
-	private _release(sessionId: SessionId): void {
-		const state = this._state(sessionId);
+	/**
+	 * Ends one admitted operation on the record it was admitted to. The last release wakes the
+	 * session's waiters, or drops the record when the session is open: a missing record means
+	 * open and idle. A record that a reset or an eviction already replaced is left alone.
+	 */
+	private _release(sessionId: SessionId, state: SessionState): void {
 		state.activeOperations -= 1;
 		this._activeOperations -= 1;
-		if (state.activeOperations === 0) {
+		if (state.activeOperations === 0 && this._sessions.get(sessionId) === state) {
 			const waiters = this._sessionIdleWaiters.get(sessionId);
 			this._sessionIdleWaiters.delete(sessionId);
+			if (waiters === undefined && state.phase === 'open') this._sessions.delete(sessionId);
 			for (const resolve of waiters ?? []) resolve();
 		}
 		this._notifyGlobalIdle();
 	}
 
 	private _waitSessionIdle(sessionId: SessionId): Promise<void> {
-		if (this._state(sessionId).activeOperations === 0) return Promise.resolve();
+		if ((this._sessions.get(sessionId)?.activeOperations ?? 0) === 0) return Promise.resolve();
 		const result = Promise.withResolvers<void>();
 		const waiters = this._sessionIdleWaiters.get(sessionId) ?? new Set<() => void>();
 		waiters.add(result.resolve);
@@ -501,18 +528,45 @@ export class SessionLifecycleCoordinator {
 		this._globalIdleWaiters.clear();
 	}
 
-	/** @returns The closed error for a context abandoned by an overrun shutdown, else undefined. */
+	/** Opens a context inside the one that runs now. {@link _endContext} must follow. */
+	private _openContext(
+		identity:
+			| { kind: 'operation' | 'session_exclusive'; sessionId: SessionId }
+			| { kind: 'global_exclusive' }
+	): LifecycleContext {
+		return { ...identity, outer: this._runningContext(), finished: false };
+	}
+
+	private _endContext(context: LifecycleContext): void {
+		this._liveContexts.delete(context);
+		finishContext(context);
+	}
+
+	/** @returns What the current async chain is running, or undefined once all of it has ended. */
+	private _runningContext(): LifecycleContext | undefined {
+		return runningContext(this._context.getStore());
+	}
+
+	/**
+	 * Finished contexts count here: work that a shutdown gave up on stays refused after its end.
+	 *
+	 * @returns The closed error for a context abandoned by an overrun shutdown, else undefined.
+	 */
 	private _abandonedError(
 		sessionId: SessionId | undefined,
 		context: LifecycleContext | undefined = this._context.getStore()
 	): SessionLifecycleClosedError | undefined {
-		if (context === undefined || !this._abandonedContexts.has(context)) return undefined;
 		if (this._globalPhase === 'open') return undefined;
-		return new SessionLifecycleClosedError(sessionId, this._globalPhase);
+		for (let current = context; current !== undefined; current = current.outer) {
+			if (this._abandonedContexts.has(current)) {
+				return new SessionLifecycleClosedError(sessionId, this._globalPhase);
+			}
+		}
+		return undefined;
 	}
 
 	private _contextOwnsSession(sessionId: SessionId): boolean {
-		const context = this._context.getStore();
+		const context = this._runningContext();
 		return context?.kind === 'global_exclusive' || context?.sessionId === sessionId;
 	}
 

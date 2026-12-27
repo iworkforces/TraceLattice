@@ -59,6 +59,12 @@ async function runCommand(command, args, options) {
 	return stdout;
 }
 
+/** npm 11 prints an array of results, npm 12 an object keyed by package name. */
+function packResults(parsed) {
+	if (Array.isArray(parsed)) return parsed;
+	return isRecord(parsed) ? Object.values(parsed) : [];
+}
+
 function parsePackResult(stdout, packRoot, stage) {
 	let parsed;
 	try {
@@ -70,10 +76,11 @@ function parsePackResult(stdout, packRoot, stage) {
 			stage
 		);
 	}
-	if (!Array.isArray(parsed) || parsed.length !== 1 || !isRecord(parsed[0])) {
+	const results = packResults(parsed);
+	if (results.length !== 1 || !isRecord(results[0])) {
 		fail('PACK_RESULT_INVALID', 'npm pack must return exactly one result', stage);
 	}
-	const result = parsed[0];
+	const result = results[0];
 	if (typeof result.filename !== 'string' || typeof result.name !== 'string') {
 		fail('PACK_RESULT_INVALID', 'npm pack result is missing filename or name', stage);
 	}

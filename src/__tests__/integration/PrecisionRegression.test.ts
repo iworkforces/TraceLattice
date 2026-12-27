@@ -3,13 +3,14 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as v from 'valibot';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import type { FeatureFlags } from '../../contracts/features.js';
 import { asBranchId, asSessionId, asThoughtId } from '../../contracts/ids.js';
 import { resolveVerificationLinks } from '../../core/evaluator/VerificationLinks.js';
 import { createServer } from '../../lib.js';
 import { ServerConfig } from '../../ServerConfig.js';
+import { hideHostSettings } from '../helpers/factories.js';
 
 const STRATEGY_SCHEMA = v.variant('action', [
 	v.object({ action: v.literal('continue'), nextHint: v.optional(v.string()) }),
@@ -128,6 +129,8 @@ async function closeServer(server: Server): Promise<void> {
 	await server.dispose();
 	servers.delete(server);
 }
+
+beforeEach(() => hideHostSettings());
 
 afterEach(async () => {
 	for (const server of servers) await server.dispose();

@@ -1,5 +1,5 @@
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { getErrorMessage } from '../errors.js';
 import type { Logger } from '../logger/StructuredLogger.js';
 import type { ToolRegistry } from '../registry/ToolRegistry.js';
@@ -42,7 +42,7 @@ export class ToolWatcher {
 	}
 
 	private _handleEvent(path: string): Promise<void> {
-		if (!path.endsWith('.tool.md')) return Promise.resolve();
+		if (!this._toolRegistry.readsFile(basename(path))) return Promise.resolve();
 		return this._scheduleRefresh(path);
 	}
 

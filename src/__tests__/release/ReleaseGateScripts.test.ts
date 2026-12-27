@@ -10,6 +10,7 @@ const packageManifestSchema = v.object({
 	bin: v.object({ tracelattice: v.string() }),
 	dependencies: v.optional(v.record(v.string(), v.string())),
 	devDependencies: v.record(v.string(), v.string()),
+	allowScripts: v.record(v.string(), v.boolean()),
 	scripts: v.looseObject({
 		'test:native': v.string(),
 		'verify:library': v.string(),
@@ -23,7 +24,7 @@ const expectedReleaseScripts = {
 	'test:native':
 		'vitest run --config vitest.config.ts src/__tests__/integration/NativeSqliteConformance.test.ts',
 	'verify:library': 'npm run type-check && npm run lint && npm run build && npm run test:coverage',
-	'verify:native': 'npm ls better-sqlite3@13.1.1 --depth=0 && npm run test:native',
+	'verify:native': 'npm ls better-sqlite3 --depth=0 && npm run test:native',
 	'verify:packed': 'node scripts/verify-packed-cli.mjs',
 	'verify:release': 'npm run verify:library && npm run verify:native && npm run verify:packed',
 	prepublishOnly: 'npm run verify:release',
@@ -100,8 +101,8 @@ describe('release gate package scripts', () => {
 		expect(
 			composedScripts.every((script) => !script.includes(' || ') && !script.includes(';'))
 		).toBe(true);
-		expect(packageManifest.scripts['verify:native']).toContain(
-			'npm ls better-sqlite3@13.1.1 --depth=0'
+		expect(packageManifest.scripts['verify:native']).toMatch(
+			/^npm ls better-sqlite3 --depth=0 && /
 		);
 		expect(packageManifest.scripts['test:native']).not.toContain('||');
 	});
@@ -113,7 +114,7 @@ describe('release gate package scripts', () => {
 		const alternateHooks = alternatePublishHooks.map((hook) => packageManifest.scripts[hook]);
 		// Then
 		expect(packageManifest.dependencies?.['better-sqlite3']).toBeUndefined();
-		expect(packageManifest.devDependencies['better-sqlite3']).toBe('13.1.1');
+		expect(packageManifest.devDependencies['better-sqlite3']).toMatch(/^\d+\.\d+\.\d+$/);
 		expect(alternateHooks).toEqual([
 			undefined,
 			undefined,
@@ -122,6 +123,21 @@ describe('release gate package scripts', () => {
 			undefined,
 			undefined,
 		]);
+	});
+
+	it('names the SQLite driver version only in the dev dependency', async () => {
+		// Given
+		const packageManifest = await readPackageManifest();
+		const driverVersion = packageManifest.devDependencies['better-sqlite3'];
+		// When
+		const otherMentions = [
+			...Object.values(packageManifest.scripts),
+			...Object.keys(packageManifest.allowScripts),
+		].filter((entry) => typeof entry === 'string' && /better-sqlite3@/.test(entry));
+		// Then
+		expect(driverVersion).toBeDefined();
+		expect(otherMentions).toEqual([]);
+		expect(packageManifest.allowScripts['better-sqlite3']).toBe(true);
 	});
 
 	it('runs installed library consumers after inspection and before CLI runtime checks', async () => {

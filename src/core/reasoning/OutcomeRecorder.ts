@@ -19,6 +19,11 @@ export interface OutcomeRecorderConfig {
 	enabled: boolean;
 }
 
+interface SessionOutcomes {
+	readonly byThought: Map<ThoughtId, VerificationOutcome>;
+	version: number;
+}
+
 /**
  * Records verification outcomes for confidence calibration.
  *
@@ -39,7 +44,8 @@ export interface OutcomeRecorderConfig {
  * ```
  */
 export class OutcomeRecorder implements IOutcomeRecorder {
-	private readonly _outcomes: Map<SessionId, Map<ThoughtId, VerificationOutcome>> = new Map();
+	private readonly _outcomes = new Map<SessionId, SessionOutcomes>();
+	private _lastVersion = 0;
 	private readonly _enabled: boolean;
 
 	/**
@@ -67,7 +73,7 @@ export class OutcomeRecorder implements IOutcomeRecorder {
 	 */
 	assertCanRecord(sessionId: SessionId, thoughtId: ThoughtId): void {
 		if (!this._enabled) return;
-		if (this._outcomes.get(sessionId)?.has(thoughtId)) {
+		if (this._outcomes.get(sessionId)?.byThought.has(thoughtId)) {
 			throw new ValidationError(
 				'verification_result',
 				'The verification target already has a recorded result'
@@ -91,9 +97,10 @@ export class OutcomeRecorder implements IOutcomeRecorder {
 			recordedAt: Date.now(),
 		};
 
-		const sessionOutcomes = this._outcomes.get(outcome.sessionId) ?? new Map();
-		sessionOutcomes.set(outcome.thoughtId, full);
-		this._outcomes.set(outcome.sessionId, sessionOutcomes);
+		const session = this._outcomes.get(outcome.sessionId) ?? { byThought: new Map(), version: 0 };
+		session.byThought.set(outcome.thoughtId, full);
+		session.version = ++this._lastVersion;
+		this._outcomes.set(outcome.sessionId, session);
 	}
 
 	/**
@@ -104,7 +111,19 @@ export class OutcomeRecorder implements IOutcomeRecorder {
 	 */
 	getOutcomes(sessionId: SessionId): VerificationOutcome[] {
 		if (!this._enabled) return [];
-		return [...(this._outcomes.get(sessionId)?.values() ?? [])].map((outcome) => ({ ...outcome }));
+		return [...(this._outcomes.get(sessionId)?.byThought.values() ?? [])].map((outcome) => ({
+			...outcome,
+		}));
+	}
+
+	/**
+	 * Version of a session's outcomes: 0 without any, and otherwise a number that no other
+	 * state of this or another session has had.
+	 *
+	 * @param sessionId - The session id to query
+	 */
+	outcomesVersion(sessionId: SessionId): number {
+		return this._outcomes.get(sessionId)?.version ?? 0;
 	}
 
 	/**
@@ -115,8 +134,8 @@ export class OutcomeRecorder implements IOutcomeRecorder {
 	getAllOutcomes(): VerificationOutcome[] {
 		if (!this._enabled) return [];
 		const all: VerificationOutcome[] = [];
-		for (const outcomes of this._outcomes.values()) {
-			for (const outcome of outcomes.values()) all.push({ ...outcome });
+		for (const { byThought } of this._outcomes.values()) {
+			for (const outcome of byThought.values()) all.push({ ...outcome });
 		}
 		return all;
 	}

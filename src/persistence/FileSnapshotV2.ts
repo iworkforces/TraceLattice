@@ -15,7 +15,7 @@ import {
 	compareCodePoint,
 	compareCreatedThenId,
 	parsePersistenceBranchId,
-} from './PersistenceScope.js';
+} from '../core/PersistenceScope.js';
 import { validateFileSnapshotV2 } from './FileSnapshotValidation.js';
 
 const SessionIdStringSchema = v.pipe(v.string(), v.regex(/^[A-Za-z0-9_-]{1,100}$/));
@@ -23,6 +23,7 @@ const BranchIdStringSchema = v.pipe(v.string(), v.regex(/^[A-Za-z0-9_-]{1,50}$/)
 const PersistedThoughtV2Schema = v.object({
 	...SequentialThinkingSchema.entries,
 	retracted: v.optional(v.boolean()),
+	backtrack_target_id: v.optional(v.pipe(v.string(), v.nonEmpty())),
 });
 const ThoughtSessionV2Schema = v.strictObject({
 	sessionId: SessionIdStringSchema,
@@ -95,8 +96,8 @@ export function parseFileSnapshotV2(content: string, sourcePath: string): FileSn
 	}
 }
 
-export function serializeFileSnapshotV2(snapshot: FileSnapshotV2, sourcePath: string): string {
-	const canonical: FileSnapshotV2 = {
+function canonicalize(snapshot: FileSnapshotV2): FileSnapshotV2 {
+	return {
 		version: 2,
 		thoughts: [...snapshot.thoughts].sort((left, right) =>
 			compareCodePoint(left.sessionId, right.sessionId)
@@ -116,8 +117,56 @@ export function serializeFileSnapshotV2(snapshot: FileSnapshotV2, sourcePath: st
 				summaries: [...record.summaries].sort(compareCreatedThenId),
 			})),
 	};
+}
+
+export function serializeFileSnapshotV2(snapshot: FileSnapshotV2, sourcePath: string): string {
+	const canonical = canonicalize(snapshot);
 	validateFileSnapshotV2(canonical, sourcePath);
 	return `${JSON.stringify(canonical, null, 2)}\n`;
+}
+
+/**
+ * What {@link parseFileSnapshotV2} returns for the file that {@link serializeFileSnapshotV2} writes
+ * for `snapshot`. Only values that are not in `previous`, which must come from a parse itself, go
+ * through JSON and the parser. The others are shared with `previous`.
+ *
+ * @returns `undefined` when the file would not parse. Reading it then gives the error.
+ */
+export function reparseFileSnapshotV2(
+	snapshot: FileSnapshotV2,
+	previous: FileSnapshotV2,
+	sourcePath: string
+): FileSnapshotV2 | undefined {
+	const parsed = new Set<object>([
+		...previous.thoughts.flatMap((record) => record.thoughts),
+		...previous.branches.flatMap((record) => record.thoughts),
+		...previous.edges.flatMap((record) => record.edges),
+		...previous.summaries.flatMap((record) => record.summaries),
+	]);
+	const reparse = <T extends object>(values: readonly T[], parse: (raw: unknown) => T): T[] =>
+		values.map((value) => (parsed.has(value) ? value : parse(JSON.parse(JSON.stringify(value)))));
+	const parseThought = (raw: unknown) => parseThoughtData(raw, sourcePath);
+	const { thoughts, branches, edges, summaries } = canonicalize(snapshot);
+	try {
+		return {
+			version: 2,
+			thoughts: thoughts.map((record) => ({
+				...record,
+				thoughts: reparse(record.thoughts, parseThought),
+			})),
+			branches: branches.map((record) => ({
+				...record,
+				thoughts: reparse(record.thoughts, parseThought),
+			})),
+			edges: edges.map((record) => ({ ...record, edges: reparse(record.edges, parseEdge) })),
+			summaries: summaries.map((record) => ({
+				...record,
+				summaries: reparse(record.summaries, (raw) => parseSummary(raw, sourcePath)),
+			})),
+		};
+	} catch {
+		return undefined;
+	}
 }
 
 export function sessionsInSnapshot(snapshot: FileSnapshotV2): SessionId[] {

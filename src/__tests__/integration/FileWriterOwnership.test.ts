@@ -13,18 +13,31 @@ import {
 import { hostname, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { spawn } from 'node:child_process';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { asSessionId } from '../../contracts/ids.js';
+import { PersistenceBuffer } from '../../core/PersistenceBuffer.js';
+import {
+	PersistenceDrainError,
+	PersistenceWriteTimeoutError,
+} from '../../core/PersistenceBufferErrors.js';
 import {
 	PersistenceClosedError,
 	PersistenceCorruptionError,
 	PersistencePublicationError,
 } from '../../errors.js';
+import { NullLogger } from '../../logger/NullLogger.js';
 import { FilePersistence } from '../../persistence/FilePersistence.js';
 import { parseFileSnapshotV2 } from '../../persistence/FileSnapshotV2.js';
-import { FILE_WRITER_MARKER_NAME, nodeFileWriterOperations } from '../../persistence/FileWriter.js';
+import {
+	FILE_WRITER_LOCK_NAME,
+	FILE_WRITER_MARKER_NAME,
+	nodeFileWriterOperations,
+} from '../../persistence/FileWriter.js';
 import { assertNever } from '../../utils.js';
-import { createTestThought as createBaseTestThought } from '../helpers/factories.js';
+import {
+	createTestDirectory,
+	createTestThought as createBaseTestThought,
+} from '../helpers/factories.js';
 
 let persistentThoughtSequence = 0;
 function createTestThought(overrides: Parameters<typeof createBaseTestThought>[0] = {}) {
@@ -34,6 +47,26 @@ function createTestThought(overrides: Parameters<typeof createBaseTestThought>[0
 
 const TEST_SESSION_ID = asSessionId('test-session');
 
+const WRITE_TIMEOUT_MS = 1000;
+
+/** The write-behind buffer of the server, on a File backend and with one attempt per write. */
+function createFileBuffer(persistence: FilePersistence): PersistenceBuffer {
+	return new PersistenceBuffer({
+		persistence,
+		bufferSize: 100,
+		flushInterval: 60_000,
+		maxRetries: 0,
+		writeTimeout: WRITE_TIMEOUT_MS,
+	});
+}
+
+function drainCause(error: unknown): unknown {
+	return error instanceof PersistenceDrainError ? error.failures[0]?.cause : undefined;
+}
+
+async function storedIds(backend: FilePersistence): Promise<unknown[]> {
+	return (await backend.loadHistoryForSession(TEST_SESSION_ID)).map((thought) => thought.id);
+}
 const CHILD_DIRECTORY = process.env['TRACELATTICE_FILE_WRITER_CHILD_DIR'];
 const CHILD_READY = 'TRACELATTICE_FILE_WRITER_READY';
 
@@ -402,6 +435,114 @@ if (CHILD_DIRECTORY) {
 			}
 		});
 
+		it('keeps the previous bytes when the temporary file cannot be synced, and accepts the same write again', async () => {
+			// Given
+			const dataDir = createTestDirectory('tracelattice-sync-failure-');
+			const snapshotPath = join(dataDir, 'snapshot.json');
+			let failing = false;
+			const backend = new FilePersistence({
+				dataDir,
+				writerOperations: {
+					...nodeFileWriterOperations,
+					syncFile: async (path) => {
+						if (failing) throw Object.assign(new Error('injected'), { code: 'EIO' });
+						await nodeFileWriterOperations.syncFile(path);
+					},
+				},
+			});
+			await backend.saveThoughtForSession(TEST_SESSION_ID, createTestThought({ id: 'stable' }));
+			const previousBytes = await readFile(snapshotPath, 'utf-8');
+			const buffer = createFileBuffer(backend);
+			buffer.bufferThought(TEST_SESSION_ID, createTestThought({ id: 'retried' }));
+
+			// When
+			failing = true;
+			const failure = await buffer.drain().catch((error: unknown) => error);
+
+			// Then
+			expect(drainCause(failure)).toBeInstanceOf(PersistencePublicationError);
+			expect(drainCause(failure)).toMatchObject({ cause: { code: 'EIO' } });
+			expect(await readFile(snapshotPath, 'utf-8')).toBe(previousBytes);
+			expect((await readdir(dataDir)).sort()).toEqual([FILE_WRITER_LOCK_NAME, 'snapshot.json']);
+
+			failing = false;
+			await buffer.drain();
+			expect(await storedIds(backend)).toEqual(['stable', 'retried']);
+			await backend.close();
+		});
+
+		it('saves once and reports once when the directory cannot be synced', async () => {
+			// Given
+			const dataDir = createTestDirectory('tracelattice-directory-sync-');
+			const logger = new NullLogger();
+			const warn = vi.spyOn(logger, 'warn');
+			const syncDirectory = vi.fn(async () => {
+				throw Object.assign(new Error('injected'), { code: 'EINVAL' });
+			});
+			const backend = new FilePersistence({
+				dataDir,
+				logger,
+				writerOperations: { ...nodeFileWriterOperations, syncDirectory },
+			});
+			const save = vi.spyOn(backend, 'saveThoughtForSession');
+			const buffer = createFileBuffer(backend);
+
+			// When
+			for (const id of ['first', 'second']) {
+				buffer.bufferThought(TEST_SESSION_ID, createTestThought({ id }));
+				await buffer.drain();
+			}
+
+			// Then
+			expect(syncDirectory).toHaveBeenCalledTimes(2);
+			expect(save).toHaveBeenCalledTimes(2);
+			expect(await storedIds(backend)).toEqual(['first', 'second']);
+			expect(warn.mock.calls).toEqual([
+				[expect.any(String), { directory: await realpath(dataDir), error: 'injected' }],
+			]);
+			await backend.close();
+			expect(await readdir(dataDir)).toEqual(['snapshot.json']);
+		});
+
+		it.each(['syncFile', 'syncDirectory'] as const)(
+			'holds the next write until %s ends and counts it toward the write deadline',
+			async (held) => {
+				// Given
+				vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+				onTestFinished(() => void vi.useRealTimers());
+				const syncStarted = Promise.withResolvers<void>();
+				const resumeSync = Promise.withResolvers<void>();
+				const holdSync = vi.fn(async (path: string) => {
+					syncStarted.resolve();
+					await resumeSync.promise;
+					await nodeFileWriterOperations[held](path);
+				});
+				const backend = await FilePersistence.create({
+					dataDir: createTestDirectory('tracelattice-sync-deadline-'),
+					writerOperations: { ...nodeFileWriterOperations, [held]: holdSync },
+				});
+				const save = vi.spyOn(backend, 'saveThoughtForSession');
+				const buffer = createFileBuffer(backend);
+				buffer.bufferThought(TEST_SESSION_ID, createTestThought({ id: 'late' }));
+
+				// When
+				const drained = buffer.drain().catch((error: unknown) => error);
+				await syncStarted.promise;
+				const next = backend.saveEdges(TEST_SESSION_ID, []);
+				await vi.advanceTimersByTimeAsync(WRITE_TIMEOUT_MS);
+
+				// Then
+				expect(drainCause(await drained)).toBeInstanceOf(PersistenceWriteTimeoutError);
+				expect(holdSync).toHaveBeenCalledOnce();
+				resumeSync.resolve();
+				await next;
+				expect(holdSync).toHaveBeenCalledTimes(2);
+				await buffer.drain();
+				expect(save).toHaveBeenCalledOnce();
+				expect(await storedIds(backend)).toEqual(['late']);
+				await backend.close();
+			}
+		);
 		it('reports corrupt input without changing its bytes', async () => {
 			// Given
 			const dataDir = await mkdtemp(join(tmpdir(), 'tracelattice-corrupt-input-'));

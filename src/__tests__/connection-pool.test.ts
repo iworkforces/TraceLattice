@@ -1,10 +1,13 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { readFile } from 'node:fs/promises';
+import { inspect } from 'node:util';
 import ts from 'typescript';
 import { ConnectionPool, Session, createConnectionPool } from '../pool/ConnectionPool.js';
+import { PersistenceDrainError } from '../core/PersistenceBufferErrors.js';
 import type { ThoughtData } from '../core/thought.js';
 import { asSessionId } from '../contracts/ids.js';
 import { NullLogger } from '../logger/NullLogger.js';
+import type { Logger } from '../logger/StructuredLogger.js';
 import { SessionNotActiveError, SessionNotFoundError } from '../pool/PoolErrors.js';
 import type { SessionRunResult } from '../pool/IConnectionPool.js';
 
@@ -1076,5 +1079,90 @@ describe('ConnectionPool cleanup', () => {
 		expect(customIntervalPool).toBeInstanceOf(ConnectionPool);
 
 		customIntervalPool.dispose();
+	});
+});
+
+describe('log of a timed-out session that fails to close', () => {
+	const TEXT = 'thought text that must not be logged';
+	/** What `stop()` rejects with when a write failed: the causes hold the refused thought. */
+	const failure = new PersistenceDrainError([
+		{
+			kind: 'thought',
+			sessionId: asSessionId('refused'),
+			token: 'persistence-work-1',
+			attempts: 3,
+			cause: Object.assign(new Error('row is corrupt', { cause: new SyntaxError(TEXT) }), {
+				input: { thought: TEXT },
+			}),
+		},
+	]);
+	const server = () => ({
+		processThought: async () => ({ content: [] }),
+		stop: vi.fn().mockRejectedValueOnce(failure).mockResolvedValue(undefined),
+	});
+	const pools: ConnectionPool[] = [];
+
+	beforeEach(() => {
+		vi.useFakeTimers();
+	});
+
+	afterEach(async () => {
+		for (const pool of pools.splice(0)) await pool.dispose();
+		vi.useRealTimers();
+	});
+
+	it.each([
+		{
+			name: 'the timer of a session without a pool',
+			start: async (logger: Logger) => {
+				void new Session(asSessionId('alone'), server(), 100, logger);
+			},
+			clockJump: 101,
+		},
+		{
+			name: 'the timer of a pooled session',
+			start: async (logger: Logger) => {
+				const pool = new ConnectionPool({
+					sessionTimeout: 100,
+					autoCleanup: false,
+					logger,
+					serverFactory: async () => server(),
+				});
+				pools.push(pool);
+				await pool.createSession();
+			},
+			clockJump: 101,
+		},
+		{
+			name: 'the sweep of the pool',
+			start: async (logger: Logger) => {
+				const pool = new ConnectionPool({
+					sessionTimeout: 100,
+					cleanupInterval: 150,
+					logger,
+					serverFactory: async () => server(),
+				});
+				pools.push(pool);
+				await pool.createSession();
+			},
+			clockJump: 0,
+		},
+	])('names the cause for $name without the text it carries', async ({ start, clockJump }) => {
+		// Given
+		const logger = new NullLogger();
+		const error = vi.spyOn(logger, 'error');
+		await start(logger);
+
+		// When: a session counts as timed out only when the clock is past its timeout.
+		vi.setSystemTime(Date.now() + clockJump);
+		await vi.advanceTimersByTimeAsync(150);
+
+		// Then
+		expect(error).toHaveBeenCalledOnce();
+		const line = inspect(error.mock.calls[0], { depth: null, showHidden: true });
+		expect(line).toMatch(/Error closing timed out session/);
+		expect(line).toContain('row is corrupt');
+		expect(line).toContain('PERSISTENCE_DRAIN');
+		expect(line).not.toContain(TEXT);
 	});
 });

@@ -1,7 +1,10 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { InMemorySuspensionStore } from '../../../core/tools/InMemorySuspensionStore.js';
 import { asSessionId, asThoughtId } from '../../../contracts/ids.js';
-import type { SuspensionRecord } from '../../../contracts/suspension.js';
+import {
+	MAX_PENDING_TOOL_CALLS_PER_SESSION,
+	type SuspensionRecord,
+} from '../../../contracts/suspension.js';
 import { SuspensionExpiredError, SuspensionNotFoundError } from '../../../errors.js';
 
 describe('InMemorySuspensionStore', () => {
@@ -201,6 +204,31 @@ describe('InMemorySuspensionStore', () => {
 		}).not.toThrow();
 	});
 
+	it.each([2_147_483_648, Number.POSITIVE_INFINITY, Number.NaN])(
+		'refuses a sweep interval of %s, which a timer would turn into 1 ms',
+		(sweepIntervalMs) => {
+			expect(() => new InMemorySuspensionStore({ sweepIntervalMs })).toThrow(RangeError);
+			expect(() => new InMemorySuspensionStore({ sweepIntervalMs })).toThrow('2147483647');
+		}
+	);
+
+	it('sweeps with one timer at the largest interval', () => {
+		vi.useFakeTimers();
+		const interval = 2_147_483_647;
+		store = new InMemorySuspensionStore({ ttlMs: 1_000, sweepIntervalMs: interval });
+		const sweep = vi.spyOn(store, 'expireOlderThan');
+
+		store.start();
+		store.start();
+		expect(vi.getTimerCount()).toBe(1);
+		vi.advanceTimersByTime(interval - 1);
+		expect(sweep).not.toHaveBeenCalled();
+		vi.advanceTimersByTime(1);
+		expect(sweep).toHaveBeenCalledTimes(1);
+		vi.advanceTimersByTime(interval);
+		expect(sweep).toHaveBeenCalledTimes(2);
+	});
+
 	it('compareAndAdmit rejects a wrong canonical session without consuming the token', async () => {
 		const record = suspend({
 			sessionId: asSessionId('session-a'),
@@ -375,5 +403,71 @@ describe('InMemorySuspensionStore', () => {
 		]);
 		expect(admit).not.toHaveBeenCalled();
 		expect(store.size()).toBe(0);
+	});
+
+	describe('pending call limit', () => {
+		const SESSION = asSessionId('session-a');
+		const fill = (count: number, ttlMs?: number): SuspensionRecord[] =>
+			Array.from({ length: count }, (_, index) =>
+				suspend({
+					sessionId: SESSION,
+					toolCallThoughtNumber: index + 1,
+					toolName: 'search',
+					toolArguments: {},
+					ttlMs,
+					expiresAt: 0,
+				})
+			);
+		const refused = expect.objectContaining({ code: 'SUSPENSION_LIMIT_REACHED' });
+
+		it('refuses a call above the limit and keeps every token handed out before', () => {
+			// Given
+			const records = fill(MAX_PENDING_TOOL_CALLS_PER_SESSION);
+
+			// When / Then
+			expect(() => store.assertCanSuspend(SESSION)).toThrowError(refused);
+			expect(() => fill(1)).toThrowError(refused);
+			expect(records.map((record) => store.peek(record.token))).toEqual(records);
+			expect(records.map((record) => store.resume(record.token))).toEqual(records);
+		});
+
+		it('drops the expired calls of the session, without a sweep, before it applies the limit', () => {
+			// Given
+			vi.useFakeTimers({ now: 0 });
+			const pending = fill(MAX_PENDING_TOOL_CALLS_PER_SESSION - 2, 1_000);
+			const [first, second] = fill(2, 100);
+			vi.setSystemTime(99);
+			expect(() => store.assertCanSuspend(SESSION)).toThrowError(refused);
+
+			// When
+			vi.setSystemTime(100);
+			store.assertCanSuspend(SESSION);
+
+			// Then
+			expect([first, second].map((record) => store.peek(record!.token))).toEqual([null, null]);
+			expect(pending.every((record) => store.peek(record.token) === record)).toBe(true);
+			fill(2, 1_000);
+			expect(() => store.assertCanSuspend(SESSION)).toThrowError(refused);
+		});
+
+		it('frees one place per resumed call and every place with the session', async () => {
+			// Given
+			const [first, second] = fill(MAX_PENDING_TOOL_CALLS_PER_SESSION);
+
+			// When / Then
+			store.resume(first!.token);
+			expect(fill(1)).toHaveLength(1);
+			expect(() => store.assertCanSuspend(SESSION)).toThrowError(refused);
+			await store.compareAndAdmit(second!.token, SESSION, () => undefined);
+			expect(fill(1)).toHaveLength(1);
+			expect(() => store.assertCanSuspend(SESSION)).toThrowError(refused);
+			store.clearSession(SESSION);
+			expect(fill(MAX_PENDING_TOOL_CALLS_PER_SESSION)).toHaveLength(64);
+		});
+
+		it('does not let a full session limit another one', () => {
+			fill(MAX_PENDING_TOOL_CALLS_PER_SESSION);
+			expect(() => store.assertCanSuspend(asSessionId('session-b'))).not.toThrow();
+		});
 	});
 });

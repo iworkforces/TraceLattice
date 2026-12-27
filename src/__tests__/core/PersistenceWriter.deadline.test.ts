@@ -59,11 +59,11 @@ async function timeOut(harness: WriterHarness): Promise<PersistenceWriteTimeoutE
 	harness.persistence.holdWrites = true;
 	const write = harness.writer.write(harness.work);
 	await vi.advanceTimersByTimeAsync(TIMEOUT_MS);
-	const result = await write;
-	if (result === true || !(result.cause instanceof PersistenceWriteTimeoutError)) {
+	const cause = (await write).failure?.cause;
+	if (!(cause instanceof PersistenceWriteTimeoutError)) {
 		throw new Error('expected a timed-out write');
 	}
-	return result.cause;
+	return cause;
 }
 
 function observeOnce(error: PersistenceWriteTimeoutError): PersistenceCallOutcome[] {
@@ -94,17 +94,17 @@ describe('PersistenceWriter write deadline', () => {
 		await vi.advanceTimersByTimeAsync(TIMEOUT_MS - 1);
 		const settledBeforeDeadline = write.isSettled();
 		await vi.advanceTimersByTimeAsync(1);
-		const result = await write.result;
+		const { failure } = await write.result;
 
 		// Then
 		expect(settledBeforeDeadline).toBe(false);
-		expect(result).toMatchObject({
+		expect(failure).toMatchObject({
 			kind: 'thought',
 			token: harness.work.token,
 			sessionId: SESSION_ID,
 			attempts: 1,
 		});
-		const cause = result === true ? undefined : result.cause;
+		const cause = failure?.cause;
 		expect(cause).toBeInstanceOf(PersistenceWriteTimeoutError);
 		expect(cause).toMatchObject({
 			code: 'PERSISTENCE_WRITE_TIMEOUT',
@@ -149,11 +149,11 @@ describe('PersistenceWriter write deadline', () => {
 		// When
 		const write = writer.write(harness.work);
 		await vi.advanceTimersByTimeAsync(TIMEOUT_MS);
-		const result = await write;
+		const { failure } = await write;
 
 		// Then
-		expect(result).toMatchObject({ attempts: 2 });
-		expect(result === true ? undefined : result.cause).toBeInstanceOf(PersistenceWriteTimeoutError);
+		expect(failure).toMatchObject({ attempts: 2 });
+		expect(failure?.cause).toBeInstanceOf(PersistenceWriteTimeoutError);
 		expect(harness.persistence.thoughtAttempts).toBe(2);
 	});
 
@@ -198,10 +198,10 @@ describe('PersistenceWriter write deadline', () => {
 
 		// When
 		harness.persistence.releaseHeldCall();
-		const result = await write;
+		const { failure } = await write;
 
 		// Then
-		expect(result).toBe(true);
+		expect(failure).toBeUndefined();
 		expect(vi.getTimerCount()).toBe(0);
 	});
 
@@ -214,10 +214,10 @@ describe('PersistenceWriter write deadline', () => {
 
 		// When
 		harness.persistence.releaseHeldCall(backendFailure);
-		const result = await write;
+		const { failure } = await write;
 
 		// Then
-		expect(result).toMatchObject({ attempts: 1, cause: backendFailure });
+		expect(failure).toMatchObject({ attempts: 1, cause: backendFailure });
 		expect(vi.getTimerCount()).toBe(0);
 	});
 
@@ -229,11 +229,11 @@ describe('PersistenceWriter write deadline', () => {
 			harness.persistence.down = true;
 
 			// When
-			const result = await harness.writer.write(harness.work);
+			const { failure } = await harness.writer.write(harness.work);
 
 			// Then
-			expect(result).toMatchObject({ kind: 'thought', attempts: 4 });
-			expect(result === true ? undefined : result.cause).toEqual(new Error('backend down'));
+			expect(failure).toMatchObject({ kind: 'thought', attempts: 4 });
+			expect(failure?.cause).toEqual(new Error('backend down'));
 			expect(harness.delays).toEqual([100, 500, 2000]);
 			expect(harness.persistence.thoughtAttempts).toBe(4);
 			expect(vi.getTimerCount()).toBe(0);
@@ -254,7 +254,7 @@ describe('PersistenceWriter write deadline', () => {
 		// Then
 		expect(settledWhileHeld).toBe(false);
 		expect(vi.getTimerCount()).toBe(0);
-		expect(await write.result).toBe(true);
+		expect((await write.result).failure).toBeUndefined();
 	});
 
 	it.each([0, -1, Number.NaN, Number.POSITIVE_INFINITY, 2_147_483_648])(
@@ -288,7 +288,7 @@ describe('PersistenceWriter retry admission', () => {
 
 		// Then
 		expect(consultedAtFirstAttempt).toBe(0);
-		expect(await write.result).toBe(true);
+		expect((await write.result).failure).toBeUndefined();
 		expect(admitRetry).not.toHaveBeenCalled();
 	});
 
@@ -299,11 +299,11 @@ describe('PersistenceWriter retry admission', () => {
 		harness.persistence.down = true;
 
 		// When
-		const result = await harness.writer.write(harness.work);
+		const { failure } = await harness.writer.write(harness.work);
 
 		// Then
-		expect(result).toMatchObject({ kind: 'thought', token: harness.work.token, attempts: 1 });
-		expect(result === true ? undefined : result.cause).toEqual(new Error('backend down'));
+		expect(failure).toMatchObject({ kind: 'thought', token: harness.work.token, attempts: 1 });
+		expect(failure?.cause).toEqual(new Error('backend down'));
 		expect(harness.persistence.thoughtAttempts).toBe(1);
 		expect(harness.delays).toEqual([100]);
 		expect(admitRetry).toHaveBeenCalledTimes(1);
@@ -317,11 +317,11 @@ describe('PersistenceWriter retry admission', () => {
 		harness.persistence.down = true;
 
 		// When
-		const result = await harness.writer.write(harness.work);
+		const { failure } = await harness.writer.write(harness.work);
 
 		// Then
-		expect(result).toMatchObject({ kind: 'thought', attempts: 4 });
-		expect(result === true ? undefined : result.cause).toEqual(new Error('backend down'));
+		expect(failure).toMatchObject({ kind: 'thought', attempts: 4 });
+		expect(failure?.cause).toEqual(new Error('backend down'));
 		expect(harness.delays).toEqual([100, 500, 2000]);
 		expect(harness.persistence.thoughtAttempts).toBe(4);
 		expect(admitRetry).toHaveBeenCalledTimes(3);
@@ -347,7 +347,7 @@ describe('PersistenceWriter retry admission', () => {
 		// Then
 		expect(attemptsWhilePending).toBe(1);
 		expect(settledWhilePending).toBe(false);
-		expect(await write.result).toBe(true);
+		expect((await write.result).failure).toBeUndefined();
 		expect(harness.persistence.thoughtAttempts).toBe(2);
 		expect(admitRetry).toHaveBeenCalledTimes(2);
 	});
@@ -373,11 +373,84 @@ describe('PersistenceWriter retry admission', () => {
 			harness.persistence.down = true;
 
 			// When
-			const result = await harness.writer.write(harness.work);
+			const { failure } = await harness.writer.write(harness.work);
 
 			// Then
 			expect(attemptsOneMicrotaskAfterAdmission).toBe(2);
-			expect(result).toMatchObject({ kind: 'thought', attempts: 2 });
+			expect(failure).toMatchObject({ kind: 'thought', attempts: 2 });
 		}
 	);
+});
+
+describe('PersistenceWriter retry wait', () => {
+	it('hands every wait to the caller and goes on when the caller says so', async () => {
+		// Given: the caller resumes a write only when the test does
+		const waits: { work: PersistenceWork; resume: () => void }[] = [];
+		const harness = createHarness({
+			maxRetries: 2,
+			waitForRetry: (work) => {
+				const { promise, resolve } = Promise.withResolvers<void>();
+				waits.push({ work, resume: resolve });
+				return promise;
+			},
+		});
+		harness.persistence.down = true;
+
+		// When
+		const write = track(harness.writer.write(harness.work));
+		await vi.advanceTimersByTimeAsync(60_000);
+		const attemptsInFirstWait = harness.persistence.thoughtAttempts;
+		waits[0]?.resume();
+		await vi.advanceTimersByTimeAsync(60_000);
+		const attemptsInSecondWait = harness.persistence.thoughtAttempts;
+		waits[1]?.resume();
+
+		// Then
+		expect((await write.result).failure).toMatchObject({
+			attempts: 3,
+			cause: new Error('backend down'),
+		});
+		expect([attemptsInFirstWait, attemptsInSecondWait]).toEqual([1, 2]);
+		expect(waits.map(({ work }) => work)).toEqual([harness.work, harness.work]);
+		expect(harness.delays).toEqual([100, 500]);
+	});
+
+	it('asks for admission after the wait and reports the attempts made when refused', async () => {
+		// Given
+		const asked: string[] = [];
+		const harness = createHarness({
+			waitForRetry: async (_work, delay) => {
+				await delay;
+				asked.push('wait');
+			},
+			admitRetry: (work) => {
+				asked.push(work.token);
+				return asked.length < 4;
+			},
+		});
+		harness.persistence.down = true;
+
+		// When
+		const { failure } = await harness.writer.write(harness.work);
+
+		// Then
+		const { token } = harness.work;
+		expect(asked).toEqual(['wait', token, 'wait', token]);
+		expect(failure).toMatchObject({ token, attempts: 2, cause: new Error('backend down') });
+		expect(harness.persistence.thoughtAttempts).toBe(2);
+	});
+
+	it('rejects with the error of a wait that breaks down', async () => {
+		// Given
+		const fault = new Error('scheduler broke');
+		const harness = createHarness({ waitForRetry: () => Promise.reject(fault) });
+		harness.persistence.down = true;
+
+		// When
+		const write = harness.writer.write(harness.work);
+
+		// Then
+		await expect(write).rejects.toBe(fault);
+		expect(harness.persistence.thoughtAttempts).toBe(1);
+	});
 });

@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { asBranchId, asSessionId, asThoughtId, type SuspensionToken } from '../../contracts/ids.js';
 import type { FeatureFlags } from '../../contracts/features.js';
@@ -13,6 +13,11 @@ import { OutcomeRecorder } from '../../core/reasoning/OutcomeRecorder.js';
 import { SequentialStrategy } from '../../core/reasoning/strategies/SequentialStrategy.js';
 import { InMemorySuspensionStore } from '../../core/tools/InMemorySuspensionStore.js';
 import type { ThoughtData } from '../../core/thought.js';
+import { PersistenceCompatibilityError } from '../../errors.js';
+import {
+	repairRetainedBacktracks,
+	type PersistedBranchSnapshot,
+} from '../../core/BacktrackPersistence.js';
 import { createMockToolRegistry, createTestThought } from '../helpers/factories.js';
 
 const FEATURES: FeatureFlags = {
@@ -432,6 +437,320 @@ describe('retained-reference policy', () => {
 				.getHistory(SESSION_ID)
 				.map((thought) => ({ id: thought.id, retracted: thought.retracted }))
 		).toEqual(before);
+	});
+
+	it('stores the target it resolved, not one that the caller names', async () => {
+		const manager = new HistoryManager();
+		const claim = { backtrack_target_id: asThoughtId('claimed') };
+		manager.addThought(createTestThought({ id: 'one', thought_number: 1, ...claim }));
+		const request = {
+			session_id: SESSION_ID,
+			id: asThoughtId('back'),
+			thought: 'back out',
+			thought_number: 2,
+			total_thoughts: 2,
+			next_thought_needed: false,
+			thought_type: 'backtrack',
+			backtrack_target: 1,
+			...claim,
+		} as const;
+
+		const result = await makeProcessor(manager).process(request);
+
+		expect(result.isError).toBeUndefined();
+		const [one, back] = manager.getHistory(SESSION_ID);
+		expect(one).toMatchObject({ id: 'one', retracted: true });
+		expect(one).not.toHaveProperty('backtrack_target_id');
+		expect(back).toMatchObject({ id: 'back', backtrack_target_id: 'one' });
+	});
+});
+
+describe('retained backtrack repair', () => {
+	const HISTORY = 'history';
+
+	function row(id: string, thoughtNumber: number, fields: Partial<ThoughtData> = {}): ThoughtData {
+		return createTestThought({ id, thought_number: thoughtNumber, ...fields });
+	}
+
+	function backtrackTo(id: string, thoughtNumber: number, target: number): ThoughtData {
+		return row(id, thoughtNumber, { thought_type: 'backtrack', backtrack_target: target });
+	}
+
+	function branch(name: string, ...thoughts: ThoughtData[]): PersistedBranchSnapshot {
+		return { branchId: asBranchId(name), thoughts };
+	}
+
+	/** Ids of the marked rows per collection, plus the branches the repair reports as changed. */
+	function repair(history: readonly ThoughtData[], ...branches: PersistedBranchSnapshot[]) {
+		const before = structuredClone({ history, branches });
+		const repaired = repairRetainedBacktracks(SESSION_ID, history, branches);
+		expect({ history, branches }).toEqual(before);
+		const marked: Record<string, readonly (string | undefined)[]> = {};
+		for (const { name, thoughts } of [
+			{ name: HISTORY, thoughts: repaired.history },
+			...repaired.branches.map(({ branchId, thoughts }) => ({ name: branchId, thoughts })),
+		]) {
+			const ids = thoughts.filter((thought) => thought.retracted).map((thought) => thought.id);
+			if (ids.length > 0) marked[name] = ids;
+		}
+		return { marked, repairedBranchIds: repaired.repairedBranchIds };
+	}
+
+	it('marks every copy of the earlier thought and leaves a later one with its number', () => {
+		const first = row('first', 2);
+		expect(
+			repair(
+				[row('one', 1), first, backtrackTo('back', 3, 2), row('second', 2)],
+				branch('a', first),
+				branch('b', row('second', 2))
+			)
+		).toEqual({ marked: { history: ['first'], a: ['first'] }, repairedBranchIds: ['a'] });
+	});
+
+	it('finds a branch-only target although its number was reused in history later', () => {
+		expect(
+			repair([backtrackTo('back', 3, 2), row('second', 2)], branch('a', row('first', 2)))
+		).toEqual({ marked: { a: ['first'] }, repairedBranchIds: ['a'] });
+	});
+
+	it('resolves a branch-only backtrack before later rows of its branch and of history', () => {
+		expect(
+			repair(
+				[row('third', 2)],
+				branch('a', row('first', 2), backtrackTo('back', 3, 2), row('second', 2))
+			)
+		).toEqual({ marked: { a: ['first'] }, repairedBranchIds: ['a'] });
+	});
+
+	it.each([
+		{ name: 'one other branch', numbers: [row('later', 2)] },
+		{ name: 'two other branches', numbers: [row('later', 2), row('latest', 2)] },
+		{
+			name: 'two other branches, retracted by backtracks of their own',
+			numbers: [row('first', 2, { retracted: true }), row('second', 2, { retracted: true })],
+		},
+		{
+			name: 'its target, already retracted, and in a later thought',
+			numbers: [row('first', 2, { retracted: true }), row('later', 2)],
+		},
+	])(
+		'changes nothing for a backtrack that only a branch keeps with its number in $name',
+		({ numbers }) => {
+			const others = numbers.map((thought, index) => branch(`b${index}`, thought));
+			const marked = Object.fromEntries(
+				numbers.flatMap(({ id, retracted }, index) =>
+					retracted === true ? [[`b${index}`, [id]]] : []
+				)
+			);
+
+			for (const name of ['a', 'z']) {
+				const stored = [...others, branch(name, backtrackTo('back', 3, 2))];
+				if (name === 'a') stored.reverse();
+				expect(repair([], ...stored)).toEqual({ marked, repairedBranchIds: [] });
+			}
+		}
+	);
+	it('takes the thought before the backtrack in its branch, not one of another branch', () => {
+		const own = branch('b', row('first', 2), backtrackTo('back', 3, 2));
+		const expected = { marked: { b: ['first'] }, repairedBranchIds: ['b'] };
+
+		expect(repair([], own, branch('c', row('second', 2)))).toEqual(expected);
+		expect(repair([], branch('a', row('second', 2)), own)).toEqual(expected);
+	});
+
+	it.each([
+		{
+			name: 'the first of two history rows',
+			history: [row('first', 2, { retracted: true }), row('second', 2), backtrackTo('back', 3, 2)],
+			branches: [],
+			marked: { history: ['first'] },
+		},
+		{
+			name: 'the second of two history rows',
+			history: [row('first', 2), row('second', 2, { retracted: true }), backtrackTo('back', 3, 2)],
+			branches: [],
+			marked: { history: ['second'] },
+		},
+		{
+			name: 'a history row next to a row that an unsaved branch still holds',
+			history: [row('first', 2, { retracted: true }), backtrackTo('back', 3, 2)],
+			branches: [branch('a', row('dropped', 2))],
+			marked: { history: ['first'] },
+		},
+		{
+			name: 'a branch-only row next to unmarked rows of history and its own branch',
+			history: [row('third', 2), backtrackTo('back', 3, 2)],
+			branches: [branch('a', row('first', 2, { retracted: true }), row('second', 2))],
+			marked: { a: ['first'] },
+		},
+		{
+			name: 'every earlier row',
+			history: [
+				row('first', 2, { retracted: true }),
+				row('second', 2, { retracted: true }),
+				backtrackTo('back', 3, 2),
+			],
+			branches: [],
+			marked: { history: ['first', 'second'] },
+		},
+	])('trusts the stored mark when it is on $name', ({ history, branches, marked }) => {
+		expect(repair(history, ...branches)).toEqual({ marked, repairedBranchIds: [] });
+	});
+
+	it.each([
+		{
+			name: 'two history rows',
+			history: [row('first', 2), row('second', 2), backtrackTo('back', 3, 2)],
+			branches: [],
+		},
+		{
+			name: 'a branch-only row and a history row',
+			history: [row('second', 2), backtrackTo('back', 3, 2)],
+			branches: [branch('a', row('first', 2))],
+		},
+		{
+			name: 'two branch-only rows',
+			history: [backtrackTo('back', 3, 2)],
+			branches: [branch('a', row('first', 2)), branch('b', row('second', 2))],
+		},
+		{
+			name: 'two rows before it in its own branch',
+			history: [],
+			branches: [branch('a', row('first', 2), row('second', 2), backtrackTo('back', 3, 2))],
+		},
+	])(
+		'fails closed when $name share the number before the backtrack and none is marked',
+		({ history, branches }) => {
+			expect(() => repairRetainedBacktracks(SESSION_ID, history, branches)).toThrow(
+				PersistenceCompatibilityError
+			);
+		}
+	);
+
+	describe('of a backtrack that was stored with the id of its target', () => {
+		const exactly = (thought: ThoughtData, targetId: string): ThoughtData => ({
+			...thought,
+			backtrack_target_id: asThoughtId(targetId),
+		});
+		const back = backtrackTo('back', 3, 2);
+
+		it.each([
+			{
+				name: 'nothing when the target is gone and another thought has its number',
+				history: [row('namesake', 2), exactly(back, 'gone')],
+				branches: [],
+				expected: { marked: {}, repairedBranchIds: [] },
+			},
+			{
+				name: 'nothing when the target is gone and two other thoughts have its number',
+				history: [row('namesake', 2), exactly(back, 'gone')],
+				branches: [branch('a', row('older namesake', 2))],
+				expected: { marked: {}, repairedBranchIds: [] },
+			},
+			{
+				name: 'the target among unmarked thoughts with its number',
+				history: [row('first', 2), row('second', 2), exactly(back, 'second')],
+				branches: [branch('a', row('second', 2))],
+				expected: { marked: { history: ['second'], a: ['second'] }, repairedBranchIds: ['a'] },
+			},
+			{
+				name: 'the unmarked target next to a marked thought with its number',
+				history: [row('first', 2), exactly(back, 'first')],
+				branches: [branch('a', row('namesake', 2, { retracted: true }))],
+				expected: { marked: { history: ['first'], a: ['namesake'] }, repairedBranchIds: [] },
+			},
+			{
+				name: 'no later thought that uses the id of the target again',
+				history: [row('namesake', 2), exactly(back, 'first'), row('first', 2)],
+				branches: [],
+				expected: { marked: {}, repairedBranchIds: [] },
+			},
+			{
+				name: 'the target when only the copy in a branch still has the id',
+				history: [row('first', 2), row('second', 2), back],
+				branches: [branch('a', exactly(back, 'second'))],
+				expected: { marked: { history: ['second'] }, repairedBranchIds: [] },
+			},
+			{
+				name: 'the target within the only branch that keeps the backtrack',
+				history: [],
+				branches: [branch('a', row('first', 2), row('second', 2), exactly(back, 'first'))],
+				expected: { marked: { a: ['first'] }, repairedBranchIds: ['a'] },
+			},
+		])('marks $name', ({ history, branches, expected }) => {
+			expect(repair(history, ...branches)).toEqual(expected);
+		});
+	});
+
+	it('reports no branch when every copy of the target is already retracted', () => {
+		const first = row('first', 2, { retracted: true });
+		expect(
+			repair([first, backtrackTo('back', 3, 2), row('second', 2)], branch('a', first))
+		).toEqual({ marked: { history: ['first'], a: ['first'] }, repairedBranchIds: [] });
+	});
+
+	it('reports only the branch whose copy of a retracted target was left unmarked', () => {
+		const first = row('first', 2);
+		expect(
+			repair(
+				[row('first', 2, { retracted: true }), backtrackTo('back', 3, 2)],
+				branch('a', { ...first, retracted: true }),
+				branch('b', first)
+			)
+		).toEqual({
+			marked: { history: ['first'], a: ['first'], b: ['first'] },
+			repairedBranchIds: ['b'],
+		});
+	});
+
+	it('ignores a missing target and a backtrack that carries its own target number', () => {
+		const back = backtrackTo('back', 3, 3);
+		expect(repair([back, backtrackTo('gone', 4, 99)], branch('a', back))).toEqual({
+			marked: {},
+			repairedBranchIds: [],
+		});
+	});
+
+	it('reads each retained thought a bounded number of times however many backtracks exist', () => {
+		const pairs = 200;
+		let reads = 0;
+		// Clones keep the counting accessors, so work on the cloned rows is counted as well.
+		const clone = vi
+			.spyOn(globalThis, 'structuredClone')
+			.mockImplementation((value) =>
+				(value as ThoughtData[]).map((thought) =>
+					Object.defineProperties({}, Object.getOwnPropertyDescriptors(thought))
+				)
+			);
+		const counted = (thought: ThoughtData): ThoughtData => {
+			for (const key of ['id', 'thought_number'] as const) {
+				const value = thought[key];
+				Object.defineProperty(thought, key, {
+					enumerable: true,
+					get: () => {
+						reads += 1;
+						return value;
+					},
+				});
+			}
+			return thought;
+		};
+		const targets = Array.from({ length: pairs }, (_, index) => row(`t${index}`, index + 1));
+		const history = Array.from({ length: pairs }, (_, index) =>
+			backtrackTo(`b${index}`, pairs + index + 1, index + 1)
+		);
+
+		try {
+			const repaired = repairRetainedBacktracks(SESSION_ID, history.map(counted), [
+				branch('a', ...targets.map(counted)),
+			]);
+			const total = reads;
+
+			expect(repaired.branches[0]?.thoughts.every((thought) => thought.retracted)).toBe(true);
+			expect(total).toBeLessThanOrEqual(12 * 2 * pairs);
+		} finally {
+			clone.mockRestore();
+		}
 	});
 });
 

@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { describe, expect, it, vi } from 'vitest';
 import type { PersistenceConfig } from '../contracts/PersistenceBackend.js';
 import {
@@ -10,13 +12,17 @@ import {
 } from '../contracts/ids.js';
 import type { Summary } from '../core/compression/Summary.js';
 import type { Edge } from '../core/graph/Edge.js';
+import type { ThoughtData } from '../core/thought.js';
 import { PersistenceCompatibilityError, PersistenceCorruptionError } from '../errors.js';
+import { Metrics } from '../metrics/metrics.impl.js';
 import type {
 	SqliteDatabase,
+	SqliteDatabaseConstructor,
 	SqliteRunResult,
 	SqliteStatement,
 } from '../persistence/SqliteDriver.js';
-import { runSqliteTransaction } from '../persistence/SqliteDriver.js';
+import { runSqliteReadTransaction, runSqliteTransaction } from '../persistence/SqliteDriver.js';
+import type { SqliteDriverRuntime } from '../persistence/SqliteDriverLoader.js';
 import { decodeEdgeRow, decodeSummaryRow, decodeThoughtRow } from '../persistence/SqlitePayload.js';
 import type * as SqlitePayloadModule from '../persistence/SqlitePayload.js';
 import { SqlitePersistence } from '../persistence/SqlitePersistence.js';
@@ -26,7 +32,7 @@ import {
 	SQLITE_V2_VERSION_INSERT,
 	validateSqliteV2Schema,
 } from '../persistence/SqliteSchemaV2.js';
-import { createTestThought } from './helpers/factories.js';
+import { createTestThought, seededPick, type SeededPick } from './helpers/factories.js';
 import {
 	STATEFUL_SQLITE_SQL,
 	STATEFUL_SQLITE_SUPPORTED_SQL,
@@ -63,12 +69,15 @@ function schemaRowsFromDdl(): SchemaRow[] {
 }
 
 class StructuralDatabase implements SqliteDatabase {
-	public readonly commands: string[] = [];
+	public readonly commands: string[];
+	public beforeBegin: (() => void) | undefined;
 	public schemaRows: SchemaRow[];
 	public versionRows: unknown[];
 	public failCommand: string | undefined;
+	public inTransaction = false;
 
-	constructor(schemaRows: SchemaRow[] = [], versionRows: unknown[] = []) {
+	constructor(schemaRows: SchemaRow[] = [], versionRows: unknown[] = [], commands: string[] = []) {
+		this.commands = commands;
 		this.schemaRows = schemaRows;
 		this.versionRows = versionRows;
 	}
@@ -78,6 +87,11 @@ class StructuralDatabase implements SqliteDatabase {
 		if (this.failCommand !== undefined && sql.includes(this.failCommand)) {
 			throw new Error(`injected ${this.failCommand} failure`);
 		}
+		if (sql.startsWith('BEGIN')) {
+			this.beforeBegin?.();
+			this.inTransaction = true;
+		}
+		if (sql === 'COMMIT' || sql === 'ROLLBACK') this.inTransaction = false;
 		if (sql === SQLITE_V2_SCHEMA_DDL) this.schemaRows = schemaRowsFromDdl();
 		if (sql === SQLITE_V2_VERSION_INSERT) this.versionRows = [{ singleton: 1, version: 2 }];
 	}
@@ -96,9 +110,33 @@ class StructuralDatabase implements SqliteDatabase {
 	}
 
 	public close(): void {}
-	public pragma(): unknown {
+	public pragma(_source?: string): unknown {
 		return undefined;
 	}
+}
+
+const WAL_PRAGMA = 'PRAGMA journal_mode = WAL';
+
+type StartupFixture = {
+	readonly commands: string[];
+	readonly schemaRows?: SchemaRow[];
+	readonly walFailures?: Error[];
+};
+
+/** A driver whose connection logs exec and pragma commands together and can fail the WAL switch. */
+function startupDatabase({ commands, schemaRows, walFailures = [] }: StartupFixture) {
+	return class StartupDatabase extends StructuralDatabase {
+		constructor() {
+			super(schemaRows, [], commands);
+		}
+		public override pragma(source?: string): unknown {
+			const command = `PRAGMA ${source}`;
+			commands.push(command);
+			const failure = command === WAL_PRAGMA ? walFailures.shift() : undefined;
+			if (failure !== undefined) throw failure;
+			return undefined;
+		}
+	};
 }
 
 type StructuralPersistenceFixture = {
@@ -158,6 +196,25 @@ function summaryFixture({ id, sessionId, createdAt, branchId }: TimedFixture): S
 		createdAt,
 		meta: { source: id },
 	};
+}
+
+function nodeRuntime(database: SqliteDatabaseConstructor): SqliteDriverRuntime {
+	return {
+		isBun: () => false,
+		importBunSqlite: async () => {
+			throw new TypeError('the Bun driver must not be selected');
+		},
+		importBetterSqlite3: async () => ({ default: database }),
+	};
+}
+
+function thrownBy(operation: () => unknown): unknown {
+	try {
+		operation();
+	} catch (error) {
+		return error;
+	}
+	throw new TypeError('the operation was expected to throw');
 }
 
 function canonicalThought(id: string, thought: string) {
@@ -237,6 +294,36 @@ describe('SQLite v2 frozen schema', () => {
 		expect(unknown.commands).toEqual([]);
 	});
 
+	it('validates the schema another process created before the write lock was granted', () => {
+		// Given
+		const database = new StructuralDatabase();
+		database.beforeBegin = () => {
+			database.schemaRows = schemaRowsFromDdl();
+			database.versionRows = [{ singleton: 1, version: 2 }];
+		};
+
+		// When
+		initializeOrValidateSqliteV2(database, 'raced.db');
+
+		// Then
+		expect(database.commands).toEqual(['BEGIN IMMEDIATE', 'COMMIT']);
+	});
+
+	it('rejects an incompatible schema another process created before the write lock was granted', () => {
+		// Given
+		const database = new StructuralDatabase();
+		database.beforeBegin = () => {
+			database.schemaRows = schemaRowsFromDdl().slice(1);
+		};
+
+		// When
+		const start = () => initializeOrValidateSqliteV2(database, 'raced.db');
+
+		// Then
+		expect(start).toThrowError(PersistenceCompatibilityError);
+		expect(database.commands).toEqual(['BEGIN IMMEDIATE', 'ROLLBACK']);
+	});
+
 	it('rolls back operation and commit failures', () => {
 		for (const failure of ['statement', 'COMMIT']) {
 			const database = new StructuralDatabase();
@@ -248,6 +335,216 @@ describe('SQLite v2 frozen schema', () => {
 			).toThrow();
 			expect(database.commands.at(-1)).toBe('ROLLBACK');
 		}
+	});
+});
+
+describe.each([
+	{ kind: 'write', begin: 'BEGIN IMMEDIATE', run: runSqliteTransaction },
+	{ kind: 'read', begin: 'BEGIN', run: runSqliteReadTransaction },
+])('failed SQLite $kind transactions', ({ begin, run }) => {
+	const failure = new Error('operation failed');
+
+	it('throws the driver error unchanged when SQLite already rolled back', () => {
+		// Given
+		const database = new StatefulSqliteDatabase();
+		let driverError: unknown;
+		database.fillDiskAtNextStatement(STATEFUL_SQLITE_SQL.countThoughts);
+
+		// When
+		const thrown = thrownBy(() =>
+			run(database, () => {
+				driverError = thrownBy(() => database.prepare(STATEFUL_SQLITE_SQL.countThoughts).get());
+				throw driverError;
+			})
+		);
+
+		// Then
+		expect(thrown).toBe(driverError);
+		expect(thrown).toMatchObject({ message: expect.stringContaining('disk is full') });
+		expect(thrown).not.toHaveProperty('cause');
+		expect(database.execLog).toEqual([begin]);
+		run(database, () => undefined);
+		expect(database.execLog).toEqual([begin, begin, 'COMMIT']);
+	});
+
+	it('rolls an open transaction back once and accepts the next one', () => {
+		// Given
+		const database = new StatefulSqliteDatabase();
+
+		// When
+		const thrown = thrownBy(() =>
+			run(database, () => {
+				throw failure;
+			})
+		);
+
+		// Then
+		expect(thrown).toBe(failure);
+		expect(database.execLog).toEqual([begin, 'ROLLBACK']);
+		run(database, () => undefined);
+		expect(database.execLog).toEqual([begin, 'ROLLBACK', begin, 'COMMIT']);
+	});
+
+	it('keeps both errors with the original as cause when a needed rollback fails', () => {
+		// Given
+		const database = new StatefulSqliteDatabase();
+		database.failNextRollback();
+
+		// When
+		const thrown = thrownBy(() =>
+			run(database, () => {
+				throw failure;
+			})
+		);
+
+		// Then
+		expect(thrown).toBeInstanceOf(AggregateError);
+		expect(thrown).toMatchObject({
+			cause: failure,
+			errors: [failure, { message: expect.stringContaining('ROLLBACK') }],
+		});
+		expect(database.execLog).toEqual([begin, 'ROLLBACK']);
+	});
+});
+
+describe('SqlitePersistence startup', () => {
+	const incompatibleRow = {
+		type: 'table',
+		name: 'other',
+		tbl_name: 'other',
+		sql: 'CREATE TABLE other (id INTEGER)',
+	};
+
+	it.each([
+		{ closing: 'works', closeFailure: undefined },
+		{ closing: 'fails too', closeFailure: new Error('close failed') },
+	])('reports the startup failure when closing $closing', async ({ closeFailure }) => {
+		// Given
+		const close = vi.fn(() => {
+			if (closeFailure !== undefined) throw closeFailure;
+		});
+		class IncompatibleDatabase extends StructuralDatabase {
+			constructor() {
+				super([incompatibleRow]);
+			}
+			public override close(): void {
+				close();
+			}
+		}
+
+		// When
+		const failure: unknown = await SqlitePersistence.create(
+			{ dbPath: 'incompatible.db' },
+			nodeRuntime(IncompatibleDatabase)
+		).catch((error: unknown) => error);
+
+		// Then
+		const startupError = expect.objectContaining({ code: 'PERSISTENCE_COMPATIBILITY' });
+		expect(close).toHaveBeenCalledOnce();
+		expect(failure).toEqual(
+			closeFailure === undefined
+				? startupError
+				: expect.objectContaining({ cause: startupError, errors: [startupError, closeFailure] })
+		);
+	});
+
+	it.each([true, false])(
+		'sets the busy timeout first and the journal mode after the schema with WAL %s',
+		async (enableWAL) => {
+			// Given
+			const commands: string[] = [];
+
+			// When
+			await SqlitePersistence.create(
+				{ dbPath: 'history.db', enableWAL },
+				nodeRuntime(startupDatabase({ commands }))
+			);
+
+			// Then
+			expect(commands).toEqual([
+				'PRAGMA busy_timeout = 5000',
+				'BEGIN IMMEDIATE',
+				SQLITE_V2_SCHEMA_DDL,
+				SQLITE_V2_VERSION_INSERT,
+				'COMMIT',
+				...(enableWAL ? [WAL_PRAGMA] : []),
+				'PRAGMA synchronous = NORMAL',
+				'PRAGMA foreign_keys = ON',
+				'PRAGMA cache_size = -64000',
+				'PRAGMA temp_store = MEMORY',
+			]);
+		}
+	);
+
+	it('changes nothing in an incompatible database', async () => {
+		const commands: string[] = [];
+		await expect(
+			SqlitePersistence.create(
+				{ dbPath: 'incompatible.db' },
+				nodeRuntime(startupDatabase({ commands, schemaRows: [incompatibleRow] }))
+			)
+		).rejects.toBeInstanceOf(PersistenceCompatibilityError);
+		expect(commands).toEqual(['PRAGMA busy_timeout = 5000']);
+	});
+
+	it('waits for the lock before each retry of a busy WAL switch', async () => {
+		// Given
+		const commands: string[] = [];
+		const busy = Object.assign(new Error('database is locked'), { code: 'SQLITE_BUSY' });
+		const recovering = Object.assign(new Error('database is locked'), {
+			code: 'SQLITE_BUSY_RECOVERY',
+		});
+
+		// When
+		await SqlitePersistence.create(
+			{ dbPath: 'history.db' },
+			nodeRuntime(startupDatabase({ commands, walFailures: [busy, recovering] }))
+		);
+
+		// Then
+		const firstSwitch = commands.indexOf(WAL_PRAGMA);
+		expect(commands.slice(firstSwitch, commands.indexOf('PRAGMA synchronous = NORMAL'))).toEqual([
+			WAL_PRAGMA,
+			'BEGIN EXCLUSIVE',
+			'COMMIT',
+			WAL_PRAGMA,
+			'BEGIN EXCLUSIVE',
+			'COMMIT',
+			WAL_PRAGMA,
+		]);
+	});
+
+	it('gives up on a WAL switch that stays busy', async () => {
+		const commands: string[] = [];
+		const busy = Object.assign(new Error('database is locked'), { code: 'SQLITE_BUSY' });
+		await expect(
+			SqlitePersistence.create(
+				{ dbPath: 'history.db' },
+				nodeRuntime(startupDatabase({ commands, walFailures: Array(1000).fill(busy) }))
+			)
+		).rejects.toBe(busy);
+		expect(commands.filter((sql) => sql === WAL_PRAGMA)).toHaveLength(20);
+	});
+
+	it('does not retry a WAL switch that fails for another reason', async () => {
+		const commands: string[] = [];
+		const failure = Object.assign(new Error('disk I/O error'), { code: 'SQLITE_IOERR' });
+		await expect(
+			SqlitePersistence.create(
+				{ dbPath: 'history.db' },
+				nodeRuntime(startupDatabase({ commands, walFailures: [failure] }))
+			)
+		).rejects.toBe(failure);
+		expect(commands.at(-1)).toBe(WAL_PRAGMA);
+	});
+
+	it('passes a file URI through without creating a directory for it', async () => {
+		const directory = `file:tracelattice-${randomUUID()}`;
+		await SqlitePersistence.create(
+			{ dbPath: `${directory}/history.db?mode=memory` },
+			nodeRuntime(startupDatabase({ commands: [] }))
+		);
+		expect(existsSync(directory)).toBe(false);
 	});
 });
 
@@ -1080,6 +1377,26 @@ describe('SqlitePersistence stateful structural behavior', () => {
 		expect(database.snapshot()).toEqual(before);
 	});
 
+	it('reports a full disk that already rolled the save back and stores the next save', async () => {
+		// Given
+		const { database, persistence } = createStructuralPersistence();
+		const thought = createTestThought({ id: 'after-full-disk' });
+		const before = database.snapshot();
+		database.fillDiskAtNextStatement(STATEFUL_SQLITE_SQL.insertThought);
+
+		// When
+		const save = persistence.saveThoughtForSession(TEST_SESSION_ID, thought);
+
+		// Then
+		await expect(save).rejects.toMatchObject({
+			name: 'StructuralSqliteFailure',
+			message: expect.stringContaining('disk is full'),
+		});
+		expect(database.snapshot()).toEqual(before);
+		await persistence.saveThoughtForSession(TEST_SESSION_ID, thought);
+		expect(await persistence.loadHistoryForSession(TEST_SESSION_ID)).toEqual([thought]);
+	});
+
 	it('rolls edge replacement data back when insertion fails after deletion', async () => {
 		// Given
 		const { database, persistence } = createStructuralPersistence();
@@ -1439,5 +1756,471 @@ describe('SqlitePersistence restore read', () => {
 			'z',
 		]);
 		expect(after.sessions[1]?.history).toHaveLength(3);
+	});
+});
+
+describe('SqlitePersistence kept thought state', () => {
+	const sessionId = asSessionId('kept-session');
+	const mainBranch = asBranchId('kept-branch');
+
+	function sessionThought(id: string, overrides: Partial<ThoughtData> = {}): ThoughtData {
+		return createTestThought({ id, session_id: sessionId, thought: id, ...overrides });
+	}
+
+	function branchThought(id: string, branchId = mainBranch): ThoughtData {
+		return sessionThought(id, { branch_id: branchId });
+	}
+
+	function backtrackThought(id: string): ThoughtData {
+		return sessionThought(id, {
+			thought_number: 2,
+			thought_type: 'backtrack',
+			backtrack_target: 1,
+		});
+	}
+
+	const WRITES = {
+		thought: (persistence: SqlitePersistence, id: string) =>
+			persistence.saveThoughtForSession(sessionId, sessionThought(id)),
+		branch: (persistence: SqlitePersistence, id: string) =>
+			persistence.saveBranchForSession(sessionId, mainBranch, [
+				branchThought('kept-branch-1'),
+				branchThought(id),
+			]),
+		backtrack: (persistence: SqlitePersistence, id: string) =>
+			persistence.saveBacktrackForSession(sessionId, backtrackThought(id), asThoughtId('kept-1')),
+	} as const;
+	const WRITE_KINDS = Object.entries(WRITES);
+
+	/** A session with the target `kept-1` in history and in every branch, saved through the backend. */
+	async function openSession(
+		size: { readonly thoughts: number; readonly branches: number },
+		options: PersistenceConfig['options'] = {}
+	): Promise<StructuralPersistenceFixture> {
+		const fixture = createStructuralPersistence(options);
+		for (let number = 1; number <= size.thoughts; number++) {
+			fixture.database.seedThoughtData(sessionId, JSON.stringify(sessionThought(`kept-${number}`)));
+		}
+		for (let number = 1; number <= size.branches; number++) {
+			fixture.database.seedBranchData(
+				sessionId,
+				`other-${number}`,
+				JSON.stringify([
+					sessionThought('kept-1'),
+					branchThought(`other-${number}-1`, asBranchId(`other-${number}`)),
+				])
+			);
+		}
+		await fixture.persistence.saveThoughtForSession(sessionId, sessionThought('warm-up'));
+		return fixture;
+	}
+
+	async function costOf({ database }: StructuralPersistenceFixture, save: () => Promise<void>) {
+		const readBefore = database.payloadRowsRead;
+		vi.mocked(decodeThoughtRow).mockClear();
+		await save();
+		return {
+			read: database.payloadRowsRead - readBefore,
+			decoded: vi.mocked(decodeThoughtRow).mock.calls.length,
+		};
+	}
+
+	function compatibilityError(message: string) {
+		return { code: 'PERSISTENCE_COMPATIBILITY', message: expect.stringContaining(message) };
+	}
+
+	it.each(WRITE_KINDS)(
+		'reads and decodes as much for a %s in a large session as in a small one',
+		async (_kind, write) => {
+			// Given
+			const small = await openSession({ thoughts: 1, branches: 0 });
+			const large = await openSession({ thoughts: 300, branches: 40 });
+
+			// When
+			const smallCost = await costOf(small, () => write(small.persistence, 'measured'));
+			const largeCost = await costOf(large, () => write(large.persistence, 'measured'));
+
+			// Then
+			expect(largeCost).toEqual(smallCost);
+			expect(largeCost.read).toBe(0);
+			expect(largeCost.decoded).toBeLessThanOrEqual(2);
+		}
+	);
+
+	it('decodes only the new thought when a long branch grows', async () => {
+		// Given
+		const fixture = await openSession({ thoughts: 1, branches: 0 });
+		const branch = Array.from({ length: 200 }, (_, index) => branchThought(`long-${index}`));
+		await fixture.persistence.saveBranchForSession(sessionId, mainBranch, branch);
+
+		// When
+		const cost = await costOf(fixture, () =>
+			fixture.persistence.saveBranchForSession(sessionId, mainBranch, [
+				...branch,
+				branchThought('long-next'),
+			])
+		);
+
+		// Then
+		expect(cost).toEqual({ read: 0, decoded: 1 });
+	});
+
+	it('keeps the state of the hundred sessions saved last and reads an older one again', async () => {
+		// Given
+		const fixture = await openSession({ thoughts: 20, branches: 0 });
+		const saveOther = (index: number) => {
+			const other = asSessionId(`other-session-${index}`);
+			return fixture.persistence.saveThoughtForSession(
+				other,
+				createTestThought({ id: `other-${index}`, session_id: other })
+			);
+		};
+
+		// When
+		for (let index = 1; index < 100; index++) await saveOther(index);
+		const amongTheLast = await costOf(fixture, () => WRITES.thought(fixture.persistence, 'recent'));
+		for (let index = 100; index < 150; index++) await saveOther(index);
+		const savedAgain = await costOf(fixture, () => WRITES.thought(fixture.persistence, 'again'));
+		for (let index = 150; index < 250; index++) await saveOther(index);
+		const pushedOut = await costOf(fixture, () => WRITES.thought(fixture.persistence, 'returned'));
+
+		// Then
+		expect([amongTheLast.read, savedAgain.read]).toEqual([0, 0]);
+		expect(pushedOut.read).toBe(23);
+	});
+
+	it('validates a branch without reading the session again when branches are not stored', async () => {
+		const fixture = await openSession({ thoughts: 50, branches: 5 }, { persistBranches: false });
+		expect(await costOf(fixture, () => WRITES.branch(fixture.persistence, 'unstored'))).toEqual({
+			read: 0,
+			decoded: 0,
+		});
+		await expect(WRITES.branch(fixture.persistence, 'kept-1')).rejects.toMatchObject(
+			compatibilityError("conflicting thought id 'kept-1'")
+		);
+	});
+
+	it.each(WRITE_KINDS)(
+		'decides a %s on rows that a second connection committed since the last save',
+		async (_kind, write) => {
+			// Given
+			const { database, persistence } = await openSession({ thoughts: 2, branches: 1 });
+			database.seedBranchData(
+				sessionId,
+				'foreign',
+				JSON.stringify([branchThought('contested', asBranchId('foreign'))])
+			);
+			const before = database.snapshot();
+
+			// When / Then
+			await expect(write(persistence, 'contested')).rejects.toMatchObject(
+				compatibilityError("conflicting thought id 'contested'")
+			);
+			expect(database.snapshot()).toEqual(before);
+			database.removeBranchData(sessionId, 'foreign');
+			await write(persistence, 'contested');
+		}
+	);
+
+	it.each(WRITE_KINDS)(
+		'decides a %s on rows committed while it waited for the write lock',
+		async (_kind, write) => {
+			const { database, persistence } = await openSession({ thoughts: 2, branches: 1 });
+			database.beforeNextBeginImmediate(() =>
+				database.seedBranchData(
+					sessionId,
+					'foreign',
+					JSON.stringify([branchThought('contested', asBranchId('foreign'))])
+				)
+			);
+			await expect(write(persistence, 'contested')).rejects.toMatchObject(
+				compatibilityError("conflicting thought id 'contested'")
+			);
+		}
+	);
+
+	it('rejects reused ids across history and branches without reading the session again', async () => {
+		// Given
+		const fixture = await openSession({ thoughts: 3, branches: 1 });
+		const { persistence } = fixture;
+		await persistence.saveBranchForSession(sessionId, mainBranch, [branchThought('in-branch')]);
+
+		// When / Then
+		const cost = await costOf(fixture, async () => {
+			await expect(WRITES.thought(persistence, 'kept-2')).rejects.toMatchObject(
+				compatibilityError("duplicate thought id 'kept-2'")
+			);
+			await expect(WRITES.thought(persistence, 'in-branch')).rejects.toMatchObject(
+				compatibilityError("conflicting thought id 'in-branch'")
+			);
+			await expect(WRITES.branch(persistence, 'kept-2')).rejects.toMatchObject(
+				compatibilityError("conflicting thought id 'kept-2'")
+			);
+			await expect(
+				persistence.saveThoughtForSession(sessionId, createTestThought({ session_id: sessionId }))
+			).rejects.toMatchObject(compatibilityError('require an id'));
+		});
+		expect(cost).toEqual({ read: 0, decoded: 0 });
+		await persistence.saveThoughtForSession(sessionId, branchThought('in-branch'));
+	});
+
+	it('lets a branch change its own thoughts and frees the ids that storage dropped', async () => {
+		// Given
+		const { persistence } = await openSession({ thoughts: 1, branches: 0 }, { maxHistorySize: 2 });
+		await persistence.saveBranchForSession(sessionId, mainBranch, [branchThought('moving')]);
+
+		// When
+		const changed = { ...branchThought('moving'), retracted: true };
+		await persistence.saveBranchForSession(sessionId, mainBranch, [changed]);
+		await WRITES.thought(persistence, 'newest');
+		await persistence.saveThoughtForSession(
+			sessionId,
+			sessionThought('kept-1', { confidence: 0.5 })
+		);
+		await persistence.deleteBranchForSession(sessionId, mainBranch);
+		await WRITES.thought(persistence, 'moving');
+
+		// Then
+		expect((await persistence.loadHistoryForSession(sessionId)).map(({ id }) => id)).toEqual([
+			'kept-1',
+			'moving',
+		]);
+	});
+
+	it.each(WRITE_KINDS)(
+		'fails every %s in a session with a corrupt row, from the first save after opening',
+		async (_kind, write) => {
+			// Given
+			const { database } = await openSession({ thoughts: 2, branches: 1 });
+			database.seedBranchData(sessionId, 'corrupt', JSON.stringify([{ thought: 'no session' }]));
+			const reopened = SqlitePersistence.createWithDatabase(database, {}, '<reopened>');
+
+			// When / Then
+			for (const id of ['first', 'second']) {
+				await expect(write(reopened, id)).rejects.toMatchObject({
+					code: 'PERSISTENCE_CORRUPTION',
+				});
+			}
+		}
+	);
+
+	it.each(WRITE_KINDS)(
+		'fails every %s once a kept row turns corrupt in storage',
+		async (_kind, write) => {
+			const { database, persistence } = await openSession({ thoughts: 2, branches: 1 });
+			database.overwriteThoughtData(sessionId, '{');
+			for (const id of ['first', 'second']) {
+				await expect(write(persistence, id)).rejects.toMatchObject({
+					code: 'PERSISTENCE_CORRUPTION',
+				});
+			}
+		}
+	);
+
+	it('replaces a stored branch that conflicts with the history', async () => {
+		const { database } = await openSession({ thoughts: 2, branches: 0 });
+		database.seedBranchData(
+			sessionId,
+			mainBranch,
+			JSON.stringify([sessionThought('kept-2', { confidence: 0.5 })])
+		);
+		const reopened = SqlitePersistence.createWithDatabase(database, {}, '<reopened>');
+		await expect(WRITES.thought(reopened, 'rejected')).rejects.toMatchObject(
+			compatibilityError("conflicting thought id 'kept-2'")
+		);
+		await WRITES.branch(reopened, 'replacement');
+		await WRITES.thought(reopened, 'accepted');
+	});
+
+	it('fails the saves after one that stored a thought which does not read back', async () => {
+		const { persistence } = await openSession({ thoughts: 1, branches: 0 });
+		await persistence.saveThoughtForSession(sessionId, sessionThought('bad', { confidence: 5 }));
+		for (const id of ['first', 'second']) {
+			await expect(WRITES.thought(persistence, id)).rejects.toMatchObject({
+				code: 'PERSISTENCE_CORRUPTION',
+			});
+		}
+	});
+
+	it.each(WRITE_KINDS)('keeps nothing of a %s whose commit failed', async (_kind, write) => {
+		// Given
+		const { database, persistence } = await openSession({ thoughts: 3, branches: 2 });
+		const before = database.snapshot();
+		database.failNextCommit();
+
+		// When
+		await expect(write(persistence, 'retried')).rejects.toThrow('COMMIT');
+
+		// Then
+		expect(database.snapshot()).toEqual(before);
+		await persistence.saveThoughtForSession(
+			sessionId,
+			sessionThought('retried', { confidence: 1 })
+		);
+		await persistence.saveBranchForSession(sessionId, asBranchId('later'), [
+			sessionThought('kept-1'),
+		]);
+	});
+
+	it.each([
+		['one session', (persistence: SqlitePersistence) => persistence.clearSession(sessionId)],
+		['all sessions', (persistence: SqlitePersistence) => persistence.clearAll()],
+	])('forgets the thoughts of %s when it is cleared', async (_scope, clear) => {
+		const { persistence } = await openSession({ thoughts: 2, branches: 1 });
+		await persistence.saveBranchForSession(sessionId, mainBranch, [branchThought('cleared')]);
+		await clear(persistence);
+		await persistence.saveThoughtForSession(
+			sessionId,
+			sessionThought('kept-1', { confidence: 0.5 })
+		);
+		await WRITES.branch(persistence, 'cleared');
+		expect((await persistence.loadHistoryForSession(sessionId)).map(({ id }) => id)).toEqual([
+			'kept-1',
+		]);
+	});
+
+	it('keeps the state of other sessions when one is cleared', async () => {
+		const fixture = await openSession({ thoughts: 5, branches: 1 });
+		const other = asSessionId('kept-other');
+		await fixture.persistence.saveThoughtForSession(
+			other,
+			createTestThought({ id: 'other', session_id: other })
+		);
+		await fixture.persistence.clearSession(other);
+		expect(await costOf(fixture, () => WRITES.thought(fixture.persistence, 'next'))).toEqual({
+			read: 0,
+			decoded: 1,
+		});
+	});
+});
+
+describe('SqlitePersistence kept state against a new backend per write', () => {
+	const SESSIONS = [asSessionId('model-A'), asSessionId('model-B')];
+	const BRANCHES = ['one', 'two', 'three'].map(asBranchId);
+	type Write = (persistence: SqlitePersistence) => Promise<void>;
+	function randomThought(pick: SeededPick, sessionId: SessionId): ThoughtData {
+		return createTestThought({
+			id: `shared-${pick([1, 2, 3, 4, 5, 6, 7, 8])}`,
+			session_id: sessionId,
+			confidence: pick([0.25, 0.25, 0.25, 0.75]),
+		});
+	}
+
+	function randomThoughts(pick: SeededPick, sessionId: SessionId): ThoughtData[] {
+		return Array.from({ length: pick([0, 1, 2, 3]) }, () => randomThought(pick, sessionId));
+	}
+
+	function randomWrite(pick: SeededPick): Write {
+		const sessionId = pick(SESSIONS);
+		const branchId = pick(BRANCHES);
+		const thought = randomThought(pick, sessionId);
+		const thoughts = randomThoughts(pick, sessionId);
+		const target = asThoughtId(`shared-${pick([1, 2, 3])}`);
+		const saveThought: Write = (persistence) =>
+			persistence.saveThoughtForSession(sessionId, thought);
+		const saveBranch: Write = (persistence) =>
+			persistence.saveBranchForSession(sessionId, branchId, thoughts);
+		return pick<Write>([
+			saveThought,
+			saveThought,
+			saveThought,
+			saveBranch,
+			saveBranch,
+			(persistence) =>
+				persistence.saveBacktrackForSession(
+					sessionId,
+					{ ...thought, thought_type: 'backtrack', backtrack_target: 1 },
+					target
+				),
+			(persistence) => persistence.deleteBranchForSession(sessionId, branchId),
+			(persistence) => persistence.clearSession(sessionId),
+		]);
+	}
+
+	/** What another connection commits: valid, conflicting or corrupt rows, or a deletion. */
+	function randomForeignCommit(pick: SeededPick): (database: StatefulSqliteDatabase) => void {
+		const sessionId = pick(SESSIONS);
+		const branchId = pick(BRANCHES);
+		const thought = JSON.stringify(randomThought(pick, sessionId));
+		const thoughts = JSON.stringify(randomThoughts(pick, sessionId));
+		return pick<(database: StatefulSqliteDatabase) => void>([
+			(database) => database.seedThoughtData(sessionId, thought),
+			(database) => database.seedBranchData(sessionId, branchId, thoughts),
+			(database) => database.seedBranchData(sessionId, branchId, '[{}]'),
+			(database) => database.removeBranchData(sessionId, branchId),
+		]);
+	}
+
+	async function outcomeOf(write: Write, persistence: SqlitePersistence): Promise<string> {
+		try {
+			await write(persistence);
+			return 'stored';
+		} catch (error) {
+			return String(error);
+		}
+	}
+
+	async function runModel(seed: number, options: PersistenceConfig['options']) {
+		const pick = seededPick(seed);
+		const kept = createStructuralPersistence(options);
+		const reference = new StatefulSqliteDatabase();
+		const outcomes: string[] = [];
+		for (let step = 0; step < 150; step++) {
+			const write = randomWrite(pick);
+			const foreignCommit = randomForeignCommit(pick);
+			const event = pick(['none', 'none', 'none', 'none', 'none', 'before', 'waiting', 'failing']);
+			const fresh = SqlitePersistence.createWithDatabase(
+				reference,
+				options,
+				'<stateful-structural-sqlite>'
+			);
+			for (const database of [kept.database, reference]) {
+				if (event === 'before') foreignCommit(database);
+				if (event === 'waiting') database.beforeNextBeginImmediate(() => foreignCommit(database));
+				if (event === 'failing') database.failNextCommit();
+			}
+			const outcome = await outcomeOf(write, kept.persistence);
+			expect(outcome).toBe(await outcomeOf(write, fresh));
+			expect(kept.database.snapshot()).toEqual(reference.snapshot());
+			outcomes.push(outcome);
+		}
+		return outcomes.join('\n');
+	}
+
+	it.each([
+		{ maxHistorySize: 4, persistBranches: true },
+		{ maxHistorySize: 0, persistBranches: true },
+		{ maxHistorySize: 4, persistBranches: false },
+	])('stores and rejects the same writes with %j', async (options) => {
+		const outcomes: string[] = [];
+		for (let seed = 1; seed <= 10; seed++) outcomes.push(await runModel(seed, options));
+		for (const kind of ['stored', 'duplicate', 'conflicting', 'Corruption', 'COMMIT']) {
+			expect(outcomes.join('\n')).toContain(kind);
+		}
+	});
+});
+
+describe('SqlitePersistence call times', () => {
+	it('times a failing call like a successful one and passes its error on', async () => {
+		// Given
+		const metrics = new Metrics();
+		const database = new StatefulSqliteDatabase();
+		const persistence = SqlitePersistence.createWithDatabase(database, { metrics });
+		const count = (operation: string): string =>
+			`persistence_op_duration_seconds_count{operation="${operation}"}`;
+		const thought = createTestThought({ id: 'timed' });
+		database.failNextStatement(COUNT_SESSION_THOUGHTS_SQL);
+
+		// When
+		const failed = persistence.saveThoughtForSession(TEST_SESSION_ID, thought);
+
+		// Then
+		await expect(failed).rejects.toMatchObject({ name: 'StructuralSqliteFailure' });
+		expect(metrics.export()).toContain(`${count('save_thought')} 1\n`);
+		await persistence.saveThoughtForSession(TEST_SESSION_ID, thought);
+		database.setHealthy(false);
+		expect(await persistence.healthy()).toBe(false);
+		expect(metrics.export()).toContain(`${count('save_thought')} 2\n`);
+		expect(metrics.export()).toContain(`${count('health_check')} 1`);
 	});
 });

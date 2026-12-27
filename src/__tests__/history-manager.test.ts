@@ -1,4 +1,4 @@
-import { asSessionId, type ThoughtId } from '../contracts/ids.js';
+import { asSessionId, asThoughtId, type ThoughtId } from '../contracts/ids.js';
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import { ABSOLUTE_MAX_HISTORY_SIZE, HistoryManager } from '../core/HistoryManager.js';
 import { EdgeStore } from '../core/graph/EdgeStore.js';
@@ -7,6 +7,10 @@ import type {
 	PersistenceBackend,
 	PersistenceRestoreRead,
 } from '../contracts/PersistenceBackend.js';
+import { runWithContext } from '../context/RequestContext.js';
+import { SessionLifecycleCoordinator } from '../core/SessionLifecycleCoordinator.js';
+import { Metrics } from '../metrics/metrics.impl.js';
+import { MemoryPersistence } from '../persistence/MemoryPersistence.js';
 import { createTestThought } from './helpers/factories.js';
 import { useFakeTimers, useRealTimers } from './helpers/timers.js';
 import type { Logger } from '../logger/StructuredLogger.js';
@@ -17,7 +21,7 @@ import {
 } from '../core/PersistenceBufferErrors.js';
 import { StallingPersistence } from './helpers/StallingPersistence.js';
 import { PersistenceUnavailableError, ValidationError } from '../errors.js';
-import { stageBacktrackPersistence } from '../persistence/BacktrackPersistence.js';
+import { stageBacktrackPersistence } from '../core/BacktrackPersistence.js';
 
 import { asBranchId, type BranchId } from '../contracts/ids.js';
 import type { SessionId } from '../contracts/ids.js';
@@ -338,6 +342,104 @@ describe('HistoryManager', () => {
 			expect(manager.getAvailableMcpTools(SESSION_ID)).toBeUndefined();
 			expect(manager.getAvailableSkills(SESSION_ID)).toBeUndefined();
 		});
+
+		it('keeps its own copy of a list that the caller changes later', async () => {
+			// Given
+			const persistence = new MemoryPersistence({ maxHistorySize: 3 });
+			const create = () =>
+				new HistoryManager({
+					persistence,
+					persistenceHistorySize: 3,
+					persistenceFlushInterval: 60_000,
+				});
+			const manager = create();
+			const [tools, skills] = [['Read'], ['commit']];
+			const add = (thoughtNumber: number, fields: Partial<ThoughtData> = {}): void =>
+				manager.addThought(
+					createTestThought({
+						id: `listed-${thoughtNumber}`,
+						thought_number: thoughtNumber,
+						available_mcp_tools: undefined,
+						available_skills: undefined,
+						...fields,
+					})
+				);
+			add(1, { available_mcp_tools: tools, available_skills: skills });
+
+			// When: the lists that were passed in and every list that was handed out are changed.
+			tools.push('passed in');
+			skills.length = 0;
+			manager.getAvailableMcpTools(SESSION_ID)?.push('handed out');
+			manager.getAvailableSkills(SESSION_ID)?.push('handed out');
+			(manager.inspectSession(SESSION_ID).availableMcpTools as string[]).push('inspected');
+			for (const thoughtNumber of [2, 3, 4]) add(thoughtNumber);
+			const carrier = manager.getHistory(SESSION_ID).at(-1);
+			expect(carrier).toMatchObject({
+				available_mcp_tools: ['Read'],
+				available_skills: ['commit'],
+			});
+			carrier?.available_mcp_tools?.push('from history');
+
+			// Then
+			expect(manager.getAvailableMcpTools(SESSION_ID)).toEqual(['Read']);
+			expect(manager.getAvailableSkills(SESSION_ID)).toEqual(['commit']);
+			await manager.shutdown();
+			const restarted = create();
+			await restarted.loadFromPersistence();
+			expect(restarted.getAvailableMcpTools(SESSION_ID)).toEqual(['Read']);
+			expect(restarted.getAvailableSkills(SESSION_ID)).toEqual(['commit']);
+			await restarted.shutdown();
+		});
+
+		it.each(['resetSession', 'resetAll', 'eviction'])(
+			'forgets both lists and where they were with %s',
+			async (cleared) => {
+				// Given
+				const manager = new HistoryManager({ maxHistorySize: 4 });
+				const add = (thoughtNumber: number, fields: Partial<ThoughtData> = {}): void =>
+					manager.addThought(
+						createTestThought({
+							thought_number: thoughtNumber,
+							available_mcp_tools: undefined,
+							available_skills: undefined,
+							...fields,
+						})
+					);
+				const carriers = (field: 'available_mcp_tools' | 'available_skills'): number[] =>
+					manager
+						.getHistory(SESSION_ID)
+						.filter((thought) => thought[field] !== undefined)
+						.map((thought) => thought.thought_number);
+				add(1, { available_mcp_tools: ['Read'], available_skills: ['commit'] });
+				for (const thoughtNumber of [2, 3, 4, 5]) add(thoughtNumber);
+				expect(carriers('available_mcp_tools')).toEqual([5]);
+				expect(carriers('available_skills')).toEqual([5]);
+
+				// When
+				if (cleared === 'eviction') {
+					const internals = manager as unknown as {
+						_evictSessions(sessionIds: readonly SessionId[]): Promise<void>;
+					};
+					await internals._evictSessions([SESSION_ID]);
+				}
+				await (cleared === 'resetAll' ? manager.resetAll() : manager.resetSession(SESSION_ID));
+
+				// Then
+				for (let thoughtNumber = 1; thoughtNumber <= 9; thoughtNumber++) add(thoughtNumber);
+				expect(manager.getAvailableMcpTools(SESSION_ID)).toBeUndefined();
+				expect(manager.getAvailableSkills(SESSION_ID)).toBeUndefined();
+				expect(carriers('available_mcp_tools')).toEqual([]);
+				expect(carriers('available_skills')).toEqual([]);
+
+				// When: one list is sent again, its position starts from there.
+				add(10, { available_skills: ['review'] });
+				for (const thoughtNumber of [11, 12, 13]) add(thoughtNumber);
+				expect(carriers('available_skills')).toEqual([10]);
+				add(14);
+				expect(carriers('available_skills')).toEqual([14]);
+				expect(carriers('available_mcp_tools')).toEqual([]);
+			}
+		);
 	});
 
 	describe('Flush buffer pipeline', () => {
@@ -1818,6 +1920,13 @@ describe('HistoryManager persistence backlog limit', () => {
 
 		// Then
 		expect(error).toBeInstanceOf(Error);
+
+		// When, Then: only another reset opens it again, and it sends none of the failed thoughts
+		const attempts = fixture.persistence.thoughtAttempts;
+		fixture.persistence.failClear = false;
+		await fixture.manager.resetSession(SESSION_ID);
+		expect(fixture.persistence.thoughtAttempts).toBe(attempts);
+		expect(fixture.manager.getWriteBufferLength()).toBe(0);
 	});
 
 	it('never rejects when persistence is disabled', () => {
@@ -1836,5 +1945,334 @@ describe('HistoryManager persistence backlog limit', () => {
 		// Then
 		expect(errors).toEqual([undefined, undefined, undefined]);
 		expect(manager.getHistoryLength(SESSION_ID)).toBe(3);
+	});
+});
+
+describe('HistoryManager — reads of sessions that do not exist', () => {
+	const UNKNOWN = asSessionId('never-created');
+	const BRANCH = asBranchId('some-branch');
+	type Read = (manager: HistoryManager, sessionId: SessionId) => unknown;
+	/** Every session-scoped read with the result it gives for an unknown name. */
+	const READS: readonly (readonly [name: string, read: Read, empty: unknown])[] = [
+		['getHistory', (manager, id) => manager.getHistory(id), []],
+		['getHistoryHydrated', (manager, id) => manager.getHistoryHydrated(id), []],
+		['getHistoryLength', (manager, id) => manager.getHistoryLength(id), 0],
+		['getBranches', (manager, id) => manager.getBranches(id), {}],
+		['getBranchIds', (manager, id) => manager.getBranchIds(id), []],
+		['getBranch', (manager, id) => manager.getBranch(BRANCH, id), undefined],
+		['branchExists', (manager, id) => manager.branchExists(id, BRANCH), false],
+		['getVerificationTargets', (manager, id) => manager.getVerificationTargets(id), new Map()],
+		['getAvailableMcpTools', (manager, id) => manager.getAvailableMcpTools(id), undefined],
+		['getAvailableSkills', (manager, id) => manager.getAvailableSkills(id), undefined],
+		[
+			'inspectSession',
+			(manager, id) => manager.inspectSession(id),
+			{
+				history: [],
+				branches: {},
+				verificationTargets: new Map(),
+				branchIds: [],
+				availableMcpTools: undefined,
+				availableSkills: undefined,
+			},
+		],
+	];
+
+	function fillToSessionLimit(manager: HistoryManager): string[] {
+		for (let index = 0; index < 100; index++) {
+			manager.addThought(createTestThought({ id: `t-${index}`, session_id: `live-${index}` }));
+		}
+		return manager.getSessionIds();
+	}
+
+	it.each(READS)('%s returns the empty result and creates no session', (_name, read, empty) => {
+		// Given
+		const manager = new HistoryManager();
+
+		// When
+		const result = read(manager, UNKNOWN);
+
+		// Then
+		expect(result).toEqual(empty);
+		expect(manager.getSessionCount()).toBe(0);
+	});
+
+	it.each(READS)(
+		'%s of 200 unknown names at the session limit evicts nothing',
+		(_name, read, empty) => {
+			// Given
+			const manager = new HistoryManager();
+			const live = fillToSessionLimit(manager);
+
+			// When
+			const results = Array.from({ length: 200 }, (_, index) =>
+				read(manager, asSessionId(`typo-${index}`))
+			);
+
+			// Then
+			expect(results).toEqual(results.map(() => empty));
+			expect(manager.getSessionCount()).toBe(100);
+			expect(manager.getSessionIds()).toEqual(live);
+			expect(live.map((sessionId) => manager.getHistoryLength(sessionId))).toEqual(
+				live.map(() => 1)
+			);
+		}
+	);
+
+	it.each(READS)('%s leaves the only session of an owner at its limit alone', (_name, read) => {
+		// Given
+		const manager = new HistoryManager({ maxSessionsPerOwner: 1 });
+		const asAlice = <T>(action: () => T): T =>
+			runWithContext({ requestId: 'request-alice', owner: 'alice' }, action);
+		asAlice(() => manager.addThought(createTestThought({ session_id: 'mine' })));
+
+		// When
+		asAlice(() => read(manager, UNKNOWN));
+
+		// Then
+		expect(manager.getSessionIds()).toEqual(['mine']);
+		expect(asAlice(() => manager.getHistoryLength('mine'))).toBe(1);
+		// The reader did not claim the name either.
+		runWithContext({ requestId: 'request-bob', owner: 'bob' }, () =>
+			manager.addThought(createTestThought({ session_id: UNKNOWN }))
+		);
+		expect(manager.getSessionIds()).toEqual(['mine', UNKNOWN]);
+	});
+
+	it('records nothing in persistence or metrics', async () => {
+		// Given
+		const persistence = new MemoryPersistence();
+		const metrics = new Metrics();
+		const manager = new HistoryManager({ persistence, metrics });
+		const before = metrics.export();
+
+		// When
+		for (const [, read] of READS) read(manager, UNKNOWN);
+		await manager._flushBuffer();
+
+		// Then
+		expect(metrics.export()).toBe(before);
+		expect(manager.getWriteBufferLength()).toBe(0);
+		expect(await persistence.loadAllSessionsForRestore()).toMatchObject({ sessions: [] });
+		await manager.shutdown();
+	});
+
+	it('mutating a returned empty result does not affect the next read', () => {
+		// Given
+		const manager = new HistoryManager();
+		const stray = createTestThought({ id: 'stray', session_id: UNKNOWN });
+
+		// When
+		manager.getHistory(UNKNOWN).push(stray);
+		manager.getHistoryHydrated(UNKNOWN).push(stray);
+		manager.getBranches(UNKNOWN)[BRANCH] = [stray];
+		manager.getBranchIds(UNKNOWN).push(BRANCH);
+		const targets = manager.getVerificationTargets(UNKNOWN);
+		if (targets instanceof Map) targets.set('verifier', 'target');
+
+		// Then
+		for (const sessionId of [UNKNOWN, asSessionId('another-unknown')]) {
+			for (const [, read, empty] of READS) expect(read(manager, sessionId)).toEqual(empty);
+		}
+		manager.addThought(createTestThought({ id: 'real', session_id: UNKNOWN }));
+		expect(manager.getHistory(UNKNOWN).map((thought) => thought.id)).toEqual(['real']);
+		expect(manager.getBranchIds(UNKNOWN)).toEqual([]);
+	});
+
+	it.each(READS.filter(([name]) => name !== 'inspectSession'))(
+		'%s is refused while the missing session resets, evicts or stays quarantined',
+		async (_name, read) => {
+			// Given
+			const lifecycle = new SessionLifecycleCoordinator();
+			const manager = new HistoryManager({ lifecycleCoordinator: lifecycle });
+			const refused = expect.objectContaining({ code: 'SESSION_LIFECYCLE_CLOSED' });
+			const release = Promise.withResolvers<void>();
+
+			// When
+			const resetting = lifecycle.withSessionReset(UNKNOWN, () => release.promise);
+			const evicting = lifecycle.withSessionEviction(asSessionId('leaving'), () => release.promise);
+
+			// Then
+			expect(() => read(manager, UNKNOWN)).toThrowError(refused);
+			expect(() => read(manager, asSessionId('leaving'))).toThrowError(refused);
+			release.reject(new Error('delete failed'));
+			await expect(resetting).rejects.toThrow('delete failed');
+			await expect(evicting).rejects.toThrow('delete failed');
+			expect(() => read(manager, UNKNOWN)).toThrowError(refused);
+			expect(() => read(manager, asSessionId('leaving'))).toThrowError(refused);
+			expect(manager.getSessionCount()).toBe(0);
+		}
+	);
+
+	it('still counts a read of an existing session as use and binds its owner', () => {
+		// Given
+		useFakeTimers();
+		const manager = new HistoryManager();
+		for (let index = 0; index < 100; index++) {
+			manager.addThought(createTestThought({ id: `t-${index}`, session_id: `live-${index}` }));
+			vi.advanceTimersByTime(1);
+		}
+
+		// When
+		const length = runWithContext({ requestId: 'request-alice', owner: 'alice' }, () =>
+			manager.getHistoryLength('live-0')
+		);
+		manager.addThought(createTestThought({ session_id: 'overflow' }));
+
+		// Then
+		expect(length).toBe(1);
+		expect(manager.getSessionIds()).toContain('live-0');
+		expect(manager.getSessionIds()).not.toContain('live-1');
+		expect(() =>
+			runWithContext({ requestId: 'request-bob', owner: 'bob' }, () =>
+				manager.getHistoryLength('live-0')
+			)
+		).toThrowError(expect.objectContaining({ code: 'SESSION_ACCESS_DENIED' }));
+	});
+});
+
+describe.each([
+	{ storage: 'with persistence', persisted: true },
+	{ storage: 'without persistence', persisted: false },
+])('HistoryManager — branch registered with its thought, $storage', ({ persisted }) => {
+	const OLD = asBranchId('old');
+	const KEPT = asBranchId('kept');
+	const NEW = asBranchId('new');
+	const managers = new Set<HistoryManager>();
+
+	afterEach(async () => {
+		for (const manager of managers) await manager.shutdown();
+		managers.clear();
+	});
+
+	/** A saved session at its limit of two branches, `old` being the one to go next. */
+	async function fullSession() {
+		const backend = new MemoryPersistence();
+		const edgeStore = new EdgeStore();
+		const manager = new HistoryManager({
+			persistence: persisted ? backend : null,
+			edgeStore,
+			dagEdges: true,
+			maxBranches: 2,
+		});
+		managers.add(manager);
+		manager.addThought(numbered(1));
+		manager.addThought(numbered(2, { branch_id: OLD, branch_from_thought: 1 }));
+		manager.addThought(numbered(3, { branch_id: KEPT, branch_from_thought: 1 }));
+		await manager.drainSession(SESSION_ID);
+		const surface = async (): Promise<unknown> =>
+			structuredClone({
+				session: manager.inspectSession(SESSION_ID),
+				edges: edgeStore.edgesForSession(SESSION_ID),
+				queued: manager.getWriteBufferLength(),
+				stored: await backend.loadAllSessionsForRestore(),
+			});
+		return { backend, edgeStore, manager, surface };
+	}
+
+	function numbered(thoughtNumber: number, fields: Partial<ThoughtData> = {}): ThoughtData {
+		return createTestThought({
+			id: `t-${thoughtNumber}`,
+			session_id: SESSION_ID,
+			thought_number: thoughtNumber,
+			total_thoughts: 9,
+			...fields,
+		});
+	}
+
+	const refusals: readonly (readonly [string, Partial<ThoughtData>, BranchId, string])[] = [
+		['a taken thought id', { id: asThoughtId('t-1') }, NEW, 'VALIDATION_ERROR'],
+		[
+			'a missing backtrack target',
+			{ thought_type: 'backtrack', backtrack_target: 8 },
+			NEW,
+			'INVALID_BACKTRACK',
+		],
+		['a taken branch name', {}, KEPT, 'VALIDATION_ERROR'],
+		['an empty branch name', {}, asBranchId(''), 'VALIDATION_ERROR'],
+	];
+
+	it.each(refusals)('changes nothing for %s', async (_name, fields, registerBranchId, code) => {
+		// Given
+		const { manager, surface } = await fullSession();
+		const before = await surface();
+
+		// When
+		const add = () => manager.addThought(numbered(4, fields), { registerBranchId });
+
+		// Then
+		expect(add).toThrowError(expect.objectContaining({ code }));
+		await manager.drainSession(SESSION_ID);
+		expect(await surface()).toEqual(before);
+	});
+
+	it('registers no branch for a frozen backtrack, which cannot take its target', async () => {
+		// Given
+		const { manager } = await fullSession();
+		const frozen = Object.freeze(numbered(4, { thought_type: 'backtrack', backtrack_target: 1 }));
+
+		// When
+		const add = () => manager.addThought(frozen, { registerBranchId: NEW });
+
+		// Then
+		expect(add).toThrow(TypeError);
+		expect(manager.getBranchIds(SESSION_ID)).toEqual([OLD, KEPT]);
+		expect(manager.getHistory(SESSION_ID).map((thought) => thought.id)).not.toContain('t-4');
+	});
+
+	it('evicts the oldest branch only once the thought is accepted', async () => {
+		// Given
+		const { backend, manager } = await fullSession();
+		const rejected = numbered(4, { thought_type: 'backtrack', backtrack_target: 8 });
+		expect(() => manager.addThought(rejected, { registerBranchId: NEW })).toThrow();
+		expect(manager.getBranchIds(SESSION_ID)).toEqual([OLD, KEPT]);
+
+		// When
+		manager.addThought(numbered(4), { registerBranchId: NEW });
+		await manager.drainSession(SESSION_ID);
+
+		// Then
+		expect(manager.getBranchIds(SESSION_ID)).toEqual([KEPT, NEW]);
+		expect(manager.getHistory(SESSION_ID).map((thought) => thought.id)).toContain('t-4');
+		expect(await backend.listBranchesForSession(SESSION_ID)).toEqual(persisted ? [KEPT] : []);
+	});
+
+	it('registers before the thought is added, like two separate calls', async () => {
+		// Given: the thought continues the branch that the registration evicts.
+		const together = await fullSession();
+		const separate = await fullSession();
+		const next = { branch_id: OLD, branch_from_thought: 1 };
+
+		// When
+		together.manager.addThought(numbered(4, next), { registerBranchId: NEW });
+		separate.manager.registerBranch(SESSION_ID, NEW);
+		separate.manager.addThought(numbered(4, next));
+
+		// Then
+		expect(together.manager.getBranchIds(SESSION_ID)).toEqual([NEW, OLD]);
+		expect(together.manager.getBranch(OLD, SESSION_ID)?.map((thought) => thought.id)).toEqual([
+			't-4',
+		]);
+		for (const { manager } of [together, separate]) await manager.drainSession(SESSION_ID);
+		const withoutTimes = async ({ backend, edgeStore, manager }: typeof together) => ({
+			session: manager.inspectSession(SESSION_ID),
+			edges: edgeStore.edgesForSession(SESSION_ID).map(({ from, to, kind }) => [from, to, kind]),
+			branches: await backend.listBranchesForSession(SESSION_ID),
+		});
+		expect(await withoutTimes(together)).toEqual(await withoutTimes(separate));
+	});
+
+	it.each([NEW, asBranchId('')])('creates no session when the name %j is refused', (name) => {
+		// Given
+		const manager = new HistoryManager({ persistence: persisted ? new MemoryPersistence() : null });
+		managers.add(manager);
+		const target = { thought_type: 'backtrack', backtrack_target: 8 } as const;
+
+		// When
+		const add = () => manager.addThought(numbered(1, target), { registerBranchId: name });
+
+		// Then
+		expect(add).toThrow();
+		expect(manager.getSessionIds()).toEqual([]);
 	});
 });

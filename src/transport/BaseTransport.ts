@@ -12,14 +12,18 @@
  *
  * **Rate Limiting:**
  * - Tracks requests per IP address within a time window
+ * - Takes the address from `X-Forwarded-For` only behind known proxies (`trustProxyHops`)
  * - Returns 429 Too Many Requests when limit exceeded
+ * - Remembers a fixed number of clients: a full table forgets a client that is still under its
+ *   limit, never one that is over it
  * - Can be disabled via `enableRateLimit: false`
  */
 
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { isIP } from 'node:net';
 import type { HealthChecker } from '../health/HealthChecker.js';
 import type { Logger, LogLevel } from '../logger/StructuredLogger.js';
-import { SESSION_ID_PATTERN, MAX_SESSION_ID_LENGTH } from '../core/ids.js';
+import { SESSION_ID_PATTERN, MAX_SESSION_ID_LENGTH } from '../contracts/ids.js';
 import type { McpServer } from 'tmcp';
 
 /**
@@ -46,6 +50,31 @@ class NoopLogger implements Logger {
 const RATE_LIMIT_REQUESTS = 100;
 const RATE_LIMIT_WINDOW_MS = 60 * 1000; // 1 minute
 
+/** Most clients the rate limiter remembers at a time. */
+const MAX_RATE_LIMIT_ENTRIES = 10_000;
+
+/** Longest stored key. Real addresses are shorter, so only made-up values are cut. */
+const MAX_RATE_LIMIT_KEY_LENGTH = 64;
+
+type RateLimitRecord = { count: number; resetTime: number };
+
+/**
+ * The key a client is counted under.
+ *
+ * A cut key stands for every value that starts with it. All of them share one count, so a client
+ * gains nothing by changing the end of a long value.
+ *
+ * The key is a copy, because a slice of a header can keep the whole header in memory.
+ */
+function rateLimitKey(client: string): string {
+	return Buffer.from(client.slice(0, MAX_RATE_LIMIT_KEY_LENGTH)).toString();
+}
+
+function assertProxyHops(hops: number): number {
+	if (Number.isSafeInteger(hops) && hops >= 0) return hops;
+	throw new RangeError(`trustProxyHops must be a non-negative safe integer, got ${hops}`);
+}
+
 export interface TransportOptions {
 	readonly port?: number;
 	readonly host?: string;
@@ -54,6 +83,13 @@ export interface TransportOptions {
 	readonly enableCors?: boolean;
 	readonly enableRateLimit?: boolean;
 	readonly maxRequestsPerMinute?: number;
+	/**
+	 * Number of proxies in front of this server that append to `X-Forwarded-For`. The rate limiter
+	 * then counts clients by the entry that the outermost of them wrote. With more hops than there are
+	 * proxies, clients can choose the address they are counted under.
+	 * @default 0 (the header is ignored)
+	 */
+	readonly trustProxyHops?: number;
 	readonly logger?: Logger;
 	readonly healthChecker?: HealthChecker;
 }
@@ -66,7 +102,13 @@ export abstract class BaseTransport {
 	protected _rateLimitEnabled: boolean;
 	protected _maxRequestsPerMinute: number;
 	protected _allowedHosts: Set<string>;
-	protected _rateLimitMap: Map<string, { count: number; resetTime: number }> = new Map();
+	private readonly _trustProxyHops: number;
+	private _warnedOfProxyHeader = false;
+	/** Clients that may still send in their window, oldest window first. */
+	protected _rateLimitMap: Map<string, RateLimitRecord> = new Map();
+	/** Clients that used up their window. A key is in at most one of the two maps. */
+	protected _rateLimitBlocked: Map<string, RateLimitRecord> = new Map();
+	private _oldestRateLimitKeys: MapIterator<string> | null = null;
 	protected _rateLimitCleanupIntervalId: NodeJS.Timeout | null = null;
 	protected _wasHostExplicitlySet: boolean;
 	/** Shutdown state for graceful shutdown. */
@@ -83,6 +125,7 @@ export abstract class BaseTransport {
 		this._rateLimitEnabled = options.enableRateLimit ?? true;
 		this._maxRequestsPerMinute = options.maxRequestsPerMinute ?? RATE_LIMIT_REQUESTS;
 		this._allowedHosts = this._buildAllowedHosts(options.allowedHosts);
+		this._trustProxyHops = assertProxyHops(options.trustProxyHops ?? 0);
 		this._isShuttingDown = false;
 		this._logger = options.logger ?? new NoopLogger();
 		this._healthChecker = options.healthChecker ?? null;
@@ -117,6 +160,9 @@ export abstract class BaseTransport {
 	/**
 	 * Check rate limit for a given IP address.
 	 *
+	 * Looks only at the caller's own entry, so the cost does not grow with the number of clients.
+	 * Expired entries of other clients are left to the cleanup interval.
+	 *
 	 * @param ip - The IP address to check
 	 * @returns true if rate limit exceeded, false otherwise
 	 */
@@ -125,30 +171,62 @@ export abstract class BaseTransport {
 			return false;
 		}
 
+		const key = rateLimitKey(ip);
 		const now = Date.now();
-		this._cleanupExpiredRateLimitEntries(now);
-		const record = this._rateLimitMap.get(ip);
-
-		if (!record || now > record.resetTime) {
-			this._rateLimitMap.set(ip, {
-				count: 1,
-				resetTime: now + RATE_LIMIT_WINDOW_MS,
-			});
-			return false;
-		}
-
-		if (record.count >= this._maxRequestsPerMinute) {
+		const blocked = this._rateLimitBlocked.get(key);
+		if (blocked && now < blocked.resetTime) {
 			return true; // Rate limit exceeded
 		}
 
+		let record = this._rateLimitMap.get(key);
+		if (!record || now >= record.resetTime) {
+			this._rateLimitBlocked.delete(key);
+			this._rateLimitMap.delete(key);
+			if (!this._hasRoomForClient()) {
+				return true;
+			}
+			record = { count: 0, resetTime: now + RATE_LIMIT_WINDOW_MS };
+			this._rateLimitMap.set(key, record);
+		}
+
 		record.count++;
+		if (record.count >= this._maxRequestsPerMinute) {
+			this._rateLimitMap.delete(key);
+			this._rateLimitBlocked.set(key, record);
+		}
 		return false;
 	}
 
-	protected _cleanupExpiredRateLimitEntries(now = Date.now()): void {
-		for (const [ip, record] of this._rateLimitMap.entries()) {
-			if (record.resetTime <= now) {
-				this._rateLimitMap.delete(ip);
+	/**
+	 * Find or make room for one more client.
+	 *
+	 * A full table forgets the client with the oldest window among those under their limit. That
+	 * client starts a new count, which is no new way around the limit: it takes another client name to
+	 * push it out, and every name has a count of its own anyway. Blocked clients are never forgotten
+	 * early, so filling the table frees nobody. While every entry belongs to a blocked client, a new
+	 * client is refused until the cleanup interval removes expired entries.
+	 */
+	private _hasRoomForClient(): boolean {
+		if (this._rateLimitMap.size + this._rateLimitBlocked.size < MAX_RATE_LIMIT_ENTRIES) {
+			return true;
+		}
+		// One iterator stays at the front of the map. A new one would step over every removed entry.
+		this._oldestRateLimitKeys ??= this._rateLimitMap.keys();
+		const oldest = this._oldestRateLimitKeys.next();
+		if (oldest.done) {
+			this._oldestRateLimitKeys = null;
+			return false;
+		}
+		return this._rateLimitMap.delete(oldest.value);
+	}
+
+	protected _cleanupExpiredRateLimitEntries(): void {
+		const now = Date.now();
+		for (const clients of [this._rateLimitMap, this._rateLimitBlocked]) {
+			for (const [key, record] of clients) {
+				if (record.resetTime <= now) {
+					clients.delete(key);
+				}
 			}
 		}
 	}
@@ -161,6 +239,8 @@ export abstract class BaseTransport {
 		this._rateLimitCleanupIntervalId = setInterval(() => {
 			this._cleanupExpiredRateLimitEntries();
 		}, RATE_LIMIT_WINDOW_MS);
+		// A transport that failed to listen must not keep its process alive.
+		this._rateLimitCleanupIntervalId.unref();
 	}
 
 	protected _stopRateLimitCleanup(): void {
@@ -173,16 +253,35 @@ export abstract class BaseTransport {
 	/**
 	 * Get client IP address from request.
 	 *
+	 * Every proxy appends the address it was called from to `X-Forwarded-For`, so only the last
+	 * `trustProxyHops` entries come from trusted proxies. The client can send any others itself. When
+	 * the entry of the outermost trusted proxy is missing or no address, the connection counts.
+	 *
 	 * @param req - The incoming request
 	 * @returns The client IP address
 	 */
 	protected getClientIp(req: IncomingMessage): string {
 		const forwardedFor = req.headers['x-forwarded-for'];
-		if (forwardedFor && typeof forwardedFor === 'string') {
-			return forwardedFor.split(',')[0]!.trim();
+		if (typeof forwardedFor === 'string') {
+			if (this._trustProxyHops === 0) {
+				this._warnOfIgnoredProxyHeader();
+			} else {
+				const client = forwardedFor.split(',').at(-this._trustProxyHops)?.trim();
+				if (client !== undefined && isIP(client) !== 0) return client;
+			}
 		}
 		const remoteAddress = req.socket.remoteAddress;
 		return remoteAddress || 'unknown';
+	}
+
+	/** Tells an operator with a proxy, once, that all clients behind it share one count. */
+	private _warnOfIgnoredProxyHeader(): void {
+		if (!this._rateLimitEnabled || this._warnedOfProxyHeader) return;
+		this._warnedOfProxyHeader = true;
+		this.log(
+			'warn',
+			'Ignoring X-Forwarded-For: the rate limiter counts clients by the address of their connection. Behind a proxy, set trustProxyHops (TRACELATTICE_TRUST_PROXY_HOPS for the CLI) to the number of proxies.'
+		);
 	}
 
 	/**
@@ -278,17 +377,11 @@ export abstract class BaseTransport {
 	 * @param meta - Optional metadata
 	 */
 	protected log(
-		level: 'info' | 'warn' | 'error',
+		level: LogLevel,
 		message: string,
 		meta?: Record<string, unknown>
 	): void {
-		if (level === 'info') {
-			this._logger.info(message, meta);
-		} else if (level === 'warn') {
-			this._logger.warn(message, meta);
-		} else {
-			this._logger.error(message, meta);
-		}
+		this._logger[level](message, meta);
 	}
 
 	/**

@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type {
 	PersistedBranchRecord,
 	PersistedSessionRecord,
@@ -16,6 +16,7 @@ import {
 } from '../../contracts/ids.js';
 import { runWithContext } from '../../context/RequestContext.js';
 import { HistoryManager } from '../../core/HistoryManager.js';
+import { SessionLifecycleCoordinator } from '../../core/SessionLifecycleCoordinator.js';
 import { SessionLock } from '../../core/SessionLock.js';
 import { ThoughtEvaluator } from '../../core/ThoughtEvaluator.js';
 import { ThoughtFormatter } from '../../core/ThoughtFormatter.js';
@@ -87,6 +88,7 @@ function manager(
 		readonly maxHistorySize?: number;
 		readonly maxBranchSize?: number;
 		readonly maxBranches?: number;
+		readonly lifecycleCoordinator?: SessionLifecycleCoordinator;
 	} = {}
 ): HistoryManager {
 	const value = new HistoryManager({
@@ -543,7 +545,7 @@ describe('Task 10 partitioned startup restore', () => {
 			persistence.calls.filter(
 				(call) => call.startsWith('save-branch:') || call.startsWith('delete-branch:')
 			)
-		).toEqual([`save-branch:${sessionId}:${branchB}`, `delete-branch:${sessionId}:${branchA}`]);
+		).toEqual([`delete-branch:${sessionId}:${branchA}`]);
 		expect(await persistence.listBranchesForSession(sessionId)).toEqual([branchB]);
 	});
 
@@ -569,9 +571,176 @@ describe('Task 10 partitioned startup restore', () => {
 			persistence.calls.filter(
 				(call) => call.startsWith('save-branch:') || call.startsWith('delete-branch:')
 			)
-		).toEqual([`save-branch:${sessionId}:${retained}`, `delete-branch:${sessionId}:${excluded}`]);
+		).toEqual([`delete-branch:${sessionId}:${excluded}`]);
 		expect(await persistence.loadBranchForSession(sessionId, retained)).toEqual([]);
 		expect(await persistence.loadBranchForSession(sessionId, excluded)).toBeUndefined();
+	});
+
+	it.each([
+		{ first: 'accepted thought', writes: ['save-thought'] },
+		{ first: 'explicit flush', writes: [] },
+	])('writes every branch the restore changed once, with the first $first', async ({ writes }) => {
+		// Given: `a` is over the branch limit, `b` over the size limit, `c` lacks a retraction. The copy
+		// of its target in `a` lacks it as well, so `c` can be saved only once `a` is deleted.
+		const sessionId = asSessionId('changed-by-restore');
+		const [excluded, trimmed, repaired, untouched] = ['a', 'b', 'c', 'd'].map((name) =>
+			asBranchId(name)
+		) as [BranchId, BranchId, BranchId, BranchId];
+		const persistence = new RecordingPersistence();
+		await persistence.saveThoughtForSession(sessionId, thought(sessionId, 1));
+		for (const [branchId, numbers] of [
+			[excluded, [2, 6]],
+			[trimmed, [3, 4, 5]],
+			[repaired, [6]],
+			[untouched, [7]],
+		] as const) {
+			const branch = numbers.map((number) => thought(sessionId, number));
+			await persistence.saveBranchForSession(sessionId, branchId, branch);
+		}
+		await persistence.saveThoughtForSession(
+			sessionId,
+			thought(sessionId, 8, { thought_type: 'backtrack', backtrack_target: 6 })
+		);
+		const limits = { maxBranches: 3, maxBranchSize: 2 };
+		const mutations = (): string[] =>
+			persistence.calls
+				.splice(0)
+				.filter((call) => /^(save|delete|clear)/.test(call))
+				.map((call) => call.replace(`:${sessionId}`, ''));
+		const history = manager(persistence, limits);
+		mutations();
+
+		// When
+		await history.loadFromPersistence();
+		const afterRestore = mutations();
+		if (writes.length > 0) history.addThought(thought(sessionId, 9));
+		await history._flushBuffer();
+		const afterFirst = mutations();
+		history.addThought(thought(sessionId, 10));
+		await history._flushBuffer();
+		const afterSecond = mutations();
+		const live = structuredClone(history.inspectSession(sessionId).branches);
+
+		// Then
+		expect(afterRestore).toEqual([]);
+		expect(afterFirst.toSorted()).toEqual(
+			['delete-branch:a', 'save-branch:b', 'save-branch:c', ...writes].toSorted()
+		);
+		expect(afterSecond).toEqual(['save-thought']);
+		expect(live[trimmed]?.map((entry) => entry.thought_number)).toEqual([4, 5]);
+		expect(live[repaired]?.map((entry) => entry.retracted)).toEqual([true]);
+		expect(await persistence.listBranchesForSession(sessionId)).toEqual(['b', 'c', 'd']);
+		mutations();
+
+		// When
+		const restarted = manager(persistence, limits);
+		await restarted.loadFromPersistence();
+		await restarted._flushBuffer();
+
+		// Then
+		expect(restarted.inspectSession(sessionId).branches).toEqual(live);
+		expect(mutations()).toEqual([]);
+	});
+
+	it('flushes healthy sessions next to a quarantined one that is over its branch limit', async () => {
+		// Given
+		const quarantined = asSessionId('a-quarantined');
+		const restored = asSessionId('b-restored');
+		const fresh = asSessionId('c-fresh');
+		const branchA = asBranchId('a');
+		const branchB = asBranchId('b');
+		const persistence = new RecordingPersistence();
+		for (const sessionId of [quarantined, restored]) {
+			for (const [index, branchId] of [branchA, branchB].entries()) {
+				await persistence.saveBranchForSession(sessionId, branchId, [
+					thought(sessionId, index + 1, { branch_id: branchId }),
+				]);
+			}
+		}
+		const lifecycleCoordinator = new SessionLifecycleCoordinator();
+		const history = manager(persistence, { maxBranches: 1, lifecycleCoordinator });
+		await history.loadFromPersistence();
+		const clear = vi
+			.spyOn(persistence, 'clearSession')
+			.mockRejectedValueOnce(new Error('clear failed once'));
+		await expect(history.resetSession(quarantined)).rejects.toThrow('clear failed once');
+		history.addThought(thought(fresh, 1));
+		persistence.calls.length = 0;
+
+		// When
+		const flushed = history._flushBuffer();
+
+		// Then
+		await expect(flushed).rejects.toMatchObject({
+			code: 'PERSISTENCE_SESSION_ADMISSION_CLOSED',
+			sessionId: quarantined,
+		});
+		expect(persistence.calls.toSorted()).toEqual([
+			`delete-branch:${restored}:${branchA}`,
+			`save-thought:${fresh}`,
+		]);
+		expect(lifecycleCoordinator.phaseFor(quarantined)).toBe('reset_failed');
+
+		// A later flush sends nothing twice and still reports the quarantined session.
+		persistence.calls.length = 0;
+		await expect(history._flushBuffer()).rejects.toMatchObject({ sessionId: quarantined });
+		expect(persistence.calls).toEqual([]);
+
+		// Only a successful reset lifts the quarantine, and it leaves nothing to reconcile.
+		await history.resetSession(quarantined);
+		expect(clear).toHaveBeenCalledTimes(2);
+		await expect(history._flushBuffer()).resolves.toBeUndefined();
+	});
+
+	it('keeps the unsaved work of a quarantined session out of every flush', async () => {
+		// Given: a session loses the disk before its reset, which fails as well
+		const quarantined = asSessionId('a-unsaved');
+		const healthy = asSessionId('b-healthy');
+		const branchId = asBranchId('a-branch');
+		const persistence = new RecordingPersistence();
+		await persistence.saveThoughtForSession(quarantined, thought(quarantined, 1));
+		const lifecycleCoordinator = new SessionLifecycleCoordinator();
+		const history = manager(persistence, { lifecycleCoordinator, edgeStore: new EdgeStore() });
+		await history.loadFromPersistence();
+		vi.spyOn(persistence, 'saveThoughtForSession').mockRejectedValueOnce(new Error('disk lost'));
+		const clear = vi
+			.spyOn(persistence, 'clearSession')
+			.mockRejectedValueOnce(new Error('clear failed once'));
+		for (const accepted of [
+			thought(quarantined, 2),
+			thought(quarantined, 3, { branch_from_thought: 1, branch_id: branchId }),
+		]) {
+			history.addThought(accepted);
+		}
+		await expect(history.resetSession(quarantined)).rejects.toThrow('clear failed once');
+		history.addThought(thought(healthy, 1));
+		persistence.calls.length = 0;
+
+		// When
+		const flushed = history._flushBuffer();
+
+		// Then
+		await expect(flushed).rejects.toMatchObject({
+			code: 'PERSISTENCE_DRAIN',
+			withheldSessions: [quarantined],
+			failures: [{ sessionId: quarantined, cause: { message: 'disk lost' } }],
+		});
+		await expect(history._flushBuffer()).rejects.toMatchObject({ code: 'PERSISTENCE_DRAIN' });
+		await expect(history.drainSession(healthy)).resolves.toBeUndefined();
+		expect(persistence.calls).toEqual([`save-thought:${healthy}`]);
+		expect(lifecycleCoordinator.phaseFor(quarantined)).toBe('reset_failed');
+
+		// When: the reset succeeds
+		persistence.calls.length = 0;
+		await history.resetSession(quarantined);
+
+		// Then: it discarded the work, and the session starts again
+		expect(clear).toHaveBeenCalledTimes(2);
+		expect(persistence.calls.filter((call) => call.startsWith('save-'))).toEqual([]);
+		await expect(history._flushBuffer()).resolves.toBeUndefined();
+		history.addThought(thought(quarantined, 1));
+		await history._flushBuffer();
+		expect(await persistence.loadHistoryForSession(quarantined)).toHaveLength(1);
 	});
 
 	it('drops a restored edge with a missing source without mutating persistence', async () => {
@@ -1003,6 +1172,8 @@ describe('Task 10 partitioned startup restore', () => {
 			expect(edgeStore.edgesForSession(sessionB)).toHaveLength(1);
 			expect(summaryStore.forSession(sessionA)).toHaveLength(1);
 			expect(await readFile(snapshotPath)).toEqual(before);
+			// The final flush writes the trimmed branch, so the backend closes after it.
+			await history.shutdown();
 			await reopened.close();
 		} finally {
 			await rm(root, { recursive: true, force: true });
@@ -1218,3 +1389,244 @@ describe('Task 10 partitioned startup restore', () => {
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+
+type ListField = 'available_mcp_tools' | 'available_skills';
+
+interface ListBackend {
+	readonly name: string;
+	/** Opens what `root` holds; Memory has only the instance the test keeps. */
+	readonly open: (root: string, maxHistorySize: number) => Promise<PersistenceBackend>;
+}
+
+const listBackends: readonly ListBackend[] = [
+	{
+		name: 'File',
+		open: async (dataDir, maxHistorySize) =>
+			await FilePersistence.create({ dataDir, maxHistorySize }),
+	},
+	{
+		name: 'SQLite',
+		open: async (root, maxHistorySize) =>
+			await SqlitePersistence.create({ dbPath: join(root, 'history.db'), maxHistorySize }),
+	},
+];
+const memoryBackend = (): ListBackend => {
+	let kept: MemoryPersistence | undefined;
+	return {
+		name: 'Memory',
+		open: async (_root, maxHistorySize) => (kept ??= new MemoryPersistence({ maxHistorySize })),
+	};
+};
+
+/** A session on one backend that can be restarted, on other limits as well. */
+class ListedSession {
+	static readonly SESSION = asSessionId('listed');
+	private _backend: PersistenceBackend | undefined;
+	private _history: HistoryManager | undefined;
+
+	constructor(
+		private readonly _open: ListBackend['open'],
+		private readonly _root: string
+	) {}
+
+	get history(): HistoryManager {
+		if (this._history === undefined) throw new Error('the session is not started');
+		return this._history;
+	}
+
+	async start(limits: { stored: number; live?: number }): Promise<void> {
+		await this.stop();
+		this._backend = await this._open(this._root, limits.stored);
+		this._history = new HistoryManager({
+			persistence: this._backend,
+			persistenceHistorySize: limits.stored,
+			persistenceFlushInterval: 60_000,
+			maxHistorySize: limits.live,
+		});
+		await this._history.loadFromPersistence();
+	}
+
+	/** Saves everything and closes the backend, except Memory, which would lose it. */
+	async stop(): Promise<void> {
+		await this._history?.shutdown();
+		if (!(this._backend instanceof MemoryPersistence)) await this._backend?.close();
+		this._history = undefined;
+		this._backend = undefined;
+	}
+
+	async add(number: number, fields: Partial<ThoughtData> = {}): Promise<void> {
+		this.history.addThought(thought(ListedSession.SESSION, number, fields));
+		await this.history._flushBuffer();
+	}
+
+	async stored(): Promise<readonly ThoughtData[]> {
+		return (await this._backend?.loadHistoryForSession(ListedSession.SESSION)) ?? [];
+	}
+
+	/** Numbers of the stored thoughts that carry the list. */
+	async carriers(field: ListField): Promise<number[]> {
+		return (await this.stored())
+			.filter((stored) => stored[field] !== undefined)
+			.map((stored) => stored.thought_number);
+	}
+
+	lists(): { tools: string[] | undefined; skills: string[] | undefined } {
+		return {
+			tools: this.history.getAvailableMcpTools(ListedSession.SESSION),
+			skills: this.history.getAvailableSkills(ListedSession.SESSION),
+		};
+	}
+
+	/** The lists that a second server started on the same stored state would know. */
+	async listsAfterRestart(): Promise<ReturnType<ListedSession['lists']>> {
+		const reader = new ListedSession(async () => {
+			const persistence = new MemoryPersistence();
+			for (const stored of await this.stored()) {
+				await persistence.saveThoughtForSession(ListedSession.SESSION, stored);
+			}
+			return persistence;
+		}, this._root);
+		await reader.start({ stored: 10_000 });
+		const lists = reader.lists();
+		await reader.stop();
+		return lists;
+	}
+}
+
+describe.each([memoryBackend, ...listBackends.map((backend) => () => backend)])(
+	'tool and skill lists in stored history (%#)',
+	(backendFor) => {
+		const backend = backendFor();
+		const NONE = { tools: undefined, skills: undefined };
+		const FIRST = { available_mcp_tools: ['Read', 'Grep'], available_skills: ['commit'] };
+		let root: string;
+		let session: ListedSession;
+
+		beforeEach(async () => {
+			root = await mkdtemp(join(tmpdir(), 'tracelattice-lists-'));
+			session = new ListedSession(backendFor().open, root);
+		});
+		afterEach(async () => {
+			await session.stop();
+			await rm(root, { recursive: true, force: true });
+		});
+
+		it.each([
+			{ restartEvery: 1, restarts: 'before every thought' },
+			{ restartEvery: 3, restarts: 'before every third thought' },
+			{ restartEvery: 100, restarts: 'never' },
+		])(
+			`${backend.name}: knows both lists after every save when restarted $restarts`,
+			async ({ restartEvery }) => {
+				// Given: storage keeps four thoughts, live state far more; only a branch keeps the first.
+				const limits = { stored: 4 };
+				await session.start(limits);
+				expect(session.lists()).toEqual(NONE);
+				await session.add(1, { ...FIRST, branch_id: asBranchId('b'), branch_from_thought: 1 });
+				const current = { tools: ['Read', 'Grep'], skills: ['commit'] };
+
+				for (let number = 2; number <= 16; number++) {
+					// When
+					if (number % restartEvery === 0) await session.start(limits);
+					const changes = number === 7 ? { available_mcp_tools: ['Bash'] } : {};
+					if (number === 7) current.tools = ['Bash'];
+					await session.add(number, changes);
+
+					// Then
+					expect(session.lists(), `thought ${number}`).toEqual(current);
+					expect(await session.listsAfterRestart(), `thought ${number}`).toEqual(current);
+				}
+				expect(await session.stored()).toHaveLength(4);
+				expect(await session.carriers('available_mcp_tools')).toEqual([15]);
+				expect(await session.carriers('available_skills')).toEqual([13]);
+			}
+		);
+
+		it(`${backend.name}: stores each list on one thought while its carrier is kept`, async () => {
+			await session.start({ stored: 200 });
+			await session.add(1, FIRST);
+			for (let number = 2; number <= 150; number++) await session.add(number);
+
+			expect(await session.stored()).toHaveLength(150);
+			expect(await session.carriers('available_mcp_tools')).toEqual([1]);
+			expect(await session.carriers('available_skills')).toEqual([1]);
+		});
+
+		it(`${backend.name}: finds a carrier older than a live limit that was lowered`, async () => {
+			// Given
+			await session.start({ stored: 100, live: 100 });
+			await session.add(1, FIRST);
+			for (let number = 2; number <= 30; number++) await session.add(number);
+
+			// When
+			await session.start({ stored: 100, live: 5 });
+
+			// Then
+			const expected = { tools: ['Read', 'Grep'], skills: ['commit'] };
+			const live = (): readonly ThoughtData[] => session.history.getHistory(ListedSession.SESSION);
+			expect(session.lists()).toEqual(expected);
+			expect(live().map((entry) => entry.available_mcp_tools)).toEqual(Array(5).fill(undefined));
+
+			// When
+			await session.add(31);
+			await session.start({ stored: 100, live: 5 });
+
+			// Then
+			expect(session.lists()).toEqual(expected);
+			expect(live().at(-1)).toMatchObject(FIRST);
+			expect(await session.carriers('available_skills')).toEqual([1, 31]);
+		});
+
+		it(`${backend.name}: loads rows that repeat the lists and stops repeating them`, async () => {
+			// Given: an older version stored both lists on every thought.
+			const rows = [1, 2, 3, 4].map((number) => thought(ListedSession.SESSION, number, FIRST));
+			const older = await backendFor().open(root, 4);
+			for (const row of rows) await older.saveThoughtForSession(ListedSession.SESSION, row);
+			if (older instanceof MemoryPersistence) session = new ListedSession(async () => older, root);
+			else await older.close();
+
+			// When
+			await session.start({ stored: 4 });
+
+			// Then
+			expect(session.history.getHistory(ListedSession.SESSION)).toEqual(rows);
+			expect(await session.stored()).toEqual(rows);
+			expect(session.lists()).toEqual({ tools: ['Read', 'Grep'], skills: ['commit'] });
+
+			// When
+			for (const number of [5, 6, 7]) await session.add(number);
+			expect(await session.carriers('available_mcp_tools')).toEqual([4]);
+			await session.add(8);
+
+			// Then
+			expect(await session.carriers('available_mcp_tools')).toEqual([8]);
+			expect(await session.listsAfterRestart()).toEqual(session.lists());
+		});
+	}
+);
+
+it.each(listBackends)(
+	'$name: carries the lists on when the stored limit was lowered',
+	async ({ open }) => {
+		const root = await mkdtemp(join(tmpdir(), 'tracelattice-lists-'));
+		const session = new ListedSession(open, root);
+		try {
+			// Given
+			await session.start({ stored: 100 });
+			await session.add(1, { available_mcp_tools: ['Read'] });
+			await session.add(2, { available_skills: ['commit'] });
+			for (let number = 3; number <= 20; number++) await session.add(number);
+
+			// When: the next save drops all but the last three thoughts.
+			await session.start({ stored: 3 });
+			await session.add(21);
+
+			// Then
+			expect(await session.stored()).toHaveLength(3);
+			expect(await session.listsAfterRestart()).toEqual({ tools: ['Read'], skills: ['commit'] });
+		} finally {
+			await session.stop();
+			await rm(root, { recursive: true, force: true });
+		}
+	}
+);

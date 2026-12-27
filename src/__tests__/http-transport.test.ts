@@ -157,6 +157,17 @@ describe('HttpTransport', () => {
 		expect(secondResponse.body).toContain('Too many requests');
 	});
 
+	it('counts a client by its connection, whatever X-Forwarded-For says', async () => {
+		const answers: number[] = [];
+		for (const address of ['1.2.3.4', '5.6.7.8']) {
+			const headers = { 'x-forwarded-for': address };
+			answers.push(
+				(await httpRequest({ port, method: 'GET', path: '/metrics', headers })).statusCode
+			);
+		}
+		expect(answers).toEqual([200, 429]);
+	});
+
 	it('handles OPTIONS preflight with CORS headers', async () => {
 		const response = await httpRequest({
 			port,
@@ -333,5 +344,49 @@ describe('HttpTransport bounded stop', () => {
 		close.mockRestore();
 		server.closeAllConnections();
 		await new Promise<void>((resolve) => server.close(() => resolve()));
+	});
+});
+
+describe('HttpTransport request metric labels', () => {
+	const JSON_RPC_BODY = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} });
+
+	it.each([
+		{ method: 'GET', url: '/health', labels: { method: 'GET', path: '/health' } },
+		{ method: 'GET', url: '/health?probe=1', labels: { method: 'GET', path: '/health' } },
+		{ method: 'GET', url: '/ready?probe=2', labels: { method: 'GET', path: '/ready' } },
+		{ method: 'GET', url: '/metrics', labels: { method: 'GET', path: '/metrics' } },
+		{ method: 'POST', url: '/messages', labels: { method: 'POST', path: '/messages' } },
+		{ method: 'POST', url: '/messages?token=a?b', labels: { method: 'POST', path: '/messages' } },
+		{ method: 'OPTIONS', url: '/messages', labels: { method: 'OPTIONS', path: '/messages' } },
+		{ method: 'GET', url: '/', labels: { method: 'GET', path: 'other' } },
+		{ method: 'GET', url: '/health/', labels: { method: 'GET', path: 'other' } },
+		{ method: 'POST', url: '/wp-login.php?x=1', labels: { method: 'POST', path: 'other' } },
+		{ method: 'DELETE', url: '/messages', labels: { method: 'other', path: '/messages' } },
+		{ method: 'PROPFIND', url: '/backup', labels: { method: 'other', path: 'other' } },
+	])('counts $method $url once under $labels', async ({ method, url, labels }) => {
+		const metrics = new Metrics();
+		const transport = new HttpTransport({ port: 0, host: '127.0.0.1', metrics });
+		await transport.connect(createMockMcpServer());
+
+		try {
+			await httpRequest({
+				port: getListeningPort(transport),
+				method,
+				path: url,
+				...(method === 'POST' ? { body: JSON_RPC_BODY } : {}),
+			});
+		} finally {
+			await transport.stop();
+		}
+
+		const lines = metrics.export().split('\n');
+		expect(lines.filter((line) => line.startsWith('http_transport_requests_total{'))).toEqual([
+			`http_transport_requests_total{transport="http",method="${labels.method}",path="${labels.path}"} 1`,
+		]);
+		expect(
+			lines.filter((line) => line.startsWith('http_transport_request_duration_seconds_count'))
+		).toEqual([
+			`http_transport_request_duration_seconds_count{transport="http",path="${labels.path}"} 1`,
+		]);
 	});
 });

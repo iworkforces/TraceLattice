@@ -1,18 +1,23 @@
 import { describe, expect, it } from 'vitest';
 import * as v from 'valibot';
+import type { ToolAwareSequentialThinkingServer } from '../../lib.js';
 import { HttpTransport } from '../../transport/HttpTransport.js';
 import { StreamableHttpTransport } from '../../transport/StreamableHttpTransport.js';
 import {
 	ECHO_INPUT,
 	EchoObservationSchema,
 	INITIALIZE_PARAMS,
+	PER_REQUEST_META,
 	ProtocolFixtureError,
 	ToolCallResultSchema,
 	ToolListResultSchema,
 	createProtocolServer,
+	createThoughtProtocolServer,
 	getListeningPort,
 	postJson,
 	postJsonChunks,
+	postThought,
+	type JsonRpcRequest,
 	type JsonRpcResponse,
 	type NetworkTransport,
 	type RequestId,
@@ -53,6 +58,20 @@ const ADAPTER_CASES = [
 				host: '127.0.0.1',
 				enableRateLimit: false,
 				stateful: true,
+				...(maxBodySize === undefined ? {} : { maxBodySize }),
+			}),
+	},
+	{
+		name: 'stateless Streamable HTTP',
+		path: '/mcp',
+		notificationStatus: 202,
+		stateful: false,
+		create: (maxBodySize) =>
+			new StreamableHttpTransport({
+				port: 0,
+				host: '127.0.0.1',
+				enableRateLimit: false,
+				stateful: false,
 				...(maxBodySize === undefined ? {} : { maxBodySize }),
 			}),
 	},
@@ -187,6 +206,22 @@ async function runNetworkContract(adapterCase: AdapterCase): Promise<void> {
 	}
 }
 
+/** Upper bound for the answer to any invalid request, whatever the request contained. */
+const MAX_INVALID_REQUEST_ANSWER = 4096;
+
+async function withEchoServer(
+	adapterCase: AdapterCase,
+	run: (endpoint: string) => Promise<void>
+): Promise<void> {
+	const transport = adapterCase.create();
+	await transport.connect(createProtocolServer().server);
+	try {
+		await run(`http://127.0.0.1:${getListeningPort(transport)}${adapterCase.path}`);
+	} finally {
+		await transport.stop(1_000);
+	}
+}
+
 describe.each(ADAPTER_CASES)('$name initialized wire contract', (adapterCase) => {
 	it('lists and calls tools while rejecting invalid requests without handler effects', async () => {
 		await runNetworkContract(adapterCase);
@@ -219,7 +254,170 @@ describe.each(ADAPTER_CASES)('$name initialized wire contract', (adapterCase) =>
 			await transport.stop(1_000);
 		}
 	});
+
+	it('answers megabytes of invalid JSON-RPC with a small error that quotes nothing', async () => {
+		await withEchoServer(adapterCase, async (endpoint) => {
+			const marker = 'received-value-marker';
+			const filler = marker.repeat(150_000);
+			const requests: readonly JsonRpcRequest[] = [
+				{ jsonrpc: filler, id: { [marker]: filler }, method: 'tools/list' },
+				{ jsonrpc: '2.0', id: 'scalar-params', method: 'tools/list', params: filler },
+				{
+					jsonrpc: '1.0',
+					id: 'many-names',
+					method: 'tools/list',
+					params: Object.fromEntries(
+						Array.from({ length: 100_000 }, (_value, index) => [`${marker}-${index}`, null])
+					),
+				},
+			];
+			for (const request of requests) {
+				const response = await postJson(endpoint, request);
+
+				expect(response.status).toBe(200);
+				expect(response.text.length).toBeLessThan(MAX_INVALID_REQUEST_ANSWER);
+				expect(response.text.includes(marker)).toBe(false);
+				expect(response.body?.error).toMatchObject({ code: -32600, message: 'Invalid Request' });
+				expect(response.body?.error?.data).toBeDefined();
+			}
+		});
+	});
+
+	it.each([
+		['number', 42, 42],
+		['string', 'ordinary-id', 'ordinary-id'],
+		['object', { nested: 1 }, null],
+		['array', [1, 2], null],
+		['boolean', true, null],
+		['overlong string', 'i'.repeat(10_000), null],
+	])('answers an invalid request that has a %s id', async (_case, id, expectedId) => {
+		await withEchoServer(adapterCase, async (endpoint) => {
+			const response = await postJson(endpoint, { jsonrpc: '1.0', id, method: 'tools/list' });
+
+			expect(response.status).toBe(200);
+			expect(response.body?.id).toBe(expectedId);
+			expect(response.body?.error?.code).toBe(-32600);
+		});
+	});
 });
+
+async function withThoughtServer(
+	adapterCase: AdapterCase,
+	run: (endpoint: string, thinking: ToolAwareSequentialThinkingServer) => Promise<void>
+): Promise<void> {
+	const { server, thinking } = await createThoughtProtocolServer();
+	const transport = adapterCase.create();
+	try {
+		await transport.connect(server);
+		await run(`http://127.0.0.1:${getListeningPort(transport)}${adapterCase.path}`, thinking);
+	} finally {
+		await transport.stop(1_000);
+		await thinking.dispose();
+	}
+}
+
+async function openTransportSession(endpoint: string): Promise<Record<string, string>> {
+	const initialized = await postJson(endpoint, {
+		jsonrpc: '2.0',
+		id: 'open-session',
+		method: 'initialize',
+		params: INITIALIZE_PARAMS,
+	});
+	return sessionHeaders(initialized, true);
+}
+
+describe.each(ADAPTER_CASES.filter(({ stateful }) => !stateful))(
+	'$name thought sessions',
+	(adapterCase) => {
+		it('builds one history from two requests with the same session_id', async () => {
+			await withThoughtServer(adapterCase, async (endpoint, thinking) => {
+				const first = await postThought(endpoint, { sessionId: 'chain', number: 1 });
+				const second = await postThought(endpoint, { sessionId: 'chain', number: 2 });
+
+				expect(first).toMatchObject({ session_id: 'chain', thought_history_length: 1 });
+				expect(second).toMatchObject({ session_id: 'chain', thought_history_length: 2 });
+				expect(thinking.history.getHistory('chain')).toHaveLength(2);
+			});
+		});
+	}
+);
+
+describe.each(ADAPTER_CASES.filter(({ stateful }) => stateful))(
+	'$name thought sessions',
+	(adapterCase) => {
+		it('refuses a transport session that does not own the thought session', async () => {
+			await withThoughtServer(adapterCase, async (endpoint, thinking) => {
+				const owner = await openTransportSession(endpoint);
+				const other = await openTransportSession(endpoint);
+
+				await postThought(endpoint, { sessionId: 'owned', number: 1 }, owner);
+				const append = await postThought(endpoint, { sessionId: 'owned', number: 2 }, other);
+				const reset = await postThought(
+					endpoint,
+					{ sessionId: 'owned', number: 1, resetState: true },
+					other
+				);
+				const continued = await postThought(endpoint, { sessionId: 'owned', number: 2 }, owner);
+
+				for (const denied of [append, reset]) {
+					expect(denied).toMatchObject({ code: 'SESSION_ACCESS_DENIED', status: 'failed' });
+					expect(JSON.stringify(denied)).not.toContain(owner['mcp-session-id']);
+				}
+				expect(continued).toMatchObject({ thought_history_length: 2 });
+				expect(thinking.history.getHistory('owned')).toHaveLength(2);
+			});
+		});
+
+		it('answers a request with only per-request metadata but keeps it out of owned thought sessions', async () => {
+			await withThoughtServer(adapterCase, async (endpoint, thinking) => {
+				const owner = await openTransportSession(endpoint);
+				await postThought(endpoint, { sessionId: 'owned', number: 1 }, owner);
+
+				const meta = PER_REQUEST_META;
+				const append = await postThought(endpoint, { sessionId: 'owned', number: 2, meta });
+				const reset = await postThought(endpoint, {
+					sessionId: 'owned',
+					number: 1,
+					resetState: true,
+					meta,
+				});
+				const first = await postThought(endpoint, { sessionId: 'one-off', number: 1, meta });
+				const second = await postThought(endpoint, { sessionId: 'one-off', number: 2, meta });
+				const continued = await postThought(endpoint, { sessionId: 'owned', number: 2 }, owner);
+
+				for (const denied of [append, reset, second]) {
+					expect(denied).toMatchObject({ code: 'SESSION_ACCESS_DENIED', status: 'failed' });
+					expect(denied).not.toHaveProperty('thought_history_length');
+				}
+				expect(first).toMatchObject({ session_id: 'one-off', thought_history_length: 1 });
+				expect(continued).toMatchObject({ thought_history_length: 2 });
+				expect(thinking.history.getHistory('owned').map(({ thought }) => thought)).toEqual([
+					'Thought 1',
+					'Thought 2',
+				]);
+			});
+		});
+		it('keeps the idle session of a client while many requests carry only per-request metadata', async () => {
+			await withThoughtServer(adapterCase, async (endpoint, thinking) => {
+				// Given
+				const owner = await openTransportSession(endpoint);
+				await postThought(endpoint, { sessionId: 'owned', number: 1 }, owner);
+
+				// When: one more than the server keeps live in all
+				for (let request = 0; request <= 100; request++) {
+					const thought = { sessionId: `one-off-${request}`, number: 1, meta: PER_REQUEST_META };
+					const answer = await postThought(endpoint, thought);
+					expect(answer).toMatchObject({ thought_history_length: 1 });
+				}
+
+				// Then
+				expect(thinking.history.getHistory('owned')).toHaveLength(1);
+				const continued = await postThought(endpoint, { sessionId: 'owned', number: 2 }, owner);
+				expect(continued).toMatchObject({ thought_history_length: 2 });
+			});
+		});
+	}
+);
 
 it('runs the initialized real stdio contract with preserved nested arguments', async () => {
 	await runStdioContract();

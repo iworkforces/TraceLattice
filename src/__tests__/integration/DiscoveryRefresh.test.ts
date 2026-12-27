@@ -1,5 +1,7 @@
 import { on } from 'node:events';
-import { mkdir, mkdtemp, rm, unlink, writeFile } from 'node:fs/promises';
+import { writeFileSync } from 'node:fs';
+import type * as FileSystem from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { watch, type FSWatcher } from 'chokidar';
@@ -11,6 +13,11 @@ import { ToolRegistry } from '../../registry/ToolRegistry.js';
 import { ServerConfig } from '../../ServerConfig.js';
 import { SkillWatcher } from '../../watchers/SkillWatcher.js';
 import { ToolWatcher } from '../../watchers/ToolWatcher.js';
+
+vi.mock('node:fs/promises', async (importOriginal) => {
+	const actual = await importOriginal<typeof FileSystem>();
+	return { ...actual, readdir: vi.fn(actual.readdir), readFile: vi.fn(actual.readFile) };
+});
 
 const EVENT_DEADLINE_MS = 5_000;
 const PROBE_PREFIX = 'delivery-probe-';
@@ -233,6 +240,39 @@ describe('Discovery refresh integration', () => {
 		);
 	});
 
+	it('keeps a skill while its file is truncated and shows the completed version', async () => {
+		// Given
+		const skillDir = join(rootDir, 'skills');
+		const skillPath = join(skillDir, 'alpha.md');
+		await mkdir(skillDir, { recursive: true });
+		await writeFile(skillPath, skillDocument('alpha', 'stable'), 'utf8');
+		const logger = createLogger();
+		const registry = new SkillRegistry({ skillDirs: [skillDir], logger });
+		await registry.discoverAsync();
+		const watcher = new SkillWatcher(registry, logger, [skillDir]);
+		activeWatchers.push(watcher);
+		await withDeadline(watcher.ready(), 'truncated skill watcher readiness');
+		await registry.refreshAsync();
+		await awaitDelivery();
+		const nextRefresh = observeRefreshes(registry);
+
+		// When: an editor has written only the start of the new version
+		const truncated = nextRefresh(() => vi.mocked(logger.warn).mock.calls.length > 0);
+		await writeFile(skillPath, skillDocument('alpha', 'completed').slice(0, 12), 'utf8');
+		await withDeadline(truncated, 'truncated skill refresh');
+
+		// Then
+		expect(registry.get('alpha')?.description).toBe('stable');
+
+		// When: it writes the rest
+		const completed = nextRefresh(() => registry.get('alpha')?.description === 'completed');
+		await writeFile(skillPath, skillDocument('alpha', 'completed'), 'utf8');
+		await withDeadline(completed, 'completed skill refresh');
+
+		// Then
+		expect(registry.getNames()).toEqual(['alpha']);
+	});
+
 	it('reconciles real tool add, change, and unlink events without duplicates', async () => {
 		// Given
 		const toolDir = join(rootDir, 'tools');
@@ -356,6 +396,120 @@ describe('Discovery refresh integration', () => {
 			await withDeadline(observedAdd, 'post-stop filesystem event');
 			await new Promise<void>((resolve) => setImmediate(resolve));
 			expect(refreshSpy).toHaveBeenCalledTimes(1);
+		});
+	});
+
+	describe.each([
+		{
+			kind: 'skill',
+			extension: '.md',
+			document: skillDocument,
+			open: (directory: string) => {
+				const registry = new SkillRegistry({ skillDirs: [directory] });
+				return { registry, watcher: new SkillWatcher(registry, undefined, [directory]) };
+			},
+		},
+		{
+			kind: 'tool',
+			extension: '.tool.md',
+			document: toolDocument,
+			open: (directory: string) => {
+				const registry = new ToolRegistry({ toolDirs: [directory] });
+				return { registry, watcher: new ToolWatcher(registry, undefined, [directory]) };
+			},
+		},
+	])('scope of the $kind watcher', ({ extension, document, open }) => {
+		/** Rewrites a file until a refresh has read it: a new directory has the same delivery gap. */
+		async function writeUntilRead(
+			registry: SkillRegistry | ToolRegistry,
+			nextRefresh: (isIntended: () => boolean) => Promise<number>,
+			directory: string,
+			name: string
+		): Promise<void> {
+			let writing = true;
+			const refreshed = nextRefresh(() => registry.has(name));
+			const writer = (async () => {
+				while (writing) await writeFile(join(directory, name + extension), document(name, 'x'));
+			})();
+			try {
+				await withDeadline(refreshed, `refresh for ${name}`);
+			} finally {
+				writing = false;
+				await writer;
+			}
+		}
+
+		it('rescans for direct files only', async () => {
+			// Given
+			const directory = join(rootDir, 'scoped');
+			const nested = join(directory, 'nested');
+			const nestedPath = join(nested, `old${extension}`);
+			await mkdir(nested, { recursive: true });
+			await writeFile(nestedPath, document('old', 'first'));
+			const { registry, watcher } = open(directory);
+			activeWatchers.push(watcher);
+			await withDeadline(watcher.ready(), 'scoped watcher readiness');
+			await awaitDelivery();
+			const refresh = vi.spyOn(registry, 'refreshAsync');
+
+			// When: an observer opened later than the watcher sees every one of these files
+			await withObserver(watch(directory, { ignoreInitial: true }), async (observer) => {
+				await observerReady(observer);
+				await proveDelivery(observer, nested);
+				const observed = waitForAdd(observer, (path) => basename(path) === 'last.txt');
+				await writeFile(nestedPath, document('old', 'second'));
+				await writeFile(join(nested, `new${extension}`), document('new', 'first'));
+				await mkdir(join(directory, 'later'));
+				await writeFile(join(directory, 'later', `late${extension}`), document('late', 'first'));
+				await writeFile(join(directory, 'last.txt'), 'not a type that discovery reads');
+				await withDeadline(observed, 'the last unread file');
+			});
+
+			// Then
+			expect(refresh).not.toHaveBeenCalled();
+			refresh.mockRestore();
+			const refreshed = observeRefreshes(registry)(() => registry.has('direct'));
+			await writeFile(join(directory, `direct${extension}`), document('direct', 'first'));
+			await withDeadline(refreshed, 'direct file refresh');
+			expect(registry.getNames()).toEqual(['direct']);
+		});
+
+		it('discovers files in a directory that was missing at the start', async () => {
+			// Given
+			const directory = join(rootDir, 'missing', 'parents', 'scoped');
+			const { registry, watcher } = open(directory);
+			activeWatchers.push(watcher);
+			await withDeadline(watcher.ready(), 'missing directory watcher readiness');
+			await awaitDelivery();
+			const nextRefresh = observeRefreshes(registry);
+
+			// When
+			await mkdir(directory, { recursive: true });
+			await writeUntilRead(registry, nextRefresh, directory, 'created');
+
+			// Then
+			expect(registry.getNames()).toEqual(['created']);
+		});
+
+		it('discovers files in a directory that was deleted and recreated', async () => {
+			// Given
+			const directory = join(rootDir, 'scoped');
+			await mkdir(directory);
+			await writeFile(join(directory, `known${extension}`), document('known', 'first'));
+			const { registry, watcher } = open(directory);
+			await registry.discoverAsync();
+			activeWatchers.push(watcher);
+			await withDeadline(watcher.ready(), 'recreated directory watcher readiness');
+			await awaitDelivery();
+			const nextRefresh = observeRefreshes(registry);
+
+			// When
+			await rm(directory, { recursive: true });
+			await mkdir(directory);
+			await writeUntilRead(registry, nextRefresh, directory, 'recreated');
+
+			// Then
+			expect(registry.getNames()).toEqual(['recreated']);
 		});
 	});
 
@@ -564,5 +718,131 @@ describe('Discovery refresh integration', () => {
 		expect(server.tools.get('manual-tool')?.description).toBe('manual');
 		expect(server.tools.has('sequentialthinking_tools')).toBe(true);
 		expect(server.tools.get('sequentialthinking_tools')?.description).not.toBe('filesystem');
+	});
+
+	describe('calls to refreshDiscovery() during a scan', () => {
+		/** Lets a scan list its directories, then holds it at the next file it reads. */
+		function holdNextRead(): { readonly started: Promise<void>; readonly release: () => void } {
+			const started = Promise.withResolvers<void>();
+			const released = Promise.withResolvers<void>();
+			const read = vi.mocked(readFile).getMockImplementation();
+			if (read === undefined) throw new TypeError('Expected the real readFile');
+			vi.mocked(readFile).mockImplementationOnce(async (path, options) => {
+				started.resolve();
+				await released.promise;
+				return await read(path, options);
+			});
+			return {
+				started: withDeadline(started.promise, 'held file read'),
+				release: () => released.resolve(),
+			};
+		}
+
+		function listingsOf(directory: string): number {
+			return vi.mocked(readdir).mock.calls.filter(([path]) => path === directory).length;
+		}
+
+		async function createDiscoveryServer(
+			kind: 'skills' | 'tools'
+		): Promise<{ server: ToolAwareSequentialThinkingServer; directory: string }> {
+			const directory = join(rootDir, kind);
+			await mkdir(directory);
+			const server = await createServer({
+				config: new ServerConfig({
+					skillDirs: kind === 'skills' ? [directory] : [],
+					toolDirs: kind === 'tools' ? [directory] : [],
+					features: { toolInterleave: false },
+				}),
+				enableWatcher: false,
+				autoDiscover: false,
+				loadFromPersistence: false,
+			});
+			activeServers.push(server);
+			vi.mocked(readdir).mockClear();
+			return { server, directory };
+		}
+
+		const kinds = [
+			{ kind: 'skills', extension: '.md', document: skillDocument },
+			{ kind: 'tools', extension: '.tool.md', document: toolDocument },
+		] as const;
+
+		it.each(kinds)(
+			'includes a file written after the running scan listed the $kind',
+			async ({ kind, extension, document }) => {
+				// Given
+				const { server, directory } = await createDiscoveryServer(kind);
+				await writeFile(join(directory, `early${extension}`), document('early', 'first'));
+				const held = holdNextRead();
+				const first = server.refreshDiscovery();
+				await held.started;
+
+				// When
+				await writeFile(join(directory, `late${extension}`), document('late', 'first'));
+				const second = server.refreshDiscovery();
+				held.release();
+
+				// Then
+				await expect(first).resolves.toMatchObject({ [kind]: 1 });
+				await expect(second).resolves.toMatchObject({ [kind]: 2 });
+				expect(server[kind].get('late')?.description).toBe('first');
+			}
+		);
+
+		it.each(kinds)(
+			'includes a file written between two calls of one tick for $kind',
+			async ({ kind, extension, document }) => {
+				// Given
+				const { server, directory } = await createDiscoveryServer(kind);
+
+				// When
+				const first = server.refreshDiscovery();
+				writeFileSync(join(directory, `late${extension}`), document('late', 'first'));
+				const second = server.refreshDiscovery();
+
+				// Then
+				expect(second).toBe(first);
+				await expect(second).resolves.toMatchObject({ [kind]: 1 });
+				expect(listingsOf(directory)).toBe(1);
+			}
+		);
+
+		it.each(kinds)(
+			'runs at most one waiting scan and does not starve earlier callers of $kind',
+			async ({ kind, extension, document }) => {
+				// Given
+				const { server, directory } = await createDiscoveryServer(kind);
+				await writeFile(join(directory, `early${extension}`), document('early', 'first'));
+				const firstRead = holdNextRead();
+				const first = server.refreshDiscovery();
+				await firstRead.started;
+
+				// When: calls keep coming while the first scan runs
+				const second = server.refreshDiscovery();
+				for (let call = 0; call < 20; call++) {
+					expect(server.refreshDiscovery()).toBe(second);
+					await Promise.resolve();
+				}
+				const secondRead = holdNextRead();
+				firstRead.release();
+				await first;
+				await secondRead.started;
+
+				// And: while the second one does
+				const third = server.refreshDiscovery();
+				expect(third).not.toBe(second);
+				expect(server.refreshDiscovery()).toBe(third);
+				const thirdRead = holdNextRead();
+				secondRead.release();
+				await withDeadline(second, 'caller of the second scan');
+				await thirdRead.started;
+
+				// Then
+				expect(listingsOf(directory)).toBe(3);
+				thirdRead.release();
+				await third;
+				expect(listingsOf(directory)).toBe(3);
+			}
+		);
 	});
 });

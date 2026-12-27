@@ -1,7 +1,8 @@
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it, expect } from 'vitest';
-import { ServerConfig } from '../ServerConfig.js';
+import type { FeatureFlags } from '../contracts/features.js';
+import { ServerConfig, type ServerConfigOptions } from '../ServerConfig.js';
 import { ConfigurationError } from '../errors.js';
 
 describe('ServerConfig', () => {
@@ -437,6 +438,97 @@ describe('ServerConfig', () => {
 		it('should default backend to memory when not specified', () => {
 			const config = new ServerConfig({ persistence: { enabled: true } });
 			expect(config.persistence.backend).toBe('memory');
+		});
+	});
+
+	describe('tool interleave timing', () => {
+		it('should accept a sweep interval up to 2147483647', () => {
+			expect(new ServerConfig({ toolInterleaveSweepMs: 2_147_483_647 }).toolInterleaveSweepMs).toBe(
+				2_147_483_647
+			);
+		});
+
+		it.each([2_147_483_648, 1e12])('should throw for a sweep interval of %s', (value) => {
+			const construct = () => new ServerConfig({ toolInterleaveSweepMs: value });
+
+			expect(construct).toThrow(ConfigurationError);
+			expect(construct).toThrow(`toolInterleaveSweepMs must not exceed 2147483647, got ${value}`);
+		});
+
+		it('should keep accepting a longer TTL, which never becomes a timer delay', () => {
+			expect(new ServerConfig({ toolInterleaveTtlMs: 1e12 }).toolInterleaveTtlMs).toBe(1e12);
+		});
+	});
+
+	describe('boolean settings', () => {
+		type Flag = Exclude<keyof FeatureFlags, 'reasoningStrategy'>;
+		const settings: ReadonlyArray<readonly [string, (value: unknown) => ServerConfigOptions]> = [
+			['persistence.enabled', (value) => ({ persistence: { enabled: value as boolean } })],
+			...(
+				[
+					'dagEdges',
+					'calibration',
+					'compression',
+					'toolInterleave',
+					'newThoughtTypes',
+					'outcomeRecording',
+				] as const satisfies readonly Flag[]
+			).map(
+				(flag) =>
+					[
+						`features.${flag}`,
+						(value: unknown) => ({ features: { [flag]: value } }) as ServerConfigOptions,
+					] as const
+			),
+		];
+		const read = (config: ServerConfig, setting: string): unknown => {
+			const [group, name] = setting.split('.') as ['persistence' | 'features', string];
+			return (config[group] as unknown as Record<string, unknown>)[name];
+		};
+
+		describe.each(settings)('%s', (setting, options) => {
+			it.each(['false', 'true', '', 0, 1, {}])('should throw for %j', (value) => {
+				const construct = () => new ServerConfig(options(value));
+
+				expect(construct).toThrow(ConfigurationError);
+				expect(construct).toThrow(`${setting} must be true or false`);
+			});
+
+			it('should accept true and false and keep the default when missing', () => {
+				const byDefault = read(new ServerConfig(), setting);
+
+				expect(byDefault).toBe(setting !== 'persistence.enabled');
+				expect(read(new ServerConfig(options(true)), setting)).toBe(true);
+				expect(read(new ServerConfig(options(false)), setting)).toBe(false);
+				expect(read(new ServerConfig(options(undefined)), setting)).toBe(byDefault);
+				expect(read(new ServerConfig(options(null)), setting)).toBe(byDefault);
+			});
+		});
+
+		it.each(['persistBranches', 'enableWAL'] as const)(
+			'should accept only true and false for persistence.options.%s',
+			(option) => {
+				const configure = (value: unknown) =>
+					new ServerConfig({
+						persistence: { options: { [option]: value } },
+					} as ServerConfigOptions);
+
+				for (const value of ['false', 'true', '', 0, 1, {}]) {
+					expect(() => configure(value)).toThrow(ConfigurationError);
+					expect(() => configure(value)).toThrow(
+						`persistence.options.${option} must be true or false`
+					);
+				}
+				for (const value of [true, false, undefined]) {
+					expect(configure(value).persistence.options?.[option]).toBe(value);
+				}
+			}
+		);
+
+		it('should show the refused value with its type', () => {
+			expect(() => new ServerConfig(settings[0]![1]('false'))).toThrow(
+				'persistence.enabled must be true or false, got string false'
+			);
 		});
 	});
 

@@ -24,6 +24,7 @@ describe('CLI transport defaults and isolation', () => {
 			corsOrigin: '*',
 			enableCors: true,
 			allowedHosts: undefined,
+			trustProxyHops: 0,
 			stateful: true,
 			retention: undefined,
 		});
@@ -37,6 +38,7 @@ describe('CLI transport defaults and isolation', () => {
 				'TRACELATTICE_CORS_ORIGIN',
 				'TRACELATTICE_ENABLE_CORS',
 				'TRACELATTICE_ALLOWED_HOSTS',
+				'TRACELATTICE_TRUST_PROXY_HOPS',
 				'TRACELATTICE_STREAMABLE_HTTP_STATEFUL',
 			].map((name) => [name, 'garbage'])
 		);
@@ -112,6 +114,20 @@ describe.each([
 			expect(() => parseCliTransportConfig({ ...base, [deadline]: raw })).toThrow(deadline);
 		}
 	);
+});
+
+describe('CLI trusted proxies', () => {
+	const hops = 'TRACELATTICE_TRUST_PROXY_HOPS';
+
+	it.each(['0', '1', '12'])('accepts %s hops', (raw) => {
+		expect(parseCliTransportConfig({ ...http, [hops]: raw })).toMatchObject({
+			trustProxyHops: Number(raw),
+		});
+	});
+	it.each(['', '-1', '01', '1.5', ' 1', 'true', '9007199254740992'])('rejects %j', (raw) => {
+		expect(() => parseCliTransportConfig({ ...http, [hops]: raw })).toThrow(ConfigurationError);
+		expect(() => parseCliTransportConfig({ ...http, [hops]: raw })).toThrow(hops);
+	});
 });
 
 describe('CLI HTTP integers', () => {

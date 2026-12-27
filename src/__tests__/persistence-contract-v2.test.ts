@@ -3,12 +3,15 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { asBranchId, asSessionId } from '../contracts/ids.js';
+import { createServer } from '../lib.js';
 import { FilePersistence } from '../persistence/FilePersistence.js';
 import { nodeFileWriterOperations } from '../persistence/FileWriter.js';
 import { MemoryPersistence } from '../persistence/MemoryPersistence.js';
 import { parseFileSnapshotV2 } from '../persistence/FileSnapshotV2.js';
 import { parseThoughtData } from '../persistence/PersistenceCodec.js';
-import { createTestThought } from './helpers/factories.js';
+import { SqlitePersistence } from '../persistence/SqlitePersistence.js';
+import { ServerConfig } from '../ServerConfig.js';
+import { cleanServerOptions, createTestDirectory, createTestThought } from './helpers/factories.js';
 
 const SNAPSHOT_SOURCE_PATH = '/data/snapshot.json';
 const TEST_SESSION_ID = asSessionId('test-session');
@@ -153,6 +156,7 @@ describe('File v2 compatibility boundary', () => {
 			continuation_token: 'continuation-full',
 			decomposition_children: ['child-a', 'child-b'],
 			backtrack_target: 2,
+			backtrack_target_id: 'thought-two',
 			retracted: true,
 			register_branch_id: 'branch-future',
 		} as const;
@@ -163,6 +167,30 @@ describe('File v2 compatibility boundary', () => {
 		// Then
 		expect(parsed).toEqual(fullyPopulatedThought);
 	});
+
+	it.each([{ value: '' }, { value: 7 }, { value: null }])(
+		'rejects a persisted backtrack whose target id is $value',
+		({ value }) => {
+			// Given
+			const thought = {
+				...persistedThought('back', TEST_SESSION_ID),
+				thought_type: 'backtrack',
+				backtrack_target: 1,
+				backtrack_target_id: value,
+			};
+			const snapshot = {
+				...EMPTY_FILE_V2_SNAPSHOT,
+				thoughts: [{ sessionId: TEST_SESSION_ID, thoughts: [thought] }],
+			};
+
+			// When / Then
+			const refused = expect.objectContaining({ code: 'PERSISTENCE_COMPATIBILITY' });
+			expect(() => parseThoughtData(thought, SNAPSHOT_SOURCE_PATH)).toThrow(refused);
+			expect(() => parseFileSnapshotV2(JSON.stringify(snapshot), SNAPSHOT_SOURCE_PATH)).toThrow(
+				refused
+			);
+		}
+	);
 
 	it('accepts a minimal persisted thought with an explicit session identity', () => {
 		// Given
@@ -788,4 +816,181 @@ describe('File v2 compatibility boundary', () => {
 		expect(await backend.listSessions()).toEqual([TEST_SESSION_ID]);
 		expect(asSessionId('named')).not.toBe(TEST_SESSION_ID);
 	});
+});
+
+describe('non-finite numbers and storage', () => {
+	it.each(['file', 'sqlite'] as const)(
+		'refuses an infinite number before the %s backend sees it',
+		async (backend) => {
+			// Given
+			const dataDir = await mkdtemp(join(tmpdir(), 'tracelattice-non-finite-'));
+			const options = backend === 'file' ? { dataDir } : { dbPath: join(dataDir, 'history.db') };
+			const open = () =>
+				createServer({
+					autoDiscover: false,
+					config: new ServerConfig({ persistence: { enabled: true, backend, options } }),
+				});
+			const input = createTestThought({ id: 'first', thought_number: 1.5 });
+			let server = await open();
+
+			try {
+				// When
+				const rejected = await server.processThought({
+					...input,
+					id: 'infinite',
+					branch_id: 'infinite',
+					...JSON.parse('{"branch_from_thought":1e999}'),
+				});
+
+				// Then
+				expect(rejected.isError).toBe(true);
+				expect(rejected.content[0]?.text).toContain('branch_from_thought');
+				expect(server.history.getHistory(TEST_SESSION_ID)).toEqual([]);
+				expect(server.history.getBranchIds(TEST_SESSION_ID)).toEqual([]);
+
+				const priority = JSON.parse('-3.5');
+				const step = {
+					step_description: 'step',
+					expected_outcome: 'done',
+					recommended_tools: [{ tool_name: 'Read', confidence: 1, rationale: 'reads', priority }],
+				};
+				const accepted = await server.processThought({ ...input, current_step: step });
+				expect(accepted.isError).toBeUndefined();
+				await server.history.drainSession(TEST_SESSION_ID);
+				await server.stop();
+
+				server = await open();
+				expect(server.history.getHistory(TEST_SESSION_ID)).toMatchObject([
+					{ id: 'first', thought_number: 1.5, current_step: step },
+				]);
+			} finally {
+				await server.stop();
+				await rm(dataDir, { recursive: true, force: true });
+			}
+		}
+	);
+
+	it.each(
+		(['file', 'sqlite'] as const).flatMap((backend) => [
+			{ backend, value: 'a negative zero', tool_result: { x: JSON.parse('-0') }, stored: { x: 0 } },
+			{ backend, value: 'an infinite number', tool_result: { x: Infinity }, stored: { x: null } },
+			{ backend, value: 'an undefined field', tool_result: { x: undefined }, stored: {} },
+		])
+	)(
+		'saves the branch of a thought whose tool result holds $value in $backend',
+		async ({ backend, tool_result, stored }) => {
+			// Given
+			const dataDir = createTestDirectory('tracelattice-json-form-');
+			const persistence = {
+				enabled: true,
+				backend,
+				options: { dataDir, dbPath: join(dataDir, 'history.db') },
+			};
+			const open = () => createServer(cleanServerOptions({ persistence }));
+			const branchId = asBranchId('observed');
+			const server = await open();
+			server.tools.add({ name: 'probe', description: 'Probe', inputSchema: {} });
+			await server.processThought(createTestThought({ id: 'first' }));
+			const call = await server.processThought(
+				createTestThought({
+					id: 'call',
+					thought_number: 2,
+					thought_type: 'tool_call',
+					tool_name: 'probe',
+					tool_arguments: {},
+				})
+			);
+			const { continuation_token } = JSON.parse(call.content[0]?.text ?? '{}');
+
+			// When
+			const observed = await server.processThought(
+				createTestThought({
+					id: 'observation',
+					thought_number: 3,
+					thought_type: 'tool_observation',
+					continuation_token,
+					tool_result,
+					branch_id: branchId,
+					branch_from_thought: 1,
+				})
+			);
+			expect(observed.isError).toBeUndefined();
+			await server.stop();
+
+			// Then
+			const reopened = await open();
+			const [thought] = reopened.history.getBranch(branchId, TEST_SESSION_ID) ?? [];
+			await reopened.stop();
+			expect(thought?.id).toBe('observation');
+			expect(thought?.tool_result).toEqual(stored);
+		}
+	);
+
+	it.each(['file', 'sqlite'] as const)(
+		'still refuses a different thought with a stored id in %s',
+		async (backend) => {
+			const dataDir = createTestDirectory('tracelattice-json-conflict-');
+			const store =
+				backend === 'file'
+					? await FilePersistence.create({ dataDir })
+					: await SqlitePersistence.create({ dbPath: join(dataDir, 'history.db') });
+			const branchId = asBranchId('observed');
+			const fields = { id: 'same', branch_id: branchId, tool_result: { x: 1 } };
+			await store.saveThoughtForSession(TEST_SESSION_ID, createTestThought(fields));
+
+			await expect(
+				store.saveBranchForSession(TEST_SESSION_ID, branchId, [
+					createTestThought({ ...fields, tool_result: { x: '1' } }),
+				])
+			).rejects.toMatchObject({ code: 'PERSISTENCE_COMPATIBILITY' });
+			await store.close();
+		}
+	);
+});
+
+describe('tool results nested deeper than admission allows', () => {
+	it.each(['file', 'sqlite'] as const)(
+		'still loads a deep row that an older version stored in %s',
+		async (backend) => {
+			// Given: written through the backend, as a version without the limit did.
+			const dataDir = await mkdtemp(join(tmpdir(), 'tracelattice-deep-row-'));
+			const dbPath = join(dataDir, 'history.db');
+			let tool_result: unknown = 'leaf';
+			for (let level = 0; level < 1_000; level++) tool_result = { nested: [tool_result] };
+			const older =
+				backend === 'file'
+					? await FilePersistence.create({ dataDir })
+					: await SqlitePersistence.create({ dbPath });
+			await older.saveThoughtForSession(
+				TEST_SESSION_ID,
+				createTestThought({ id: 'deep', thought_type: 'tool_observation', tool_result })
+			);
+			await older.close();
+
+			// When
+			const server = await createServer({
+				autoDiscover: false,
+				config: new ServerConfig({
+					persistence: {
+						enabled: true,
+						backend,
+						options: backend === 'file' ? { dataDir } : { dbPath },
+					},
+				}),
+			});
+
+			// Then
+			try {
+				expect(server.history.getHistory(TEST_SESSION_ID)).toMatchObject([{ id: 'deep' }]);
+				expect(server.history.getHistory(TEST_SESSION_ID)[0]?.tool_result).toEqual(tool_result);
+				const next = await server.processThought(
+					createTestThought({ id: 'next', thought_number: 2 })
+				);
+				expect(next.isError).toBeUndefined();
+			} finally {
+				await server.stop();
+				await rm(dataDir, { recursive: true, force: true });
+			}
+		}
+	);
 });

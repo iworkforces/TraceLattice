@@ -45,4 +45,4 @@ health/
 
 - JSDoc mentioning a **pool** is aspirational — **not wired**.
 - Not in DI. Transport options accept an instance.
-- Default logger is an inline no-op.
+- Default logger is an inline no-op. The CLI passes the server's logger in Streamable HTTP mode.

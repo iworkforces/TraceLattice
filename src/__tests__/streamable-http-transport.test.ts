@@ -2,12 +2,17 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { request } from 'node:http';
 import { McpServer } from 'tmcp';
 import { ValibotJsonSchemaAdapter } from '@tmcp/adapter-valibot';
+import { NullLogger } from '../logger/NullLogger.js';
 import { Metrics } from '../metrics/metrics.impl.js';
 import {
 	StreamableHttpTransport,
 	createStreamableHttpTransport,
 } from '../transport/StreamableHttpTransport.js';
-import { getListeningPort } from './integration/ProtocolHarness.js';
+import {
+	INITIALIZE_PARAMS,
+	PER_REQUEST_META,
+	getListeningPort,
+} from './integration/ProtocolHarness.js';
 
 const EXPECTED_METRICS =
 	'# HELP test_metric_total Test metric\n' +
@@ -79,6 +84,13 @@ function jsonRpcBody(
 		method,
 		params: params ?? {},
 	});
+}
+
+/**
+ * Build the only request that opens a session.
+ */
+function initializeBody(id: number | string): string {
+	return jsonRpcBody(id, 'initialize', INITIALIZE_PARAMS);
 }
 
 /**
@@ -171,7 +183,7 @@ describe('StreamableHttpTransport', () => {
 			await httpRequest({
 				port,
 				headers: { 'content-type': 'application/json' },
-				body: jsonRpcBody(1, 'tools/list'),
+				body: initializeBody(1),
 			});
 			// Session should exist
 			expect(transport.clientCount).toBe(1);
@@ -187,14 +199,14 @@ describe('StreamableHttpTransport', () => {
 			await httpRequest({
 				port,
 				headers: { 'content-type': 'application/json' },
-				body: jsonRpcBody(1, 'tools/list'),
+				body: initializeBody(1),
 			});
 			expect(transport.requestCount).toBe(1);
 
 			await httpRequest({
 				port,
 				headers: { 'content-type': 'application/json' },
-				body: jsonRpcBody(2, 'tools/list'),
+				body: initializeBody(2),
 			});
 			expect(transport.requestCount).toBe(2);
 		});
@@ -209,7 +221,7 @@ describe('StreamableHttpTransport', () => {
 			const res = await httpRequest({
 				port,
 				headers: { 'content-type': 'application/json' },
-				body: jsonRpcBody(1, 'tools/list'),
+				body: initializeBody(1),
 			});
 			expect(res.statusCode).toBe(200);
 			const parsed = JSON.parse(res.body);
@@ -354,7 +366,7 @@ describe('StreamableHttpTransport', () => {
 	// Session management (stateful mode)
 	// ═══════════════════════════════════════════════════════════════════
 	describe('session management (stateful)', () => {
-		it('admits at most maxSessions concurrent headerless POSTs while preserving reuse', async () => {
+		it('admits at most maxSessions concurrent initialize requests while preserving reuse', async () => {
 			const sessionIdGenerator = vi.fn(() => 'bounded-session');
 			await startTransport({
 				stateful: true,
@@ -369,7 +381,7 @@ describe('StreamableHttpTransport', () => {
 					httpRequest({
 						port,
 						headers: { 'content-type': 'application/json' },
-						body: jsonRpcBody(id, 'tools/list'),
+						body: initializeBody(id),
 					})
 				)
 			);
@@ -389,12 +401,12 @@ describe('StreamableHttpTransport', () => {
 			expect(reused.statusCode).toBe(200);
 		});
 
-		it('first POST /mcp creates a new session — Mcp-Session-Id in response', async () => {
+		it('initialize creates a new session — Mcp-Session-Id in response', async () => {
 			await startTransport({ stateful: true });
 			const res = await httpRequest({
 				port,
 				headers: { 'content-type': 'application/json' },
-				body: jsonRpcBody(1, 'tools/list'),
+				body: initializeBody(1),
 			});
 			expect(res.statusCode).toBe(200);
 			expect(res.headers['mcp-session-id']).toBeDefined();
@@ -408,7 +420,7 @@ describe('StreamableHttpTransport', () => {
 			const res1 = await httpRequest({
 				port,
 				headers: { 'content-type': 'application/json' },
-				body: jsonRpcBody(1, 'tools/list'),
+				body: initializeBody(1),
 			});
 			const sessionId = res1.headers['mcp-session-id'] as string;
 			expect(sessionId).toBeDefined();
@@ -470,7 +482,7 @@ describe('StreamableHttpTransport', () => {
 			const res = await httpRequest({
 				port,
 				headers: { 'content-type': 'application/json' },
-				body: jsonRpcBody(1, 'tools/list'),
+				body: initializeBody(1),
 			});
 			expect(res.headers['mcp-session-id']).toBe('custom-session-1');
 		});
@@ -482,20 +494,163 @@ describe('StreamableHttpTransport', () => {
 			const res1 = await httpRequest({
 				port,
 				headers: { 'content-type': 'application/json' },
-				body: jsonRpcBody(1, 'tools/list'),
+				body: initializeBody(1),
 			});
 			const session1 = res1.headers['mcp-session-id'] as string;
 
-			// Create session 2 (no session header → new session)
+			// Create session 2 (another initialize → new session)
 			const res2 = await httpRequest({
 				port,
 				headers: { 'content-type': 'application/json' },
-				body: jsonRpcBody(2, 'tools/list'),
+				body: initializeBody(2),
 			});
 			const session2 = res2.headers['mcp-session-id'] as string;
 
 			expect(session1).not.toBe(session2);
 			expect(transport.clientCount).toBe(2);
+		});
+	});
+
+	// ═══════════════════════════════════════════════════════════════════
+	// Requests without a session (stateful mode)
+	// ═══════════════════════════════════════════════════════════════════
+	describe('requests without Mcp-Session-Id (stateful)', () => {
+		let metrics: Metrics;
+		let sessionIdGenerator: ReturnType<typeof vi.fn<() => string>>;
+
+		async function startSingleSessionTransport(): Promise<void> {
+			metrics = new Metrics();
+			let opened = 0;
+			sessionIdGenerator = vi.fn(() => `session-${++opened}`);
+			await startTransport({
+				stateful: true,
+				maxSessions: 1,
+				sessionIdleTimeoutMs: 60_000,
+				sessionSweepIntervalMs: 10_000,
+				sessionIdGenerator,
+				metrics,
+			});
+		}
+
+		function post(body: string): ReturnType<typeof httpRequest> {
+			return httpRequest({ port, headers: { 'content-type': 'application/json' }, body });
+		}
+
+		async function expectNoSession(): Promise<void> {
+			expect(sessionIdGenerator).not.toHaveBeenCalled();
+			expect(transport.clientCount).toBe(0);
+			expect(metrics.get('streamable_http_active_sessions')).toBeUndefined();
+			const health = await httpRequest({ port, method: 'GET', path: '/health' });
+			expect(JSON.parse(health.body).sessions).toBe(0);
+		}
+
+		it.each([
+			['tools/list', {}],
+			['tools/call', { name: 'sequentialthinking_tools', arguments: {} }],
+			['ping', {}],
+			['no/such/method', {}],
+			['tools/list', { _meta: { progressToken: 'progress' } }],
+		])('refuses %s with %j and opens no session', async (method, params) => {
+			await startSingleSessionTransport();
+
+			const res = await post(jsonRpcBody('refused', method, params));
+
+			expect(res.statusCode).toBe(400);
+			expect(res.headers['mcp-session-id']).toBeUndefined();
+			expect(JSON.parse(res.body)).toEqual({
+				jsonrpc: '2.0',
+				id: 'refused',
+				error: { code: -32600, message: expect.stringContaining('Mcp-Session-Id') },
+			});
+			await expectNoSession();
+		});
+
+		it.each([
+			['a notification', { method: 'notifications/initialized' }],
+			['an overlong id', { method: 'tools/list', id: 'x'.repeat(257) }],
+		])('refuses %s with a null id', async (_name, request) => {
+			await startSingleSessionTransport();
+
+			const res = await post(JSON.stringify({ jsonrpc: '2.0', ...request }));
+
+			expect(res.statusCode).toBe(400);
+			expect(JSON.parse(res.body)).toMatchObject({ id: null, error: { code: -32600 } });
+			await expectNoSession();
+		});
+
+		it('keeps its capacity for real clients however many requests came without a session', async () => {
+			await startSingleSessionTransport();
+			const refused = await Promise.all(
+				Array.from({ length: 40 }, (_, index) =>
+					post(jsonRpcBody(index, index % 2 === 0 ? 'tools/list' : 'tools/call'))
+				)
+			);
+
+			const client = await post(initializeBody('client'));
+			const oneTooMany = await post(initializeBody('one-too-many'));
+
+			expect(new Set(refused.map(({ statusCode }) => statusCode))).toEqual(new Set([400]));
+			expect(client.statusCode).toBe(200);
+			expect(client.headers['mcp-session-id']).toBe('session-1');
+			expect(oneTooMany.statusCode).toBe(503);
+			expect(JSON.parse(oneTooMany.body)).toMatchObject({
+				id: 'one-too-many',
+				error: { code: -32000, message: 'Session capacity reached' },
+			});
+			expect(sessionIdGenerator).toHaveBeenCalledTimes(1);
+			expect(metrics.get('streamable_http_active_sessions')).toBe(1);
+		});
+
+		it('answers a request with per-request metadata without a session, even at capacity', async () => {
+			await startSingleSessionTransport();
+			const listTools = jsonRpcBody('self-contained', 'tools/list', { _meta: PER_REQUEST_META });
+
+			const alone = await post(listTools);
+			await expectNoSession();
+			await post(initializeBody('client'));
+			const atCapacity = await post(listTools);
+
+			for (const res of [alone, atCapacity]) {
+				expect(res.statusCode).toBe(200);
+				expect(res.headers['mcp-session-id']).toBeUndefined();
+				expect(JSON.parse(res.body)).toMatchObject({
+					id: 'self-contained',
+					result: { tools: [] },
+				});
+			}
+			expect(sessionIdGenerator).toHaveBeenCalledTimes(1);
+			expect(transport.clientCount).toBe(1);
+		});
+
+		it.each([
+			[
+				'an unsupported version',
+				{ ...PER_REQUEST_META, 'io.modelcontextprotocol/protocolVersion': '1999-01-01' },
+				{ code: -32022, data: { supported: ['2026-07-28'] } },
+			],
+			[
+				'malformed capabilities',
+				{ ...PER_REQUEST_META, 'io.modelcontextprotocol/clientCapabilities': [] },
+				{ code: -32602 },
+			],
+			[
+				'no capabilities',
+				{ 'io.modelcontextprotocol/protocolVersion': '2026-07-28' },
+				{ code: -32602 },
+			],
+			['no version', { 'io.modelcontextprotocol/clientCapabilities': {} }, { code: -32602 }],
+		])('refuses per-request metadata with %s and opens no session', async (_name, _meta, error) => {
+			await startSingleSessionTransport();
+
+			for (const method of ['tools/list', 'initialize']) {
+				const params = { ...INITIALIZE_PARAMS, _meta };
+				const res = await post(jsonRpcBody('refused', method, params));
+
+				expect(res.statusCode).toBe(400);
+				expect(res.headers['mcp-session-id']).toBeUndefined();
+				expect(JSON.parse(res.body)).toMatchObject({ id: 'refused', error });
+			}
+			await expectNoSession();
 		});
 	});
 
@@ -548,7 +703,7 @@ describe('StreamableHttpTransport', () => {
 			const postRes = await httpRequest({
 				port,
 				headers: { 'content-type': 'application/json' },
-				body: jsonRpcBody(1, 'tools/list'),
+				body: initializeBody(1),
 			});
 			const sessionId = postRes.headers['mcp-session-id'] as string;
 			const res = await httpRequest({
@@ -576,7 +731,7 @@ describe('StreamableHttpTransport', () => {
 			const first = await httpRequest({
 				port,
 				headers: { 'content-type': 'application/json' },
-				body: jsonRpcBody(1, 'tools/list'),
+				body: initializeBody(1),
 			});
 			expect(first.statusCode).toBe(200);
 
@@ -584,7 +739,7 @@ describe('StreamableHttpTransport', () => {
 			const second = await httpRequest({
 				port,
 				headers: { 'content-type': 'application/json' },
-				body: jsonRpcBody(2, 'tools/list'),
+				body: initializeBody(2),
 			});
 			expect(second.statusCode).toBe(429);
 			const parsed = JSON.parse(second.body);
@@ -592,12 +747,51 @@ describe('StreamableHttpTransport', () => {
 			expect(second.headers['retry-after']).toBe('60');
 		});
 
+		it('GET /metrics needs a valid host and spends the budget of the client', async () => {
+			await startTransport({
+				enableRateLimit: true,
+				maxRequestsPerMinute: 1,
+				metricsProvider: () => 'served 1',
+			});
+			const get = (path: string, headers: Record<string, string> = {}) =>
+				httpRequest({ port, method: 'GET', path, headers });
+
+			expect((await get('/metrics', { host: 'evil.example' })).statusCode).toBe(403);
+			expect(await get('/metrics')).toMatchObject({ statusCode: 200, body: 'served 1' });
+			expect((await get('/metrics')).statusCode).toBe(429);
+			for (const path of ['/health', '/ready']) expect((await get(path)).statusCode).toBe(200);
+		});
+
+		it.each([
+			{ trustProxyHops: undefined, statusCodes: [200, 429, 429] },
+			{ trustProxyHops: 1, statusCodes: [200, 429, 200] },
+		])(
+			'counts the clients behind $trustProxyHops trusted proxies: $statusCodes',
+			async ({ trustProxyHops, statusCodes }) => {
+				await startTransport({
+					enableRateLimit: true,
+					maxRequestsPerMinute: 1,
+					metricsProvider: () => 'served 1',
+					...(trustProxyHops === undefined ? {} : { trustProxyHops }),
+				});
+				const answers: number[] = [];
+				// The client chooses everything before the entry that the proxy adds.
+				for (const chain of ['6.6.6.1, 1.2.3.4', '6.6.6.2, 1.2.3.4', '6.6.6.2, 5.6.7.8']) {
+					const headers = { 'x-forwarded-for': chain };
+					answers.push(
+						(await httpRequest({ port, method: 'GET', path: '/metrics', headers })).statusCode
+					);
+				}
+				expect(answers).toEqual(statusCodes);
+			}
+		);
+
 		it('CORS headers are present when enabled', async () => {
 			await startTransport({ enableCors: true, corsOrigin: '*' });
 			const res = await httpRequest({
 				port,
 				headers: { 'content-type': 'application/json' },
-				body: jsonRpcBody(1, 'tools/list'),
+				body: initializeBody(1),
 			});
 			expect(res.headers['access-control-allow-origin']).toBe('*');
 		});
@@ -662,7 +856,7 @@ describe('StreamableHttpTransport', () => {
 			await httpRequest({
 				port,
 				headers: { 'content-type': 'application/json' },
-				body: jsonRpcBody(1, 'tools/list'),
+				body: initializeBody(1),
 			});
 			expect(transport.clientCount).toBe(1);
 
@@ -686,6 +880,105 @@ describe('StreamableHttpTransport', () => {
 			transport = new StreamableHttpTransport({ port, host: '127.0.0.1' });
 			// stop() without connect() should resolve gracefully
 			await expect(transport.stop(500)).resolves.toBeUndefined();
+		});
+	});
+
+	// ═══════════════════════════════════════════════════════════════════
+	// Log
+	// ═══════════════════════════════════════════════════════════════════
+	describe('log', () => {
+		const SESSION_OPENED = 'Transport session opened';
+
+		function recordingLogger() {
+			const logger = new NullLogger();
+			const lines: { level: string; message: string; meta?: Record<string, unknown> }[] = [];
+			for (const level of ['debug', 'info', 'warn', 'error'] as const) {
+				vi.spyOn(logger, level).mockImplementation((message, meta) => {
+					lines.push({ level, message, ...(meta ? { meta } : {}) });
+				});
+			}
+			return { logger, lines };
+		}
+
+		function post(body: string, session?: string) {
+			return httpRequest({
+				port,
+				headers: {
+					'content-type': 'application/json',
+					...(session === undefined ? {} : { 'mcp-session-id': session }),
+				},
+				body,
+			});
+		}
+
+		it.each([
+			{ kind: 'generated', generator: {} },
+			{ kind: 'short custom', generator: { sessionIdGenerator: () => 'zq' } },
+		])('names a $kind session in a form that opens nothing', async ({ generator }) => {
+			const { logger, lines } = recordingLogger();
+			await startTransport({ stateful: true, logger, ...generator });
+
+			const opened = await post(initializeBody(1));
+			const id = String(opened.headers['mcp-session-id']);
+			await transport.stop(1000);
+
+			const line = lines.find(({ message }) => message === SESSION_OPENED);
+			expect(line).toEqual({
+				level: 'debug',
+				message: SESSION_OPENED,
+				meta: { session: expect.stringMatching(/^sha256:[0-9a-f]{12}$/) },
+			});
+			expect(line?.meta?.['session']).not.toContain(id);
+			expect(lines.filter((entry) => JSON.stringify(entry).includes(id))).toEqual([]);
+		});
+
+		it('refuses the logged name of a session as a session header', async () => {
+			const { logger, lines } = recordingLogger();
+			await startTransport({ stateful: true, logger });
+			await post(initializeBody(1));
+
+			const name = String(
+				lines.find(({ message }) => message === SESSION_OPENED)?.meta?.['session']
+			);
+			const refused = await post(jsonRpcBody(2, 'tools/list'), name);
+
+			expect(refused.statusCode).toBe(400);
+			expect(JSON.parse(refused.body).error.message).toBe('Invalid Mcp-Session-Id format');
+		});
+
+		it('gives two sessions two names', async () => {
+			const { logger, lines } = recordingLogger();
+			await startTransport({ stateful: true, logger });
+			await post(initializeBody(1));
+			await post(initializeBody(2));
+
+			const names = lines
+				.filter(({ message }) => message === SESSION_OPENED)
+				.map(({ meta }) => meta?.['session']);
+			expect(new Set(names).size).toBe(2);
+		});
+
+		it('warns when it closes connections by force', async () => {
+			const { logger, lines } = recordingLogger();
+			const started = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			await startTransport({ stateful: false, logger });
+			vi.spyOn(McpServer.prototype, 'receive').mockImplementationOnce(async () => {
+				started.resolve();
+				await release.promise;
+				return null;
+			});
+			const answer = post(jsonRpcBody(1, 'tools/list')).catch(() => undefined);
+			await started.promise;
+
+			await expect(transport.stop(20)).rejects.toMatchObject({ code: 'TRANSPORT_STOP_TIMEOUT' });
+			release.resolve();
+			await answer;
+
+			expect(lines).toContainEqual({
+				level: 'warn',
+				message: 'Streamable HTTP transport force-closing after timeout',
+			});
 		});
 	});
 
@@ -719,7 +1012,7 @@ describe('StreamableHttpTransport', () => {
 			const res = await httpRequest({
 				port,
 				headers: { 'content-type': 'application/json' },
-				body: jsonRpcBody(1, 'tools/list'),
+				body: initializeBody(1),
 			});
 			expect(res.statusCode).toBe(200);
 		});
@@ -730,7 +1023,7 @@ describe('StreamableHttpTransport', () => {
 			});
 
 			// Send a body that would exceed default limit if it were enabled
-			const body = jsonRpcBody(1, 'tools/list');
+			const body = initializeBody(1);
 			const res = await httpRequest({
 				port,
 				headers: { 'content-type': 'application/json' },
@@ -743,12 +1036,18 @@ describe('StreamableHttpTransport', () => {
 	// ═══════════════════════════════════════════════════════════════════
 	// Constructor / factory
 	// ═══════════════════════════════════════════════════════════════════
-		describe('constructor and factory', () => {
+	describe('constructor and factory', () => {
 		it.each([
 			[{ maxSessions: 1 }, 'partial retention options'],
 			[{ maxSessions: 0, sessionIdleTimeoutMs: 10, sessionSweepIntervalMs: 10 }, 'zero capacity'],
-			[{ maxSessions: -1, sessionIdleTimeoutMs: 10, sessionSweepIntervalMs: 10 }, 'negative capacity'],
-			[{ maxSessions: 1, sessionIdleTimeoutMs: Number.NaN, sessionSweepIntervalMs: 10 }, 'NaN timeout'],
+			[
+				{ maxSessions: -1, sessionIdleTimeoutMs: 10, sessionSweepIntervalMs: 10 },
+				'negative capacity',
+			],
+			[
+				{ maxSessions: 1, sessionIdleTimeoutMs: Number.NaN, sessionSweepIntervalMs: 10 },
+				'NaN timeout',
+			],
 			[
 				{ maxSessions: 1, sessionIdleTimeoutMs: 1.5, sessionSweepIntervalMs: 10 },
 				'fractional timeout',
@@ -771,9 +1070,9 @@ describe('StreamableHttpTransport', () => {
 							enableRateLimit: true,
 							...retentionOptions,
 						})
-			).toThrow(
-				'maxSessions, sessionIdleTimeoutMs, and sessionSweepIntervalMs must be provided together as positive integers'
-			);
+				).toThrow(
+					'maxSessions, sessionIdleTimeoutMs, and sessionSweepIntervalMs must be provided together as positive integers'
+				);
 				expect(vi.getTimerCount()).toBe(0);
 				vi.useRealTimers();
 			}
@@ -845,7 +1144,7 @@ describe('StreamableHttpTransport', () => {
 				port,
 				path: '/api/v1/mcp',
 				headers: { 'content-type': 'application/json' },
-				body: jsonRpcBody(1, 'tools/list'),
+				body: initializeBody(1),
 			});
 			expect(res200.statusCode).toBe(200);
 		});
@@ -889,7 +1188,7 @@ describe('StreamableHttpTransport', () => {
 			await httpRequest({
 				port,
 				headers: { 'content-type': 'application/json' },
-				body: jsonRpcBody(1, 'tools/list'),
+				body: initializeBody(1),
 			});
 
 			// Now should reflect 1 session
@@ -904,7 +1203,7 @@ describe('StreamableHttpTransport', () => {
 			await httpRequest({
 				port,
 				headers: { 'content-type': 'application/json' },
-				body: jsonRpcBody(1, 'tools/list'),
+				body: initializeBody(1),
 			});
 
 			const health = await httpRequest({ port, method: 'GET', path: '/health' });
@@ -918,7 +1217,7 @@ describe('StreamableHttpTransport', () => {
 				port,
 				path: '/mcp?session=test',
 				headers: { 'content-type': 'application/json' },
-				body: jsonRpcBody(1, 'tools/list'),
+				body: initializeBody(1),
 			});
 			expect(res.statusCode).toBe(200);
 		});

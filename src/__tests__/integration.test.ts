@@ -1,8 +1,10 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import type { ToolAwareSequentialThinkingServer } from '../lib.js';
 import { createServer } from '../lib.js';
+import { cleanServerOptions } from './helpers/factories.js';
 
 import { asBranchId, asSessionId } from '../contracts/ids.js';
+import { createTestThought } from './helpers/factories.js';
 
 const INTEGRATION_SESSION = asSessionId('integration-session');
 
@@ -10,7 +12,7 @@ describe('ToolAwareSequentialThinkingServer Integration', () => {
 	let server: ToolAwareSequentialThinkingServer;
 
 	beforeEach(async () => {
-		server = await createServer({ maxHistorySize: 10 });
+		server = await createServer(cleanServerOptions({ maxHistorySize: 10 }));
 	});
 
 	it('should process complete thought sequence', async () => {
@@ -50,6 +52,21 @@ describe('ToolAwareSequentialThinkingServer Integration', () => {
 
 		const branches = server.history.getBranches(INTEGRATION_SESSION);
 		expect(branches[asBranchId('branch-a')]).toHaveLength(1);
+	});
+
+	it('should answer getBranches for mistyped sessions without ending a live one', async () => {
+		for (let index = 0; index < 100; index++) {
+			server.history.addThought(
+				createTestThought({ id: `t-${index}`, session_id: `live-${index}` })
+			);
+		}
+		const live = server.history.getSessionIds();
+
+		const results = Array.from({ length: 200 }, (_, index) => server.getBranches(`typo-${index}`));
+
+		expect(results).toEqual(results.map(() => ({})));
+		expect(server.history.getSessionIds()).toEqual(live);
+		expect(server.getBranches('live-0')).toEqual({});
 	});
 
 	it('should handle thought revisions', async () => {
@@ -102,7 +119,7 @@ describe('ToolAwareSequentialThinkingServer Integration', () => {
 	});
 
 	it('should limit history size', async () => {
-		const smallServer = await createServer({ maxHistorySize: 3 });
+		const smallServer = await createServer(cleanServerOptions({ maxHistorySize: 3 }));
 
 		// Add 5 thoughts
 		for (let i = 1; i <= 5; i++) {

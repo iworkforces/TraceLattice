@@ -24,6 +24,7 @@ type Harness = {
 	readonly buffer: PersistenceBuffer;
 	readonly events: Error[];
 	readonly warn: MockInstance;
+	readonly error: MockInstance;
 };
 
 type HarnessOptions = { readonly writeTimeout?: number | undefined; readonly bufferSize?: number };
@@ -40,6 +41,7 @@ function createHarness(options: HarnessOptions = {}): Harness {
 	const events: Error[] = [];
 	const logger = new NullLogger();
 	const warn = vi.spyOn(logger, 'warn');
+	const error = vi.spyOn(logger, 'error');
 	const buffer = new PersistenceBuffer({
 		persistence,
 		bufferSize: options.bufferSize ?? 100,
@@ -54,7 +56,7 @@ function createHarness(options: HarnessOptions = {}): Harness {
 		},
 		logger,
 	});
-	const harness = { persistence, buffer, events, warn };
+	const harness = { persistence, buffer, events, warn, error };
 	harnesses.add(harness);
 	return harness;
 }
@@ -346,6 +348,27 @@ describe('PersistenceBuffer write deadline gate', () => {
 		expect(harness.buffer.getBacklogView().retainedFailureCount).toBe(1);
 	});
 
+	it('gives a timed-out write its one warning and no error line', async () => {
+		// Given
+		const harness = createHarness();
+		await stallFirstWrite(harness);
+
+		// When: the call fails late, and background and explicit retries fail at once
+		harness.persistence.holdWrites = false;
+		harness.persistence.down = true;
+		harness.persistence.releaseHeldCall(new Error('late failure'));
+		harness.buffer.startFlushTimer();
+		await advanceTimeAsync(20 * FLUSH_MS);
+		const drained = track(harness.buffer.drain());
+		await advanceTimeAsync(5 * FLUSH_MS);
+
+		// Then
+		expect(harness.persistence.thoughtAttempts).toBeGreaterThan(4);
+		expect(reasonOf(drained())).toMatchObject({ code: 'PERSISTENCE_DRAIN' });
+		expect(harness.warn).toHaveBeenCalledTimes(1);
+		expect(harness.error).not.toHaveBeenCalled();
+	});
+
 	it('reports every explicit drain whose retry of a retained write times out again', async () => {
 		// Given
 		const harness = createHarness();
@@ -512,6 +535,81 @@ describe('PersistenceBuffer write deadline gate', () => {
 		expect(harness.persistence.thoughtAttempts).toBe(1);
 		expect(harness.persistence.maxConcurrentWrites).toBe(1);
 		expect(harness.events).toHaveLength(1);
+	});
+
+	it('carries a timed-out snapshot failure to its replacement whatever the late outcome is', async () => {
+		// Given: v1 is retained at the deadline and replaced while its call is still pending
+		const harness = createHarness();
+		const saveEdges = vi.spyOn(harness.persistence, 'saveEdges');
+		harness.persistence.holdWrites = true;
+		harness.buffer.startFlushTimer();
+		harness.buffer.bufferEdges(A, [edge(A, 'v1')]);
+		await advanceTimeAsync(FLUSH_MS + TIMEOUT_MS - 1);
+		harness.buffer.stopFlushTimer();
+		await advanceTimeAsync(1);
+		harness.buffer.bufferEdges(A, [edge(A, 'v2')]);
+
+		// When: the late success belongs to v1 only
+		harness.persistence.holdWrites = false;
+		harness.persistence.releaseHeldCall();
+		await advanceTimeAsync(0);
+		const state = harness.buffer.sessionEvictionState(A);
+		const { retainedFailureCount } = harness.buffer.getBacklogView();
+		harness.buffer.startFlushTimer();
+		await advanceTimeAsync(FLUSH_MS);
+
+		// Then: v2 is sent when the retry of v1 would have been due
+		expect({ state, retainedFailureCount }).toEqual({ state: 'failed', retainedFailureCount: 1 });
+		expect(saveEdges.mock.calls.map(([, edges]) => edges)).toEqual([
+			[edge(A, 'v1')],
+			[edge(A, 'v2')],
+		]);
+		expect(harness.buffer.sessionEvictionState(A)).toBe('quiescent');
+		expect(harness.events).toHaveLength(1);
+		expect(harness.warn).toHaveBeenCalledTimes(1);
+	});
+
+	it('gives a write that times out after its retry wait to the snapshot that came in that wait', async () => {
+		// Given: v1 is refused, and v2 arrives before the second attempt
+		const harness = createHarness();
+		const { buffer, persistence, events, warn, error } = harness;
+		const saveEdges = vi.spyOn(persistence, 'saveEdges');
+		const refuseOnce = (): void => void saveEdges.mockRejectedValueOnce(new Error('refused'));
+		persistence.holdWrites = true;
+		buffer.startFlushTimer();
+		refuseOnce();
+		buffer.bufferEdges(A, [edge(A, 'v1')]);
+		await advanceTimeAsync(FLUSH_MS + 50);
+		buffer.bufferEdges(A, [edge(A, 'v2')]);
+
+		// When: the second attempt outlives its deadline and succeeds later
+		await advanceTimeAsync(50 + TIMEOUT_MS);
+		const whileStalled = buffer.sessionEvictionState(A);
+		persistence.releaseHeldCall();
+		await advanceTimeAsync(0);
+
+		// Then: v2 keeps the failure, which was reported once
+		expect(whileStalled).toBe('failed');
+		expect(buffer.sessionEvictionState(A)).toBe('failed');
+		expect(events).toMatchObject([
+			{ failures: [{ version: 2, attempts: 2, cause: { code: 'PERSISTENCE_WRITE_TIMEOUT' } }] },
+		]);
+		expect(warn).toHaveBeenCalledTimes(1);
+
+		// When: the background retry of v2 goes the same way and is replaced as well
+		refuseOnce();
+		await advanceTimeAsync(4 * FLUSH_MS - (FLUSH_MS + 100 + TIMEOUT_MS) + 50);
+		buffer.bufferEdges(A, [edge(A, 'v3')]);
+		await advanceTimeAsync(50 + TIMEOUT_MS);
+
+		// Then: it is the same failure, so only the warning is repeated
+		expect(saveEdges.mock.calls.map(([, edges]) => edges[0]?.id)).toEqual(
+			['v1', 'v1', 'v2', 'v2'].map((suffix) => `edge-${suffix}`)
+		);
+		expect(buffer.sessionEvictionState(A)).toBe('failed');
+		expect(warn).toHaveBeenCalledTimes(2);
+		expect(events).toHaveLength(1);
+		expect(error).not.toHaveBeenCalled();
 	});
 
 	it('waits on a stalled write without a gate when no deadline is configured', async () => {

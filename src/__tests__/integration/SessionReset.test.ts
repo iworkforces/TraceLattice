@@ -29,7 +29,7 @@ import type { ThoughtData } from '../../core/thought.js';
 import { ERROR_CODES } from '../../errors.js';
 import type { Summary } from '../../core/compression/Summary.js';
 import type { Edge } from '../../core/graph/Edge.js';
-import { stageBacktrackPersistence } from '../../persistence/BacktrackPersistence.js';
+import { stageBacktrackPersistence } from '../../core/BacktrackPersistence.js';
 
 const SESSION_A = asSessionId('session-a');
 const SESSION_B = asSessionId('session-b');

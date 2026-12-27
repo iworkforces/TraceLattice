@@ -10,6 +10,7 @@ export interface SqliteStatement {
 }
 
 export interface SqliteDatabase {
+	readonly inTransaction: boolean;
 	exec(sql: string): void;
 	prepare(sql: string): SqliteStatement;
 	close(): void;
@@ -21,7 +22,17 @@ export type SqliteDatabaseConstructor = new (
 	options?: { readonly readonly?: boolean; readonly fileMustExist?: boolean }
 ) => SqliteDatabase;
 
-type SqliteBeginStatement = 'BEGIN' | 'BEGIN IMMEDIATE';
+type SqliteBeginStatement = 'BEGIN' | 'BEGIN IMMEDIATE' | 'BEGIN EXCLUSIVE';
+
+/** Skips the rollback when SQLite already did it, as it does for example on a full disk. */
+function rollBackOpenTransaction(database: SqliteDatabase): unknown[] {
+	try {
+		if (database.inTransaction) database.exec('ROLLBACK');
+		return [];
+	} catch (error) {
+		return [error];
+	}
+}
 
 function runTransaction<T>(
 	database: SqliteDatabase,
@@ -34,18 +45,13 @@ function runTransaction<T>(
 		database.exec('COMMIT');
 		return result;
 	} catch (error) {
-		try {
-			database.exec('ROLLBACK');
-		} catch (rollbackError) {
-			throw new AggregateError(
-				[error, rollbackError],
-				'SQLite operation and rollback both failed',
-				{
-					cause: rollbackError,
-				}
-			);
-		}
-		throw error;
+		const rollbackErrors = rollBackOpenTransaction(database);
+		if (rollbackErrors.length === 0) throw error;
+		throw new AggregateError(
+			[error, ...rollbackErrors],
+			'SQLite operation and rollback both failed',
+			{ cause: error }
+		);
 	}
 }
 
@@ -55,4 +61,31 @@ export function runSqliteTransaction<T>(database: SqliteDatabase, operation: () 
 
 export function runSqliteReadTransaction<T>(database: SqliteDatabase, operation: () => T): T {
 	return runTransaction(database, 'BEGIN', operation);
+}
+
+export function sqliteErrorCode(error: unknown): string | undefined {
+	if (!(error instanceof Error) || !('code' in error)) return undefined;
+	return typeof error.code === 'string' ? error.code : undefined;
+}
+
+const WAL_SWITCH_ATTEMPTS = 20;
+
+/**
+ * Switches the database to write-ahead logging.
+ *
+ * SQLite can report a busy database at once here, whatever the busy timeout is. Every retry
+ * therefore takes the exclusive lock first, which does wait up to that timeout. A lock that is
+ * never released fails there.
+ */
+export function enableSqliteWal(database: SqliteDatabase): void {
+	for (let attempt = 1; ; attempt++) {
+		try {
+			database.pragma('journal_mode = WAL');
+			return;
+		} catch (error) {
+			const busy = sqliteErrorCode(error)?.startsWith('SQLITE_BUSY') === true;
+			if (!busy || attempt === WAL_SWITCH_ATTEMPTS) throw error;
+		}
+		runTransaction(database, 'BEGIN EXCLUSIVE', () => undefined);
+	}
 }

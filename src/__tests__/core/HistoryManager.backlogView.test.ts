@@ -2,9 +2,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { asSessionId } from '../../contracts/ids.js';
 import { HistoryManager } from '../../core/HistoryManager.js';
+import { StructuredLogger } from '../../logger/StructuredLogger.js';
 import { MemoryPersistence } from '../../persistence/MemoryPersistence.js';
 import { createTestThought, SignalingLogger } from '../helpers/factories.js';
 import { StallingPersistence } from '../helpers/StallingPersistence.js';
+import { captureLogLines } from '../helpers/stderrLines.js';
 import { advanceTimeAsync, useFakeTimers, useRealTimers } from '../helpers/timers.js';
 
 const managers = new Set<HistoryManager>();
@@ -104,5 +106,41 @@ describe('HistoryManager backlog view of a failed TTL eviction', () => {
 			expect.objectContaining({ code: 'SESSION_EXPIRED' })
 		);
 		await history.shutdown();
+	});
+
+	it('logs why the eviction failed without the fields of the backend error', async () => {
+		// Given
+		useFakeTimers();
+		vi.setSystemTime(0);
+		const secret = 'text of a stored thought';
+		const failure = Object.assign(new Error('disk I/O error'), {
+			code: 'SQLITE_IOERR',
+			parameters: [secret],
+		});
+		const output = captureLogLines();
+		const persistence = new StallingPersistence();
+		persistence.holdWrites = true;
+		const history = manager({
+			persistence,
+			logger: new StructuredLogger({ level: 'info', pretty: false }),
+			persistenceFlushInterval: FLUSH_INTERVAL_MS,
+			persistenceMaxRetries: 0,
+		});
+		history.addThought(createTestThought({ id: 'logged', session_id: 'view-logged-eviction' }));
+		await advanceTimeAsync(SESSION_TTL_MS + CLEANUP_INTERVAL_MS);
+
+		// When
+		persistence.holdWrites = false;
+		persistence.releaseHeldCall(failure);
+		await advanceTimeAsync(0);
+
+		// Then
+		const lines = output.mock.calls.map(([line]) => String(line));
+		const cleanup = lines.find((line) => line.includes('Session cleanup failed'));
+		expect(cleanup).toContain('PERSISTENCE_DRAIN');
+		expect(cleanup).toContain('disk I/O error');
+		expect(cleanup).toContain('SQLITE_IOERR');
+		expect(lines.filter((line) => line.includes(secret))).toEqual([]);
+		vi.restoreAllMocks();
 	});
 });

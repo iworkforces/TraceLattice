@@ -3,7 +3,7 @@ import { chmod, mkdir, mkdtemp, readdir, rm, symlink, writeFile } from 'node:fs/
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it } from 'vitest';
 
 type FixtureManifest = Record<string, unknown>;
 type FixtureCase = {
@@ -17,6 +17,8 @@ type ProcessResult = {
 	readonly stdout: string;
 	readonly stderr: string;
 };
+/** npm 11 prints an array of results, npm 12 an object keyed by package name. */
+type PackShape = 'array' | 'keyed';
 type VerifierOptions = {
 	readonly loader?: string;
 	readonly env?: NodeJS.ProcessEnv;
@@ -26,7 +28,36 @@ const verifier = fileURLToPath(new URL('../../../scripts/verify-packed-cli.mjs',
 const verifierModuleUrl = new URL('../../../scripts/verify-packed-cli.mjs', import.meta.url).href;
 const cleanupModuleUrl = new URL('../../../scripts/packed-cli-cleanup.mjs', import.meta.url).href;
 const temporaryRoots: string[] = [];
+const packShapes: readonly PackShape[] = ['array', 'keyed'];
+/** Fake npm: delegates to the real npm and prints its pack result in the requested JSON shape. */
+const npmShimBody = `#!/usr/bin/env node
+const { spawnSync } = require('node:child_process');
+const args = process.argv.slice(2);
+const { FAKE_NPM_REAL_PATH, FAKE_NPM_PACK_SHAPE, FAKE_NPM_PACK_PATCHES, FAKE_NPM_PACK_TEXT } = process.env;
+const child = spawnSync('npm', args, {
+  env: { ...process.env, PATH: FAKE_NPM_REAL_PATH },
+  encoding: 'utf8',
+  stdio: ['ignore', 'pipe', 'inherit'],
+});
+if (child.error) throw child.error;
+process.exitCode = child.status ?? 1;
+if (args[0] !== 'pack' || child.status !== 0) {
+  process.stdout.write(child.stdout);
+} else if (FAKE_NPM_PACK_TEXT !== undefined) {
+  process.stdout.write(FAKE_NPM_PACK_TEXT);
+} else {
+  const [packed] = Object.values(JSON.parse(child.stdout));
+  const results = JSON.parse(FAKE_NPM_PACK_PATCHES ?? '[{}]').map((patch) => {
+    const result = { ...packed, ...patch };
+    for (const [key, value] of Object.entries(patch)) if (value === null) delete result[key];
+    return [result.name ?? packed.name, result];
+  });
+  const output = FAKE_NPM_PACK_SHAPE === 'keyed' ? Object.fromEntries(results) : results.map(([, result]) => result);
+  process.stdout.write(JSON.stringify(output));
+}
+`;
 const cliBody = `#!/usr/bin/env bun
+import { createServer } from 'node:http';
 import { createInterface } from 'node:readline';
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 const config = process.env.TRACELATTICE_CONFIG ? JSON.parse(readFileSync(process.env.TRACELATTICE_CONFIG, 'utf8')) : {};
@@ -57,18 +88,78 @@ function writeSnapshot() {
   writeFileSync(snapshotPath, JSON.stringify({ version: 2, thoughts }));
 }
 if (snapshotPath && existsSync(snapshotPath)) stored.push(...JSON.parse(readFileSync(snapshotPath, 'utf8')).thoughts.flatMap((record) => record.thoughts));
-if (process.argv.includes('--version')) {
+const initializeResult = { protocolVersion: '2025-03-26', capabilities: {}, serverInfo: { name: 'tracelattice', version: '1.2.3' } };
+const httpSessions = new Map();
+let httpThoughts = 0;
+function recordHttpThought(owner, input) {
+  httpThoughts += 1;
+  const session = httpSessions.get(input.session_id);
+  if (session && session.owner !== owner) return { code: 'SESSION_ACCESS_DENIED', error: 'Access denied' };
+  if (session?.expired) return { code: 'SESSION_EXPIRED' };
+  const own = [...httpSessions.values()].filter((entry) => owner !== undefined && entry.owner === owner && !entry.expired);
+  if (!session && own.length >= Number(process.env.TRACELATTICE_SESSION_MAX_PER_OWNER ?? 50)) own[0].expired = true;
+  const length = (session && !input.reset_state ? session.length : 0) + 1;
+  httpSessions.set(input.session_id, { owner, length });
+  return { session_id: input.session_id, thought_history_length: length };
+}
+function serveHttp() {
+  const stateful = process.env.TRACELATTICE_STREAMABLE_HTTP_STATEFUL !== 'false';
+  let clients = 0;
+  const server = createServer(async (request, response) => {
+    let body = '';
+    try {
+      for await (const chunk of request) body += chunk;
+    } catch {
+      return; // The client is gone, or the stop closed its connection.
+    }
+    if (request.url === '/metrics') {
+      response.writeHead(200, { 'content-type': 'text/plain; version=0.0.4; charset=utf-8' });
+      response.end('sequentialthinking_thought_requests_total{} ' + httpThoughts + '\\n');
+      return;
+    }
+    if (request.method === 'GET') return response.end();
+    const message = JSON.parse(body);
+    const headers = { 'content-type': 'application/json' };
+    let result = initializeResult;
+    if (message.method === 'initialize') {
+      if (stateful) headers['mcp-session-id'] = 'client-' + ++clients;
+    } else {
+      const owner = stateful ? request.headers['mcp-session-id'] : undefined;
+      result = { content: [{ type: 'text', text: JSON.stringify(recordHttpThought(owner, message.params.arguments)) }] };
+    }
+    response.writeHead(200, headers).end(JSON.stringify({ jsonrpc: '2.0', id: message.id, result }));
+  });
+  process.on('SIGTERM', () => {
+    server.close(() => process.exit(0));
+    server.closeAllConnections();
+  });
+  server.listen(Number(process.env.TRACELATTICE_STREAMABLE_HTTP_PORT), '127.0.0.1', () => console.error('running on Streamable HTTP transport'));
+}
+if (config.features?.dagEdges) {
+  console.error('Fatal error running server ' + config.features.dagEdges);
+  process.exitCode = 1;
+} else if (process.argv.includes('--version')) {
   console.log('tracelattice v1.2.3');
+} else if (process.env.TRACELATTICE_TRANSPORT_TYPE === 'streamable-http') {
+  serveHttp();
 } else {
   const lines = createInterface({ input: process.stdin });
-  lines.on('close', () => {
+  const releaseLock = () => {
     if (lockPath) rmSync(lockPath, { recursive: true, force: true });
-  });
+  };
+  const leave = () => {
+    releaseLock();
+    process.exit(0);
+  };
+  lines.on('close', releaseLock);
+  process.on('SIGHUP', leave);
+  process.stdout.on('error', leave);
   lines.on('line', (line) => {
     const request = JSON.parse(line);
     if (request.method === 'notifications/initialized') return;
     let result;
-    if (request.method === 'initialize') result = { protocolVersion: '2025-03-26', capabilities: {}, serverInfo: { name: 'tracelattice', version: '1.2.3' } };
+    if (request.method === 'ping') console.error('Log lines were dropped because they did not fit in the stderr buffer');
+    if (request.method === 'initialize') result = initializeResult;
     else if (request.method === 'tools/list') result = { tools: [{ name: 'sequentialthinking_tools' }] };
     else {
       const input = request.params?.arguments;
@@ -373,6 +464,141 @@ const cases: readonly FixtureCase[] = [
 			),
 	},
 	{
+		label: 'packed CLI letting another HTTP client extend a thought session',
+		code: 'PACKED_HTTP_FAILED: append by another client',
+		mutate: async (root) =>
+			writeFile(join(root, 'dist/cli.js'), cliBody.replace('session.owner !== owner', 'false')),
+	},
+	{
+		label: 'packed CLI letting another HTTP client reset a thought session',
+		code: 'PACKED_HTTP_FAILED: reset by another client',
+		mutate: async (root) =>
+			writeFile(
+				join(root, 'dist/cli.js'),
+				cliBody.replace('session.owner !== owner', 'session.owner !== owner && !input.reset_state')
+			),
+	},
+	{
+		label: 'packed CLI naming the owner of a refused thought session',
+		code: 'PACKED_HTTP_FAILED: refused append names the transport session of the owner',
+		mutate: async (root) =>
+			writeFile(join(root, 'dist/cli.js'), cliBody.replace("'Access denied'", 'session.owner')),
+	},
+	{
+		label: 'packed CLI ignoring the session limit of an HTTP client',
+		code: 'PACKED_HTTP_FAILED: oldest session of a client over its limit',
+		mutate: async (root) =>
+			writeFile(
+				join(root, 'dist/cli.js'),
+				cliBody.replace('own[0].expired = true', 'own[0].expired = false')
+			),
+	},
+	{
+		label: 'packed CLI giving stateless requests an owner each',
+		code: 'PACKED_HTTP_FAILED: second stateless thought',
+		mutate: async (root) =>
+			writeFile(
+				join(root, 'dist/cli.js'),
+				cliBody.replace(
+					"request.headers['mcp-session-id'] : undefined",
+					"request.headers['mcp-session-id'] : {}"
+				)
+			),
+	},
+	{
+		label: 'packed CLI serving no metrics over HTTP',
+		code: 'PACKED_HTTP_FAILED: GET /metrics answered 404',
+		mutate: async (root) =>
+			writeFile(
+				join(root, 'dist/cli.js'),
+				cliBody.replace(
+					"response.writeHead(200, { 'content-type': 'text/plain",
+					"response.writeHead(404, { 'content-type': 'text/plain"
+				)
+			),
+	},
+	{
+		label: 'packed CLI serving metrics that miss a thought',
+		code: 'PACKED_HTTP_FAILED: thought counter went from 0 to 0 after one thought',
+		mutate: async (root) =>
+			writeFile(join(root, 'dist/cli.js'), cliBody.replace('httpThoughts += 1;', '')),
+	},
+	{
+		label: 'packed CLI that stops answering when nobody reads its stderr',
+		code: 'PACKED_STDERR_FAILED: stderr check failed: PackedCliError: tools/call response timed out',
+		mutate: async (root) =>
+			writeFile(
+				join(root, 'dist/cli.js'),
+				cliBody.replace(
+					"if (request.method === 'notifications/initialized') return;",
+					"if (request.method === 'notifications/initialized' || request.id === 'unread-1500') return;"
+				)
+			),
+	},
+	{
+		label: 'packed CLI that hides how many log lines it dropped',
+		code: 'PACKED_STDERR_FAILED: stderr check failed: PackedCliError: log line with the number of dropped lines timed out',
+		mutate: async (root) =>
+			writeFile(join(root, 'dist/cli.js'), cliBody.replace('Log lines were dropped', 'Dropped')),
+	},
+	{
+		label: 'packed CLI that cuts a long startup error',
+		code: 'PACKED_STDERR_FAILED: stderr check failed: PackedCliError: refused start exited 1',
+		mutate: async (root) =>
+			writeFile(
+				join(root, 'dist/cli.js'),
+				cliBody.replace('+ config.features.dagEdges', '+ config.features.dagEdges.slice(0, 65536)')
+			),
+	},
+	{
+		label: 'packed CLI that dies of a hangup',
+		code: 'PACKED_DRAIN_FAILED: hangup did not drain: PackedCliError: CLI exited SIGHUP',
+		mutate: async (root) =>
+			writeFile(join(root, 'dist/cli.js'), cliBody.replace("process.on('SIGHUP', leave);", '')),
+	},
+	{
+		label: 'packed CLI that leaves its writer lock behind after a hangup',
+		code: 'PACKED_DRAIN_FAILED: hangup did not drain: PackedCliError: the writer lock was left behind',
+		mutate: async (root) =>
+			writeFile(
+				join(root, 'dist/cli.js'),
+				cliBody.replace(
+					"process.on('SIGHUP', leave);",
+					"process.on('SIGHUP', () => process.exit(0));"
+				)
+			),
+	},
+	{
+		label: 'packed CLI that dies of a closed stdout',
+		code: 'PACKED_DRAIN_FAILED: closed stdout did not drain: PackedCliError: CLI exited 1',
+		mutate: async (root) =>
+			writeFile(
+				join(root, 'dist/cli.js'),
+				cliBody.replace(
+					"process.stdout.on('error', leave);",
+					"process.stdout.on('error', () => process.exit(1));"
+				)
+			),
+	},
+	{
+		label: 'packed CLI that loses an accepted thought at a hangup',
+		code: 'PACKED_DRAIN_FAILED: hangup did not drain: PackedCliError: the accepted thought was lost',
+		mutate: async (root) =>
+			writeFile(
+				join(root, 'dist/cli.js'),
+				cliBody.replace(
+					'        writeSnapshot();',
+					'        if (config.persistenceFlushInterval < 1000) writeSnapshot();'
+				)
+			),
+	},
+	{
+		label: 'packed CLI waiting for stalled HTTP clients when it stops',
+		code: 'PACKED_HTTP_FAILED: stop with stalled clients',
+		mutate: async (root) =>
+			writeFile(join(root, 'dist/cli.js'), cliBody.replace('server.closeAllConnections();', '')),
+	},
+	{
 		label: 'missing CLI',
 		code: 'PACKED_CLI_MISSING',
 		mutate: async (root) => rm(join(root, 'dist/cli.js')),
@@ -572,6 +798,45 @@ const cases: readonly FixtureCase[] = [
 	},
 ];
 
+type MalformedPack = {
+	readonly label: string;
+	readonly code: 'PACK_RESULT_INVALID' | 'PACK_TARBALL_INVALID';
+	readonly env: NodeJS.ProcessEnv;
+};
+const malformedPacks: readonly MalformedPack[] = [
+	{ label: 'no result', code: 'PACK_RESULT_INVALID', env: { FAKE_NPM_PACK_PATCHES: '[]' } },
+	{
+		label: 'two results',
+		code: 'PACK_RESULT_INVALID',
+		env: { FAKE_NPM_PACK_PATCHES: '[{},{"name":"second-package"}]' },
+	},
+	{
+		label: 'a result without a filename',
+		code: 'PACK_RESULT_INVALID',
+		env: { FAKE_NPM_PACK_PATCHES: '[{"filename":null}]' },
+	},
+	{
+		label: 'a result without a name',
+		code: 'PACK_RESULT_INVALID',
+		env: { FAKE_NPM_PACK_PATCHES: '[{"name":null}]' },
+	},
+	{
+		label: 'text that is not JSON',
+		code: 'PACK_RESULT_INVALID',
+		env: { FAKE_NPM_PACK_TEXT: 'npm notice packed' },
+	},
+	{
+		label: 'a tarball outside the pack root',
+		code: 'PACK_TARBALL_INVALID',
+		env: { FAKE_NPM_PACK_PATCHES: '[{"filename":"../escaped.tgz"}]' },
+	},
+];
+const validFixture: FixtureCase = {
+	label: 'current explicit session contract',
+	code: '',
+	mutate: async () => undefined,
+};
+
 async function createFixture(fixtureCase: FixtureCase): Promise<string> {
 	const root = await mkdtemp(join(tmpdir(), 'tracelattice-packed-fixture-'));
 	temporaryRoots.push(root);
@@ -600,11 +865,23 @@ async function createFixture(fixtureCase: FixtureCase): Promise<string> {
 	return root;
 }
 
-async function createBunShimEnvironment(): Promise<NodeJS.ProcessEnv> {
+async function createShimEnvironment(packShape: PackShape): Promise<NodeJS.ProcessEnv> {
 	const runtimeRoot = await mkdtemp(join(tmpdir(), 'tracelattice-bun-runtime-'));
 	temporaryRoots.push(runtimeRoot);
 	await symlink(process.execPath, join(runtimeRoot, 'bun'));
-	return { ...process.env, PATH: `${runtimeRoot}${delimiter}${process.env.PATH ?? ''}` };
+	await writeFile(join(runtimeRoot, 'npm'), npmShimBody);
+	await chmod(join(runtimeRoot, 'npm'), 0o755);
+	const realPath = process.env.PATH ?? '';
+	return {
+		...process.env,
+		PATH: `${runtimeRoot}${delimiter}${realPath}`,
+		FAKE_NPM_REAL_PATH: realPath,
+		FAKE_NPM_PACK_SHAPE: packShape,
+	};
+}
+
+function perPackShape<T extends object>(entries: readonly T[]) {
+	return packShapes.flatMap((packShape) => entries.map((entry) => ({ ...entry, packShape })));
 }
 
 async function runVerifier(
@@ -616,7 +893,7 @@ async function runVerifier(
 		: [verifier, '--package-dir', packageDirectory];
 	const child = spawn(process.execPath, nodeArguments, {
 		stdio: ['ignore', 'pipe', 'pipe'],
-		env: env ?? (await createBunShimEnvironment()),
+		env: env ?? (await createShimEnvironment('array')),
 	});
 	let stdout = '';
 	let stderr = '';
@@ -726,44 +1003,62 @@ export async function rm(path, options) {
 	return loader;
 }
 
-afterEach(async () => {
+afterAll(async () => {
 	await Promise.all(
 		temporaryRoots.splice(0).map((root) => rm(root, { recursive: true, force: true }))
 	);
 });
 
 describe('packed CLI artifact contract', () => {
-	it('verifies named thought sessions through the installed library and CLI', async () => {
-		// Given
-		const packageDirectory = await createFixture({
-			label: 'current explicit session contract',
-			code: '',
-			mutate: async () => undefined,
-		});
-		// When
-		const result = await runVerifier(packageDirectory);
-		// Then
-		expect(result.code).toBe(0);
-		const receipt: unknown = JSON.parse(result.stdout);
-		expect(receipt).toHaveProperty('protocolCheck', {
-			initialize: true,
-			toolsList: true,
-			validCall: true,
-			invalidCall: true,
-		});
-		expect(receipt).toHaveProperty('sqliteCheck', {
-			write: true,
-			restoredVerification: true,
-			missingTargetRejected: true,
-		});
-		expect(receipt).toHaveProperty('fileLockCheck', {
-			durableWrite: true,
-			lockHeld: true,
-			liveOwnerRejected: true,
-			killedOwnerReclaimed: true,
-			restoredThought: true,
-		});
-	}, 120_000);
+	it.each(packShapes)(
+		'verifies named thought sessions through the installed library and CLI from %s npm pack output',
+		async (packShape) => {
+			// Given
+			const packageDirectory = await createFixture(validFixture);
+			// When
+			const result = await runVerifier(packageDirectory, {
+				env: await createShimEnvironment(packShape),
+			});
+			// Then
+			expect(result.code).toBe(0);
+			const receipt: unknown = JSON.parse(result.stdout);
+			expect(receipt).toHaveProperty('protocolCheck', {
+				initialize: true,
+				toolsList: true,
+				validCall: true,
+				invalidCall: true,
+			});
+			expect(receipt).toHaveProperty('sqliteCheck', {
+				write: true,
+				restoredVerification: true,
+				missingTargetRejected: true,
+			});
+			expect(receipt).toHaveProperty('fileLockCheck', {
+				durableWrite: true,
+				lockHeld: true,
+				liveOwnerRejected: true,
+				killedOwnerReclaimed: true,
+				restoredThought: true,
+			});
+			expect(receipt).toHaveProperty('httpCheck', {
+				appendDenied: true,
+				resetDenied: true,
+				ownerHidden: true,
+				ownerHistoryKept: true,
+				perOwnerLimit: true,
+				statelessChain: true,
+				thoughtsCounted: true,
+				stalledClientsClosed: true,
+			});
+			expect(receipt).toHaveProperty('stderrCheck', {
+				unreadCalls: 3000,
+				dropsReported: true,
+				startupErrorComplete: true,
+			});
+			expect(receipt).toHaveProperty('drainCheck', { hangup: true, closedStdout: true });
+		},
+		120_000
+	);
 
 	it('validates a preserved artifact with null source SHA without changing stdout', async () => {
 		// Given
@@ -774,7 +1069,7 @@ describe('packed CLI artifact contract', () => {
 		});
 		const outputDirectory = await mkdtemp(join(tmpdir(), 'tracelattice-release-output-'));
 		temporaryRoots.push(outputDirectory);
-		const environment = await createBunShimEnvironment();
+		const environment = await createShimEnvironment('array');
 		delete environment.TRACELATTICE_SOURCE_SHA;
 		environment.TRACELATTICE_PACK_OUTPUT_DIR = outputDirectory;
 		// When
@@ -808,7 +1103,7 @@ describe('packed CLI artifact contract', () => {
 		const outputLink = `${outputTarget}-link`;
 		temporaryRoots.push(outputTarget, outputLink);
 		await symlink(outputTarget, outputLink);
-		const environment = await createBunShimEnvironment();
+		const environment = await createShimEnvironment('array');
 		environment.TRACELATTICE_PACK_OUTPUT_DIR = outputLink;
 		// When
 		const result = await runVerifier(packageDirectory, { env: environment });
@@ -830,7 +1125,7 @@ describe('packed CLI artifact contract', () => {
 		});
 		const outputDirectory = await mkdtemp(join(tmpdir(), 'tracelattice-release-output-'));
 		temporaryRoots.push(outputDirectory);
-		const environment = await createBunShimEnvironment();
+		const environment = await createShimEnvironment('array');
 		environment.TRACELATTICE_PACK_OUTPUT_DIR = outputDirectory;
 		const loader = await createValidatorFailureLoader();
 		// When
@@ -854,7 +1149,7 @@ describe('packed CLI artifact contract', () => {
 		});
 		const outputDirectory = await mkdtemp(join(tmpdir(), 'tracelattice-release-output-'));
 		temporaryRoots.push(outputDirectory);
-		const environment = await createBunShimEnvironment();
+		const environment = await createShimEnvironment('array');
 		environment.TRACELATTICE_PACK_OUTPUT_DIR = outputDirectory;
 		const loader = await createValidatorFailureLoader(true);
 		// When
@@ -870,13 +1165,31 @@ describe('packed CLI artifact contract', () => {
 		expect(result.stderr).toContain('INSTALL_SUCCEEDED=true');
 	}, 120_000);
 
-	it.each(cases)(
-		'rejects $label with $code after packing and installing',
-		async (fixtureCase) => {
+	it.concurrent.each(perPackShape(malformedPacks))(
+		'rejects $label with $code from $packShape npm pack output',
+		async ({ code, env, packShape }) => {
+			// Given
+			const packageDirectory = await createFixture(validFixture);
+			const environment = { ...(await createShimEnvironment(packShape)), ...env };
+			// When
+			const result = await runVerifier(packageDirectory, { env: environment });
+			// Then
+			expect(result.code).not.toBe(0);
+			expect(result.stderr).toContain(`${code}: `);
+			expect(result.stderr).toContain('PACK_SUCCEEDED=true');
+			expect(result.stderr).toContain('INSTALL_SUCCEEDED=false');
+		},
+		120_000
+	);
+	it.concurrent.each(perPackShape(cases))(
+		'rejects $label with $code after packing and installing from $packShape npm pack output',
+		async ({ packShape, ...fixtureCase }) => {
 			// Given
 			const packageDirectory = await createFixture(fixtureCase);
 			// When
-			const result = await runVerifier(packageDirectory);
+			const result = await runVerifier(packageDirectory, {
+				env: await createShimEnvironment(packShape),
+			});
 			// Then
 			expect(result.code).not.toBe(0);
 			expect(result.stderr).toContain(fixtureCase.code);
@@ -912,19 +1225,20 @@ describe('packed CLI artifact contract', () => {
 		if (!missingImport) throw new Error('missing root import fixture case is required');
 		const packageDirectory = await createFixture(missingImport);
 		const loader = await createCleanupFailureLoader();
-		const before = new Set(
-			(await readdir(tmpdir())).filter((entry) => /^tracelattice-(?:pack|consumer)-/.test(entry))
-		);
+		const temporaryDirectory = await mkdtemp(join(tmpdir(), 'tracelattice-verifier-tmp-'));
+		temporaryRoots.push(temporaryDirectory);
+		const environment = await createShimEnvironment('array');
+		environment.TMPDIR = temporaryDirectory;
 		// When
-		const result = await runVerifier(packageDirectory, { loader });
+		const result = await runVerifier(packageDirectory, { loader, env: environment });
 		// Then
 		expect(result.code).not.toBe(0);
 		expect(result.stderr).toContain('PACKED_EXPORT_MISSING: . import');
 		expect(result.stderr).toContain('injected consumer cleanup rejection');
 		expect(result.stderr).toContain('PACK_SUCCEEDED=true');
 		expect(result.stderr).toContain('INSTALL_SUCCEEDED=true');
-		const leaked = (await readdir(tmpdir())).filter(
-			(entry) => /^tracelattice-(?:pack|consumer)-/.test(entry) && !before.has(entry)
+		const leaked = (await readdir(temporaryDirectory)).filter((entry) =>
+			/^tracelattice-(?:pack|consumer)-/.test(entry)
 		);
 		expect(leaked).toEqual([]);
 	}, 120_000);
@@ -937,19 +1251,20 @@ describe('packed CLI artifact contract', () => {
 		if (!brokenRuntime) throw new Error('broken runtime fixture case is required');
 		const packageDirectory = await createFixture(brokenRuntime);
 		const loader = await createCleanupFailureLoader();
-		const before = new Set(
-			(await readdir(tmpdir())).filter((entry) => /^tracelattice-(?:pack|consumer)-/.test(entry))
-		);
+		const temporaryDirectory = await mkdtemp(join(tmpdir(), 'tracelattice-verifier-tmp-'));
+		temporaryRoots.push(temporaryDirectory);
+		const environment = await createShimEnvironment('array');
+		environment.TMPDIR = temporaryDirectory;
 		// When
-		const result = await runVerifier(packageDirectory, { loader });
+		const result = await runVerifier(packageDirectory, { loader, env: environment });
 		// Then
 		expect(result.code).not.toBe(0);
 		expect(result.stderr).toContain('PACKED_LIBRARY_RUNTIME_FAILED');
 		expect(result.stderr).toContain('injected consumer cleanup rejection');
 		expect(result.stderr).toContain('PACK_SUCCEEDED=true');
 		expect(result.stderr).toContain('INSTALL_SUCCEEDED=true');
-		const leaked = (await readdir(tmpdir())).filter(
-			(entry) => /^tracelattice-(?:pack|consumer)-/.test(entry) && !before.has(entry)
+		const leaked = (await readdir(temporaryDirectory)).filter((entry) =>
+			/^tracelattice-(?:pack|consumer)-/.test(entry)
 		);
 		expect(leaked).toEqual([]);
 	}, 120_000);

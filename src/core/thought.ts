@@ -77,6 +77,13 @@ export type ThoughtData = Omit<
 	 */
 	retracted?: boolean;
 
+	/**
+	 * Id of the thought that this `backtrack` thought retracts. `backtrack_target` is a number, and
+	 * numbers can be used again. Not part of schema input: admission sets it to the target it resolved.
+	 * Missing on backtracks that were stored before 2.5.0.
+	 */
+	backtrack_target_id?: ThoughtId;
+
 	/** Current step recommendation (post-normalization, with defaults filled). */
 	current_step?: StepRecommendation;
 

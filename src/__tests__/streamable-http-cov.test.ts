@@ -9,7 +9,7 @@ import {
 import { HealthChecker } from '../health/HealthChecker.js';
 import type { IMetrics } from '../contracts/interfaces.js';
 import { TransportStopTimeoutError } from '../errors.js';
-import { getListeningPort } from './integration/ProtocolHarness.js';
+import { INITIALIZE_PARAMS, getListeningPort } from './integration/ProtocolHarness.js';
 import {
 	connectGatedTransport,
 	controlledCallBody,
@@ -82,6 +82,13 @@ function jsonRpcBody(
 		method,
 		params: params ?? {},
 	});
+}
+
+/**
+ * Build the only request that opens a session.
+ */
+function initializeBody(id: number | string): string {
+	return jsonRpcBody(id, 'initialize', INITIALIZE_PARAMS);
 }
 
 /**
@@ -205,7 +212,7 @@ describe('StreamableHttpTransport — coverage gaps', () => {
 			await httpRequest({
 				port,
 				headers: { 'content-type': 'application/json' },
-				body: jsonRpcBody(1, 'tools/list'),
+				body: initializeBody(1),
 			});
 
 			// Should have recorded counter
@@ -230,7 +237,7 @@ describe('StreamableHttpTransport — coverage gaps', () => {
 			await httpRequest({
 				port,
 				headers: { 'content-type': 'application/json' },
-				body: jsonRpcBody(1, 'tools/list'),
+				body: initializeBody(1),
 			});
 
 			const gaugeCalls = metrics.calls.filter(
@@ -285,7 +292,7 @@ describe('StreamableHttpTransport — coverage gaps', () => {
 			const res1 = await httpRequest({
 				port,
 				headers: { 'content-type': 'application/json' },
-				body: jsonRpcBody(1, 'tools/list'),
+				body: initializeBody(1),
 			});
 			const sessionId = res1.headers['mcp-session-id'] as string;
 			expect(sessionId).toBeDefined();
@@ -367,7 +374,7 @@ describe('StreamableHttpTransport — coverage gaps', () => {
 				const res = await httpRequest({
 					port,
 					headers: { 'content-type': 'application/json' },
-					body: jsonRpcBody(1, 'tools/list'),
+					body: initializeBody(1),
 				});
 				// If we get a response, it should be 503
 				expect(res.statusCode).toBe(503);
@@ -398,7 +405,7 @@ describe('StreamableHttpTransport — coverage gaps', () => {
 			const postRes = await httpRequest({
 				port,
 				headers: { 'content-type': 'application/json' },
-				body: jsonRpcBody(1, 'tools/list'),
+				body: initializeBody(1),
 			});
 			const sessionId = postRes.headers['mcp-session-id'] as string;
 
@@ -440,7 +447,7 @@ describe('StreamableHttpTransport — coverage gaps', () => {
 				await httpRequest({
 					port,
 					headers: { 'content-type': 'application/json' },
-					body: jsonRpcBody(i + 1, 'tools/list'),
+					body: initializeBody(i + 1),
 				});
 			}
 
@@ -458,7 +465,7 @@ describe('StreamableHttpTransport — coverage gaps', () => {
 		const mcpPost = (): Parameters<typeof httpRequest>[0] => ({
 			port,
 			headers: { 'content-type': 'application/json' },
-			body: jsonRpcBody(1, 'tools/list'),
+			body: initializeBody(1),
 		});
 
 		it('serves /health and /ready after the client budget is spent', async () => {
@@ -918,17 +925,25 @@ describe('StreamableHttpTransport — error handling coverage', () => {
 			await transport.connect(mcpServer);
 			port = getListeningPort(transport);
 
+			const opened = await httpRequest({
+				port,
+				headers: { 'content-type': 'application/json' },
+				body: initializeBody(1),
+			});
+
 			// Notification (no id) — server returns null response
 			const res = await httpRequest({
 				port,
-				headers: { 'content-type': 'application/json' },
+				headers: {
+					'content-type': 'application/json',
+					'mcp-session-id': String(opened.headers['mcp-session-id']),
+				},
 				body: JSON.stringify({
 					jsonrpc: '2.0',
 					method: 'notifications/initialized',
 				}),
 			});
-			// 200 or 202 are both acceptable
-			expect([200, 202]).toContain(res.statusCode);
+			expect(res.statusCode).toBe(202);
 		});
 	});
 

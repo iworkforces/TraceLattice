@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as v from 'valibot';
@@ -20,6 +20,9 @@ import { SkillRegistry } from '../../registry/SkillRegistry.js';
 import { ToolRegistry } from '../../registry/ToolRegistry.js';
 import { SEQUENTIAL_THINKING_TOOL } from '../../schema.js';
 import { ServerConfig } from '../../ServerConfig.js';
+import { hideHostSettings } from '../helpers/factories.js';
+import { captureLogLines } from '../helpers/stderrLines.js';
+import { advanceTimeAsync } from '../helpers/timers.js';
 
 const SuspendedResponseSchema = v.object({
 	status: v.literal('suspended'),
@@ -110,6 +113,9 @@ function toolDocument(name: string, description: string): string {
 		'# Body',
 	].join('\n');
 }
+
+// Registered first, so the snapshot below records the hidden environment.
+beforeEach(() => hideHostSettings());
 
 beforeEach(() => {
 	originalEnvironment.clear();
@@ -255,7 +261,7 @@ describe('effective runtime configuration', () => {
 		});
 		liveServers.add(server);
 		const logger = server.getContainer().resolve('Logger');
-		const output = vi.spyOn(console, 'error').mockImplementation(() => {});
+		const output = captureLogLines();
 
 		logger.info('logged from raw file config');
 		logger.warn('from raw file config');
@@ -281,7 +287,7 @@ describe('effective runtime configuration', () => {
 		vi.stubEnv('TRACELATTICE_CONFIG', path);
 		vi.stubEnv('TRACELATTICE_LOG_LEVEL', 'warn');
 		vi.stubEnv('TRACELATTICE_PRETTY_LOG', 'false');
-		const output = vi.spyOn(console, 'error').mockImplementation(() => {});
+		const output = captureLogLines();
 		const server = await initializeServer();
 		liveServers.add(server);
 		const logger = server.getContainer().resolve('Logger');
@@ -297,6 +303,60 @@ describe('effective runtime configuration', () => {
 			level: 'warn',
 			message: 'configured warning',
 		});
+	});
+
+	it.each([
+		['persistence.enabled', { persistence: { enabled: 'false' } }],
+		[
+			'persistence.options.persistBranches',
+			{ persistence: { enabled: true, options: { persistBranches: 'false' } } },
+		],
+		['features.dagEdges', { persistence: { enabled: true }, features: { dagEdges: 'false' } }],
+		['features.compression', { persistence: { enabled: true }, features: { compression: 0 } }],
+	])('refuses a mistyped %s before it opens storage', async (setting, settings) => {
+		for (const backend of ['file', 'sqlite']) {
+			const directory = await mkdtemp(join(tmpdir(), 'tracelattice-mistyped-'));
+			temporaryDirectories.add(directory);
+			const options = { dataDir: join(directory, 'data'), dbPath: join(directory, 'history.db') };
+			const given = 'options' in settings.persistence ? settings.persistence.options : {};
+			const file = {
+				skillDirs: [],
+				toolDirs: [],
+				...settings,
+				persistence: { ...settings.persistence, backend, options: { ...options, ...given } },
+			};
+			const refusal = {
+				code: 'CONFIGURATION_ERROR',
+				message: expect.stringContaining(`${setting} must be true or false`),
+			};
+
+			vi.stubEnv('TRACELATTICE_CONFIG', await writeConfig(JSON.stringify(file)));
+			await expect(initializeServer()).rejects.toMatchObject(refusal);
+			await expect(
+				createServer({ fileConfig: file as unknown as ConfigFileOptions })
+			).rejects.toMatchObject(refusal);
+
+			expect(await readdir(directory)).toEqual([]);
+		}
+	});
+
+	it('starts with defaults after reporting a missing explicit file once', async () => {
+		const directory = await mkdtemp(join(tmpdir(), 'tracelattice-absent-'));
+		temporaryDirectories.add(directory);
+		const path = join(directory, 'config.yaml');
+		vi.stubEnv('TRACELATTICE_CONFIG', path);
+		vi.stubEnv('TRACELATTICE_SKILL_DIRS', '');
+		vi.stubEnv('TRACELATTICE_TOOL_DIRS', '');
+		vi.stubEnv('TRACELATTICE_MAX_HISTORY_SIZE', '432');
+		const output = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+		const server = await initializeServer();
+		liveServers.add(server);
+
+		const reports = output.mock.calls.filter((call) => call.join(' ').includes(path));
+		expect(reports).toHaveLength(1);
+		expect(server.config.maxHistorySize).toBe(432);
+		expect(server.config.persistence).toEqual({ enabled: false, backend: 'memory' });
 	});
 
 	it('applies false feature overrides and the selected strategy to running services', async () => {
@@ -466,11 +526,11 @@ describe('effective runtime configuration', () => {
 	});
 
 	it.each([
-		{ maxRetries: 0, expectedAttempts: 1, elapsedRetryTime: 0 },
-		{ maxRetries: 2, expectedAttempts: 3, elapsedRetryTime: 600 },
+		{ maxRetries: 0, expectedAttempts: 1, retryDelays: [] },
+		{ maxRetries: 2, expectedAttempts: 3, retryDelays: [100, 500] },
 	])(
 		'limits configured file retries to $maxRetries after the initial attempt',
-		async ({ maxRetries, expectedAttempts, elapsedRetryTime }) => {
+		async ({ maxRetries, expectedAttempts, retryDelays }) => {
 			vi.useFakeTimers({ shouldAdvanceTime: false });
 			const server = await createServer({
 				fileConfig: {
@@ -501,7 +561,7 @@ describe('effective runtime configuration', () => {
 			);
 			await firstAttempt.promise;
 			await Promise.resolve();
-			await vi.advanceTimersByTimeAsync(elapsedRetryTime);
+			for (const delay of retryDelays) await advanceTimeAsync(delay);
 			const stopOutcome = await stopOutcomePromise;
 
 			expect(save).toHaveBeenCalledTimes(expectedAttempts);

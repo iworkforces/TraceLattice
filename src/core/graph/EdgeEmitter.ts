@@ -15,6 +15,7 @@ import type { ThoughtData } from '../thought.js';
 import type { ResolvedThoughtReferences, ThoughtAdmissionContext } from '../IHistoryManager.js';
 import { resolvedVerificationTarget } from '../evaluator/VerificationLinks.js';
 import type { Edge, EdgeKind } from './Edge.js';
+import { findEdge } from './EdgeStore.js';
 import {
 	generateEdgeId,
 	type BranchId,
@@ -247,10 +248,7 @@ export class EdgeEmitter {
 			this._logger.warn('EdgeStore not available; skipping edge', { kind });
 			return false;
 		}
-		const duplicate = this._edgeStore
-			.outgoing(sessionId, from)
-			.some((existing) => existing.kind === kind && existing.to === to);
-		if (duplicate) return false;
+		if (findEdge(this._edgeStore, edge) !== undefined) return false;
 		try {
 			this._edgeStore.addEdge(edge);
 			return true;

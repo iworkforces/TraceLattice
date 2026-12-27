@@ -36,7 +36,8 @@ Subclasses implement: `_fileExtensions`, `_entityName`, `_shouldSkipFile`, `_par
 - Tools: `.tool.md`. Skills: `.md`, `.yml`, `.yaml`.
 - Both registries use `add`, `remove`, `update`, `get`, `getAll`, `has`, `getNames`, `clear`, and `size` from `BaseRegistry`.
 - `lazyDiscovery` is accepted on the options type but **unused in the class**. Gated in `lib.ts` (`autoDiscover` vs `lazyDiscovery`).
-- `existsSync` is the only sync FS call (skip missing dirs). Everything else is async.
+- Discovery keeps the last good version of a known item when its file cannot be read, does not parse or has no complete frontmatter, and when its directory cannot be read. Each case logs one warning. Only `ENOENT` means deleted: the item goes, without a warning. A file without frontmatter that was never an item is skipped silently.
+- All file system calls are async. There is no `existsSync` check: it would report an unreadable directory as missing.
 - `ToolRegistry.get()` still probes `tool:${name}` — that per-name cache is **dead**. Only `'all'` is set.
 
 ## FORBIDDEN

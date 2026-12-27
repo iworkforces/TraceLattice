@@ -2,7 +2,6 @@ import { existsSync } from 'node:fs';
 import { readFile, readdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import type { IMetrics } from '../contracts/interfaces.js';
 import type {
 	PersistenceConfig,
 	PersistenceBackend,
@@ -16,13 +15,30 @@ import { PersistenceCompatibilityError } from '../errors.js';
 import {
 	EMPTY_FILE_SNAPSHOT_V2,
 	parseFileSnapshotV2,
+	reparseFileSnapshotV2,
 	restoreRecordsInSnapshot,
 	serializeFileSnapshotV2,
 	sessionsInSnapshot,
 } from './FileSnapshotV2.js';
 import type { FileSnapshotV2 } from './FileSnapshotTypes.js';
-import { stageBacktrackPersistence } from './BacktrackPersistence.js';
-import { FILE_WRITER_LOCK_NAME, FileWriter, type FileWriterOperations } from './FileWriter.js';
+import {
+	stageBacktrackPersistence,
+	stageBranchPersistence,
+	type StagedThoughtState,
+} from '../core/BacktrackPersistence.js';
+import {
+	FILE_WRITER_LOCK_NAME,
+	FileWriter,
+	isSameFileVersion,
+	nodeFileWriterOperations,
+	type FileIdentity,
+	type FileWriterOperations,
+} from './FileWriter.js';
+import {
+	PersistenceTimer,
+	type PersistenceBackendServices,
+	type PersistenceOperation,
+} from './PersistenceTimer.js';
 import {
 	assertBranchScope,
 	assertEdgeScopes,
@@ -32,21 +48,47 @@ import {
 	assertThoughtScope,
 	compareCodePoint,
 	parsePersistenceBranchId,
-} from './PersistenceScope.js';
+} from '../core/PersistenceScope.js';
 
-type FilePersistenceOptions = NonNullable<PersistenceConfig['options']> & {
-	readonly metrics?: IMetrics;
-	readonly writerOperations?: FileWriterOperations;
-};
+type FilePersistenceOptions = NonNullable<PersistenceConfig['options']> &
+	PersistenceBackendServices & { readonly writerOperations?: FileWriterOperations };
 
 const SNAPSHOT_NAME = 'snapshot.json';
+
+function thoughtsOf(snapshot: FileSnapshotV2, sessionId: SessionId): StagedThoughtState {
+	return {
+		history: snapshot.thoughts.find((record) => record.sessionId === sessionId)?.thoughts ?? [],
+		branches: snapshot.branches.filter((record) => record.sessionId === sessionId),
+	};
+}
+
+function withThoughtsOf(
+	snapshot: FileSnapshotV2,
+	sessionId: SessionId,
+	{ history, branches }: StagedThoughtState
+): FileSnapshotV2 {
+	return {
+		...snapshot,
+		thoughts: [
+			...snapshot.thoughts.filter((record) => record.sessionId !== sessionId),
+			...(history.length === 0 ? [] : [{ sessionId, thoughts: history }]),
+		],
+		branches: [
+			...snapshot.branches.filter((record) => record.sessionId !== sessionId),
+			...branches.map(({ branchId, thoughts }) => ({ sessionId, branchId, thoughts })),
+		],
+	};
+}
 
 export class FilePersistence implements PersistenceBackend {
 	private readonly _dataDir: string;
 	private readonly _maxHistorySize: number;
 	private readonly _persistBranches: boolean;
-	private readonly _metrics: IMetrics | undefined;
+	private readonly _timer: PersistenceTimer;
+	private readonly _operations: FileWriterOperations;
 	private readonly _writer: FileWriter;
+	/** The last snapshot that was read or published, and the file it stands for. */
+	private _kept: { readonly identity: FileIdentity; readonly snapshot: FileSnapshotV2 } | undefined;
 
 	constructor(options?: FilePersistenceOptions) {
 		const defaultDataDir = existsSync('.claude/data')
@@ -55,8 +97,9 @@ export class FilePersistence implements PersistenceBackend {
 		this._dataDir = options?.dataDir ?? defaultDataDir;
 		this._maxHistorySize = options?.maxHistorySize ?? 10000;
 		this._persistBranches = options?.persistBranches ?? true;
-		this._metrics = options?.metrics;
-		this._writer = new FileWriter(this._dataDir, options?.writerOperations, SNAPSHOT_NAME);
+		this._timer = new PersistenceTimer(options);
+		this._operations = options?.writerOperations ?? nodeFileWriterOperations;
+		this._writer = new FileWriter(this._dataDir, this._operations, SNAPSHOT_NAME, options?.logger);
 	}
 
 	public static async create(options?: FilePersistenceOptions): Promise<FilePersistence> {
@@ -74,7 +117,19 @@ export class FilePersistence implements PersistenceBackend {
 	public async saveThoughtForSession(sessionId: SessionId, thought: ThoughtData): Promise<void> {
 		const validatedSessionId = asSessionId(sessionId);
 		assertThoughtScope('saveThoughtForSession', validatedSessionId, thought);
-		await this._saveThought(validatedSessionId, thought);
+		await this._saveThoughts('save_thought', validatedSessionId, [thought]);
+	}
+
+	public async saveThoughtsForSession(
+		sessionId: SessionId,
+		thoughts: readonly ThoughtData[]
+	): Promise<void> {
+		const validatedSessionId = asSessionId(sessionId);
+		for (const thought of thoughts) {
+			assertThoughtScope('saveThoughtsForSession', validatedSessionId, thought);
+		}
+		if (thoughts.length === 0) return;
+		await this._saveThoughts('save_thoughts', validatedSessionId, thoughts);
 	}
 
 	public async saveBacktrackForSession(
@@ -84,40 +139,30 @@ export class FilePersistence implements PersistenceBackend {
 	): Promise<void> {
 		const validatedSessionId = asSessionId(sessionId);
 		await this._mutate('save_backtrack', (snapshot) => {
+			const { history, branches } = thoughtsOf(snapshot, validatedSessionId);
 			const staged = stageBacktrackPersistence(
 				validatedSessionId,
-				snapshot.thoughts.find((record) => record.sessionId === validatedSessionId)?.thoughts ?? [],
-				snapshot.branches
-					.filter((record) => record.sessionId === validatedSessionId)
-					.map((record) => ({ branchId: record.branchId, thoughts: record.thoughts })),
+				history,
+				branches,
 				thought,
 				targetThoughtId,
 				this._maxHistorySize
 			);
-			return {
-				...snapshot,
-				thoughts: [
-					...snapshot.thoughts.filter((record) => record.sessionId !== validatedSessionId),
-					{ sessionId: validatedSessionId, thoughts: staged.history },
-				],
-				branches: [
-					...snapshot.branches.filter((record) => record.sessionId !== validatedSessionId),
-					...staged.branches.map((branch) => ({
-						sessionId: validatedSessionId,
-						branchId: branch.branchId,
-						thoughts: branch.thoughts,
-					})),
-				],
-			};
+			return withThoughtsOf(snapshot, validatedSessionId, staged);
 		});
 	}
 
-	private async _saveThought(sessionId: SessionId, thought: ThoughtData): Promise<void> {
-		assertPersistableThoughts([thought], `${sessionId}/thoughts`);
-		await this._mutate('save_thought', (snapshot) => {
+	/** Checks all ids before retention, so several thoughts never pass where single saves fail. */
+	private async _saveThoughts(
+		operation: 'save_thought' | 'save_thoughts',
+		sessionId: SessionId,
+		thoughts: readonly ThoughtData[]
+	): Promise<void> {
+		assertPersistableThoughts(thoughts, `${sessionId}/thoughts`);
+		await this._mutate(operation, (snapshot) => {
 			const current =
 				snapshot.thoughts.find((record) => record.sessionId === sessionId)?.thoughts ?? [];
-			const prospective = [...current, thought];
+			const prospective = [...current, ...thoughts];
 			assertPersistableThoughtCollections(
 				[
 					{ sessionId, thoughts: prospective },
@@ -167,35 +212,26 @@ export class FilePersistence implements PersistenceBackend {
 			[{ sessionId, thoughts }],
 			`${sessionId}/branches/${branchId}`
 		);
+		const stage = (snapshot: FileSnapshotV2): StagedThoughtState => {
+			const { history, branches } = thoughtsOf(snapshot, sessionId);
+			return stageBranchPersistence(history, branches, { branchId, thoughts: [...thoughts] });
+		};
 		if (!this._persistBranches) {
-			await this._writer.run(async (dataDir) => {
-				const snapshot = await this._loadSnapshot(dataDir);
+			await this._read('save_branch', (snapshot) => {
+				const { history, branches } = stage(snapshot);
 				assertPersistableThoughtCollections(
-					[
-						{
-							sessionId,
-							thoughts:
-								snapshot.thoughts.find((record) => record.sessionId === sessionId)?.thoughts ?? [],
-						},
-						...snapshot.branches
-							.filter((record) => record.sessionId === sessionId)
-							.map((record) => ({ sessionId, thoughts: record.thoughts })),
-						{ sessionId, thoughts },
-					],
+					[history, ...branches.map((branch) => branch.thoughts)].map((stored) => ({
+						sessionId,
+						thoughts: stored,
+					})),
 					`${sessionId}/branches/${branchId}`
 				);
 			});
 			return;
 		}
-		await this._mutate('save_branch', (snapshot) => ({
-			...snapshot,
-			branches: [
-				...snapshot.branches.filter(
-					(record) => record.sessionId !== sessionId || record.branchId !== branchId
-				),
-				{ sessionId, branchId, thoughts: [...thoughts] },
-			],
-		}));
+		await this._mutate('save_branch', (snapshot) =>
+			withThoughtsOf(snapshot, sessionId, stage(snapshot))
+		);
 	}
 
 	public async deleteBranchForSession(sessionId: SessionId, branchId: BranchId): Promise<void> {
@@ -304,8 +340,7 @@ export class FilePersistence implements PersistenceBackend {
 
 	public async healthy(): Promise<boolean> {
 		try {
-			await this._writer.run(async (dataDir) => await this._loadSnapshot(dataDir));
-			return true;
+			return await this._read('health_check', () => true);
 		} catch (error) {
 			if (error instanceof Error) return false;
 			throw error;
@@ -320,23 +355,37 @@ export class FilePersistence implements PersistenceBackend {
 		await this._writer.close();
 	}
 
-	private async _read<T>(operation: string, select: (snapshot: FileSnapshotV2) => T): Promise<T> {
-		return await this._measure(
+	/** Resolves with a copy of what `select` picks, so callers cannot change the kept snapshot. */
+	private async _read<T>(
+		operation: PersistenceOperation,
+		select: (snapshot: FileSnapshotV2) => T
+	): Promise<T> {
+		return await this._timer.time(
 			operation,
 			async () =>
-				await this._writer.run(async (dataDir) => select(await this._loadSnapshot(dataDir)))
+				await this._writer.run(async (dataDir) => {
+					const selected = select(await this._loadSnapshot(dataDir));
+					// structuredClone would fail in Node on values nested as deep as a snapshot can hold.
+					return selected === undefined ? selected : JSON.parse(JSON.stringify(selected));
+				})
 		);
 	}
 
 	private async _mutate(
-		operation: string,
+		operation: PersistenceOperation,
 		mutate: (snapshot: FileSnapshotV2) => FileSnapshotV2
 	): Promise<void> {
-		await this._measure(operation, async () => {
+		await this._timer.time(operation, async () => {
 			await this._writer.run(async (dataDir) => {
 				const snapshotPath = join(dataDir, SNAPSHOT_NAME);
-				const updated = mutate(await this._loadSnapshot(dataDir));
-				await this._writer.publish(snapshotPath, serializeFileSnapshotV2(updated, snapshotPath));
+				const previous = await this._loadSnapshot(dataDir);
+				const updated = mutate(previous);
+				const content = serializeFileSnapshotV2(updated, snapshotPath);
+				// Before the publish, because the caller can change its thoughts once that waits.
+				const snapshot = reparseFileSnapshotV2(updated, previous, snapshotPath);
+				this._kept = undefined;
+				const identity = await this._writer.publish(snapshotPath, content);
+				if (identity !== undefined && snapshot !== undefined) this._kept = { identity, snapshot };
 			});
 		});
 	}
@@ -350,17 +399,14 @@ export class FilePersistence implements PersistenceBackend {
 		if (layoutEntries.length !== 1 || layoutEntries[0] !== SNAPSHOT_NAME) {
 			throw new PersistenceCompatibilityError(dataDir, 'directory does not match File v2 layout');
 		}
-		return parseFileSnapshotV2(await readFile(snapshotPath, 'utf-8'), snapshotPath);
-	}
-
-	private async _measure<T>(operation: string, action: () => Promise<T>): Promise<T> {
-		const startTime = Date.now();
-		try {
-			return await action();
-		} finally {
-			this._metrics?.histogram('persistence_op_duration_seconds', (Date.now() - startTime) / 1000, {
-				operation,
-			});
+		// Read before the content: a change in between then shows as another version of the file.
+		const identity = await this._operations.identify(snapshotPath);
+		if (this._kept !== undefined && isSameFileVersion(this._kept.identity, identity)) {
+			return this._kept.snapshot;
 		}
+		this._kept = undefined;
+		const snapshot = parseFileSnapshotV2(await readFile(snapshotPath, 'utf-8'), snapshotPath);
+		this._kept = { identity, snapshot };
+		return snapshot;
 	}
 }

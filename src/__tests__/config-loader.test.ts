@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 vi.mock('node:fs', () => ({
 	readFileSync: vi.fn(),
@@ -12,6 +12,7 @@ import { readFileSync, existsSync } from 'node:fs';
 import { ConfigLoader } from '../config/ConfigLoader.js';
 import { ConfigurationError } from '../errors.js';
 import { ServerConfig } from '../ServerConfig.js';
+import { hideHostSettings } from './helpers/factories.js';
 
 const mockReadFileSync = readFileSync as unknown as ReturnType<typeof vi.fn>;
 const mockExistsSync = existsSync as unknown as ReturnType<typeof vi.fn>;
@@ -25,18 +26,7 @@ describe('ConfigLoader', () => {
 		mockReadFileSync.mockImplementation(() => '');
 	});
 
-	afterEach(() => {
-		delete process.env.TRACELATTICE_CONFIG;
-		delete process.env.TRACELATTICE_MAX_HISTORY_SIZE;
-		delete process.env.TRACELATTICE_MAX_BRANCHES;
-		delete process.env.TRACELATTICE_MAX_BRANCH_SIZE;
-		delete process.env.TRACELATTICE_LOG_LEVEL;
-		delete process.env.TRACELATTICE_PRETTY_LOG;
-		delete process.env.TRACELATTICE_SKILL_DIRS;
-		delete process.env.TRACELATTICE_TOOL_DIRS;
-		delete process.env.TRACELATTICE_DISCOVERY_CACHE_TTL;
-		delete process.env.TRACELATTICE_DISCOVERY_CACHE_MAX_SIZE;
-	});
+	beforeEach(() => hideHostSettings());
 
 	describe('constructor', () => {
 		it('should use default search paths when no custom path', () => {
@@ -254,6 +244,48 @@ describe('ConfigLoader', () => {
 				persistenceMaxRetries: 3,
 			});
 			consoleSpy.mockRestore();
+		});
+	});
+
+	describe('missing files', () => {
+		const missing = (path: string) => () => {
+			throw Object.assign(new Error(`ENOENT: no such file or directory, open '${path}'`), {
+				code: 'ENOENT',
+			});
+		};
+
+		it.each(['constructor', 'environment'])(
+			'should report a missing path from the %s once and continue',
+			(source) => {
+				const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+				mockReadFileSync.mockImplementation(missing('/absent/config.yaml'));
+				process.env.TRACELATTICE_MAX_HISTORY_SIZE = '432';
+				if (source === 'environment') process.env.TRACELATTICE_CONFIG = '/absent/config.yaml';
+				loader = new ConfigLoader(source === 'constructor' ? '/absent/config.yaml' : undefined);
+
+				expect(loader.load()).toEqual({ maxHistorySize: 432 });
+
+				expect(consoleSpy).toHaveBeenCalledOnce();
+				const line = consoleSpy.mock.calls[0]?.join(' ');
+				expect(line).toContain('/absent/config.yaml');
+				expect(line).toContain('no such file');
+				expect(line).not.toContain('\n');
+				consoleSpy.mockRestore();
+			}
+		);
+
+		it('should stay silent when no default file exists', () => {
+			const outputs = (['error', 'warn', 'log', 'info'] as const).map((method) =>
+				vi.spyOn(console, method).mockImplementation(() => {})
+			);
+			mockReadFileSync.mockImplementation(missing('any'));
+
+			expect(new ConfigLoader().load()).toEqual({});
+
+			for (const output of outputs) {
+				expect(output).not.toHaveBeenCalled();
+				output.mockRestore();
+			}
 		});
 	});
 
@@ -503,10 +535,6 @@ describe('ConfigLoader', () => {
 
 	describe('persistenceMaxPendingThoughtsPerSession', () => {
 		const ENV_NAME = 'TRACELATTICE_PERSISTENCE_MAX_PENDING_THOUGHTS_PER_SESSION';
-
-		afterEach(() => {
-			delete process.env[ENV_NAME];
-		});
 
 		it('should load the setting from JSON and YAML files', () => {
 			loader = new ConfigLoader();

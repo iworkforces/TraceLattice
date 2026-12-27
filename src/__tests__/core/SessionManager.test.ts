@@ -1,8 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { createOneOffOwner } from '../../context/RequestContext.js';
 import { asSessionId, type SessionId } from '../../contracts/ids.js';
 import { SessionManager, type SessionLike } from '../../core/SessionManager.js';
-import type { Logger } from '../../logger/StructuredLogger.js';
+import { StructuredLogger, type Logger } from '../../logger/StructuredLogger.js';
+import { hideHostSettings } from '../helpers/factories.js';
+import { captureLogLines } from '../helpers/stderrLines.js';
 
 interface TestSession extends SessionLike {
 	readonly id: string;
@@ -40,6 +43,8 @@ function session(id: string, lastAccessedAt: number, owner?: string): TestSessio
 function eligible(): boolean {
 	return true;
 }
+
+beforeEach(() => hideHostSettings());
 
 beforeEach(() => {
 	vi.useFakeTimers();
@@ -209,6 +214,201 @@ describe('SessionManager prospective admission planning', () => {
 	});
 });
 
+describe('SessionManager with owners that exist for one request', () => {
+	function oneOff(id: string, lastAccessedAt: number): [SessionId, TestSession] {
+		return [asSessionId(id), session(id, lastAccessedAt, createOneOffOwner())];
+	}
+
+	it('counts all of them as one client', () => {
+		// Given
+		const manager = makeManager({ maxSessionsPerOwner: 2 });
+		const sessions = new Map([
+			[asSessionId('owned'), session('owned', 0, 'A')] as const,
+			oneOff('first', 1),
+			oneOff('second', 2),
+		]);
+
+		// When
+		const plan = manager.planProspectiveAdmission(sessions, createOneOffOwner(), eligible);
+		const pinned = manager.planProspectiveAdmission(sessions, createOneOffOwner(), () => false);
+		const ofNamedOwner = manager.planProspectiveAdmission(sessions, 'A', eligible);
+
+		// Then
+		expect(plan).toEqual([asSessionId('first')]);
+		expect(pinned).toBeUndefined();
+		expect(ofNamedOwner).toEqual([]);
+	});
+
+	it('evicts their sessions before older sessions that a client can still reach', () => {
+		// Given
+		const manager = makeManager({ maxSessions: 4 });
+		const sessions = new Map([
+			[asSessionId('stdio'), session('stdio', 0)] as const,
+			[asSessionId('owned'), session('owned', 1, 'A')] as const,
+			oneOff('first', 2),
+			oneOff('second', 3),
+		]);
+
+		// When
+		const plan = manager.planProspectiveAdmission(sessions, 'B', eligible);
+		const withoutSecond = new Map(sessions);
+		withoutSecond.set(asSessionId('next'), session('next', 4, 'B'));
+		withoutSecond.set(asSessionId('last'), session('last', 5, 'B'));
+		const planForThree = manager.planProspectiveAdmission(withoutSecond, 'B', eligible);
+
+		// Then
+		expect(plan).toEqual([asSessionId('first')]);
+		expect(planForThree).toEqual([
+			asSessionId('first'),
+			asSessionId('second'),
+			asSessionId('stdio'),
+		]);
+	});
+
+	it('holds a slot for one of them only where their shared quota has room', () => {
+		// Given
+		const manager = makeManager({ maxSessionsPerOwner: 2 });
+		const sessions = new Map([oneOff('first', 1), oneOff('second', 2)]);
+
+		// When
+		const pinned = manager.holdSlot(sessions, createOneOffOwner(), () => false);
+		const held = manager.holdSlot(sessions, createOneOffOwner(), eligible);
+
+		// Then
+		expect(pinned).toBeUndefined();
+		expect(held).toBeDefined();
+		expect(manager.heldSlotsFit(sessions, () => false)).toBe(false);
+	});
+});
+
+describe('SessionManager planning while a slot is held', () => {
+	const pinned = (): boolean => false;
+	const live = (...entries: readonly TestSession[]): Map<SessionId, TestSession> =>
+		new Map(entries.map((entry) => [asSessionId(entry.id), entry]));
+
+	it('counts a held slot as a session that is still to come', () => {
+		// Given
+		const manager = makeManager({ maxSessions: 2 });
+		const sessions = live(session('busy', 0));
+
+		// When
+		const before = manager.planProspectiveAdmission(sessions, undefined, pinned);
+		const slot = manager.holdSlot(sessions, undefined, pinned);
+		const during = manager.planProspectiveAdmission(sessions, undefined, pinned);
+
+		// Then
+		expect(before).toEqual([]);
+		expect(slot).toBeDefined();
+		expect(during).toBeUndefined();
+	});
+
+	it('admits a session that can be evicted for the held slot itself', () => {
+		// Given
+		const manager = makeManager({ maxSessions: 1 });
+		const sessions = live();
+		manager.holdSlot(sessions, undefined, pinned);
+
+		// When
+		const staysEligible = manager.planProspectiveAdmission(sessions, undefined, pinned, true);
+		const becomesBusy = manager.planProspectiveAdmission(sessions, undefined, pinned, false);
+
+		// Then
+		expect(staysEligible).toEqual([]);
+		expect(becomesBusy).toBeUndefined();
+	});
+
+	it('evicts for a new session only while another victim remains for the held slot', () => {
+		// Given
+		const manager = makeManager({ maxSessions: 2 });
+		const sessions = live(session('old', 0), session('new', 1));
+		manager.holdSlot(sessions, undefined, eligible);
+
+		// When
+		const withSpareVictim = manager.planProspectiveAdmission(sessions, undefined, eligible);
+		const withOneVictim = manager.planProspectiveAdmission(
+			sessions,
+			undefined,
+			(sessionId) => sessionId === asSessionId('old')
+		);
+
+		// Then
+		expect(withSpareVictim).toEqual(['old']);
+		expect(withOneVictim).toBeUndefined();
+	});
+
+	it('serves a held owner slot only from sessions of that owner', () => {
+		// Given
+		const manager = makeManager({ maxSessions: 10, maxSessionsPerOwner: 1 });
+		const sessions = live(session('a-live', 0, 'A'), session('b-live', 1, 'B'));
+		const notA = (sessionId: SessionId): boolean => sessionId !== asSessionId('a-live');
+
+		// When
+		const refused = manager.holdSlot(sessions, 'A', notA);
+		const held = manager.holdSlot(sessions, 'A', eligible);
+
+		// Then
+		expect(refused).toBeUndefined();
+		expect(held).toEqual({ owner: 'A' });
+		expect(manager.heldSlotCount).toBe(1);
+		expect(manager.heldSlotsFit(sessions, eligible)).toBe(true);
+		expect(manager.heldSlotsFit(sessions, notA)).toBe(false);
+		expect(manager.planProspectiveAdmission(sessions, 'B', eligible)).toEqual(['b-live']);
+	});
+
+	it('grants no more slots than eligible sessions can make room for', () => {
+		// Given
+		const manager = makeManager({ maxSessions: 2, maxSessionsPerOwner: 2 });
+		const sessions = live(session('one', 0, 'A'), session('two', 1));
+
+		// When
+		const slots = ['A', 'A', undefined].map((owner) => manager.holdSlot(sessions, owner, eligible));
+
+		// Then
+		expect(slots).toEqual([{ owner: 'A' }, { owner: 'A' }, undefined]);
+		expect(manager.heldSlotCount).toBe(2);
+	});
+
+	it('returns to full capacity once every slot is released', () => {
+		// Given
+		const manager = makeManager({ maxSessions: 2 });
+		const sessions = live();
+		const first = manager.holdSlot(sessions, undefined, pinned);
+		const second = manager.holdSlot(sessions, undefined, pinned);
+		if (first === undefined || second === undefined) throw new Error('Expected two slots');
+
+		// When
+		manager.releaseSlot(first);
+		manager.releaseSlot(first);
+		const withOneHeld = manager.planProspectiveAdmission(
+			live(session('busy', 0)),
+			undefined,
+			pinned
+		);
+		manager.releaseAllSlots();
+
+		// Then
+		expect(withOneHeld).toBeUndefined();
+		expect(manager.heldSlotCount).toBe(0);
+		expect(manager.planProspectiveAdmission(live(session('busy', 0)), undefined, pinned)).toEqual(
+			[]
+		);
+	});
+
+	it('leaves restored sessions out of the room for a held slot', () => {
+		// Given
+		const manager = makeManager({ maxSessions: 1 });
+		const restored: TestSession = { ...session('restored', 0), provenance: 'restored' };
+
+		// When
+		const slot = manager.holdSlot(live(restored), undefined, pinned);
+		const refused = manager.holdSlot(live(restored), undefined, eligible);
+
+		// Then
+		expect(slot).toBeDefined();
+		expect(refused).toBeUndefined();
+	});
+});
+
 describe('SessionManager TTL candidates and timer', () => {
 	it('uses the same restored, eligibility, and oldest-first candidate rules for TTL', () => {
 		// Given
@@ -276,6 +476,30 @@ describe('SessionManager TTL candidates and timer', () => {
 		// Then
 		expect(logger.error).toHaveBeenCalledWith('Session cleanup failed', { error: failure });
 		manager.stopCleanupTimer();
+	});
+
+	it('writes why the cleanup failed through the real logger', async () => {
+		// Given
+		const output = captureLogLines();
+		const manager = makeManager({ logger: new StructuredLogger({ level: 'info', pretty: false }) });
+		const sessions = new Map<SessionId, TestSession>([[asSessionId('stale'), session('stale', 0)]]);
+		const failure = Object.assign(new Error('snapshot rename failed'), { code: 'ENOSPC' });
+		manager.startCleanupTimer(sessions, eligible, async () => Promise.reject(failure));
+
+		// When
+		await vi.advanceTimersByTimeAsync(100);
+		manager.stopCleanupTimer();
+
+		// Then
+		expect(output).toHaveBeenCalledOnce();
+		expect(JSON.parse(String(output.mock.calls[0]?.[0]))).toMatchObject({
+			level: 'error',
+			message: 'Session cleanup failed',
+			meta: {
+				error: { name: 'Error', message: 'snapshot rename failed', code: 'ENOSPC' },
+			},
+		});
+		vi.restoreAllMocks();
 	});
 });
 

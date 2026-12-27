@@ -9,14 +9,13 @@
  * @module registry
  */
 
-import { existsSync } from 'node:fs';
 import { readdir, readFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { parse as parseYaml } from 'yaml';
 import { DiscoveryCache } from '../cache/DiscoveryCache.js';
 import { NullLogger } from '../logger/NullLogger.js';
 import type { Logger } from '../logger/StructuredLogger.js';
-import { getErrorMessage } from '../errors.js';
+import { getErrorMessage, isFileNotFound } from '../errors.js';
 
 /**
  * Configuration options for creating a `BaseRegistry` instance.
@@ -294,6 +293,19 @@ export abstract class BaseRegistry<T extends { name: string }> {
 	}
 
 	/**
+	 * Tells whether discovery reads files of this type.
+	 *
+	 * @param fileName - Name of a file directly in a configured directory
+	 * @returns true if the name is one that discovery reads
+	 */
+	public readsFile(fileName: string): boolean {
+		return (
+			!this._shouldSkipFile(fileName) &&
+			this._fileExtensions.some((extension) => fileName.endsWith(extension))
+		);
+	}
+
+	/**
 	 * Asynchronously discovers items from the configured directories.
 	 *
 	 * Multiple concurrent calls share the same discovery promise.
@@ -372,6 +384,8 @@ export abstract class BaseRegistry<T extends { name: string }> {
 	 * @returns A Promise resolving to the number of items discovered
 	 */
 	protected async _performDiscovery(epoch = this._replacementEpoch): Promise<number> {
+		// Read nothing in the caller's own tick, so that the scan covers every file written in it.
+		await Promise.resolve();
 		const scan: DiscoveryScan<T> = {
 			itemsByPath: new Map(),
 			claimedNames: new Set(),
@@ -386,14 +400,13 @@ export abstract class BaseRegistry<T extends { name: string }> {
 
 	private async _scanDirectory(directory: string, scan: DiscoveryScan<T>): Promise<void> {
 		try {
-			if (!existsSync(directory)) return;
 			const entries = await readdir(directory, { withFileTypes: true });
 			for (const entry of entries) {
-				if (this._shouldSkipFile(entry.name) || !entry.isFile()) continue;
-				if (!this._fileExtensions.some((extension) => entry.name.endsWith(extension))) continue;
+				if (!entry.isFile() || !this.readsFile(entry.name)) continue;
 				await this._scanFile(join(directory, entry.name), scan);
 			}
 		} catch (error) {
+			if (isFileNotFound(error)) return;
 			scan.warnings.push({
 				message: `Failed to scan ${this._entityName} directory`,
 				meta: { directory, error: getErrorMessage(error) },
@@ -410,13 +423,20 @@ export abstract class BaseRegistry<T extends { name: string }> {
 				this._retainLastKnownGood(filePath, parsed._error, scan);
 				return;
 			}
-			if (!parsed.name) return;
+			if (!parsed.name) {
+				// Not an item, unless it was one at the last scan and is being rewritten right now.
+				if (!scan.previousItemsByPath.has(filePath)) return;
+				this._retainLastKnownGood(filePath, 'Incomplete frontmatter', scan);
+				return;
+			}
 			const item = this._buildItem(parsed);
 			if (item && !scan.claimedNames.has(item.name)) {
 				scan.itemsByPath.set(filePath, item);
 				scan.claimedNames.add(item.name);
 			}
 		} catch (error) {
+			// Deleted after its directory was listed.
+			if (isFileNotFound(error)) return;
 			this._retainLastKnownGood(filePath, getErrorMessage(error), scan);
 		}
 	}

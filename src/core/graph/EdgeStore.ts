@@ -12,7 +12,7 @@
  * @module core/graph/EdgeStore
  */
 
-import type { IEdgeStore } from '../../contracts/interfaces.js';
+import type { IEdgeStore, ThoughtIdLookup } from '../../contracts/interfaces.js';
 import {
 	asEdgeId,
 	asThoughtId,
@@ -23,6 +23,18 @@ import {
 import { InvalidEdgeError } from '../../errors.js';
 import type { Edge } from './Edge.js';
 
+/** Finds the stored edge with the same ends and kind, reading the shorter of the two lists. */
+export function findEdge(
+	store: Pick<IEdgeStore, 'outgoing' | 'incoming'>,
+	{ sessionId, from, to, kind }: Pick<Edge, 'sessionId' | 'from' | 'to' | 'kind'>
+): Edge | undefined {
+	const outgoing = store.outgoing(sessionId, from);
+	const incoming = store.incoming(sessionId, to);
+	return (outgoing.length < incoming.length ? outgoing : incoming).find(
+		(edge) => edge.from === from && edge.to === to && edge.kind === kind
+	);
+}
+
 /**
  * Per-session adjacency container.
  */
@@ -30,6 +42,8 @@ interface SessionEdges {
 	readonly byId: Map<EdgeId, Edge>;
 	readonly outgoing: Map<ThoughtId, Edge[]>;
 	readonly incoming: Map<ThoughtId, Edge[]>;
+	/** Edges added since the last prune, whose ends were never compared with what is retained. */
+	unchecked: Edge[];
 }
 
 /**
@@ -75,18 +89,12 @@ export class EdgeStore implements IEdgeStore {
 		const session = this._getOrCreateSession(edge.sessionId);
 
 		// Dedupe: if an edge with the same (from, to, kind) already exists in this
-		// session, silently no-op. Searching the smaller `outgoing` bucket avoids
-		// scanning every edge in the session.
-		const existing = session.outgoing.get(edge.from);
-		if (existing) {
-			for (const candidate of existing) {
-				if (candidate.to === edge.to && candidate.kind === edge.kind) {
-					return;
-				}
-			}
-		}
+		// session, silently no-op. The shorter of the two lists is enough: a new thought has few
+		// edges, even when the other end is a thought that thousands of others hang on.
+		if (findEdge(this, edge) !== undefined) return;
 
 		session.byId.set(edge.id, edge);
+		session.unchecked.push(edge);
 		this._insertSorted(session.outgoing, edge.from, edge);
 		this._insertSorted(session.incoming, edge.to, edge);
 	}
@@ -152,50 +160,55 @@ export class EdgeStore implements IEdgeStore {
 	}
 
 	/**
-	 * Remove edges whose source or target is absent from the retained thought set.
-	 * Rebuilds all indexes before replacing the session container atomically.
+	 * Remove edges that hang on a thought which is no longer retained, and branch edges whose
+	 * target no branch holds any more. The other edges stay where they are.
 	 *
 	 * @param sessionId - Session whose edges should be pruned
-	 * @param retainedThoughtIds - Union of retained thought ids for the session
-	 * @param retainedBranchThoughtIds - Retained targets for branch edges
+	 * @param retainedThoughtIds - Tells whether history or a branch retains a thought
+	 * @param retainedBranchThoughtIds - Tells whether a branch retains a thought
+	 * @param droppedThoughtIds - Every thought that lost a copy since the last prune. Then only their
+	 * edges and those added since that prune are checked; every edge if omitted
 	 * @returns The exact number of removed edges
 	 */
 	pruneSession(
 		sessionId: SessionId,
-		retainedThoughtIds: ReadonlySet<ThoughtId>,
-		retainedBranchThoughtIds?: ReadonlySet<ThoughtId>
+		retainedThoughtIds: ThoughtIdLookup,
+		retainedBranchThoughtIds?: ThoughtIdLookup,
+		droppedThoughtIds?: Iterable<ThoughtId>
 	): number {
 		const session = this._sessions.get(sessionId);
 		if (!session) {
 			return 0;
 		}
 
-		const retainedEdges = Array.from(session.byId.values()).filter((edge) => {
-			if (!retainedThoughtIds.has(edge.from) || !retainedThoughtIds.has(edge.to)) return false;
-			return (
-				edge.kind !== 'branch' ||
-				retainedBranchThoughtIds === undefined ||
-				retainedBranchThoughtIds.has(edge.to)
-			);
-		});
-		const removed = session.byId.size - retainedEdges.length;
-		if (retainedEdges.length === 0) {
-			this._sessions.delete(sessionId);
-			return removed;
-		}
-
-		const rebuilt: SessionEdges = {
-			byId: new Map<EdgeId, Edge>(),
-			outgoing: new Map<ThoughtId, Edge[]>(),
-			incoming: new Map<ThoughtId, Edge[]>(),
+		const before = session.byId.size;
+		const check = (edges: readonly Edge[]): void => {
+			for (const edge of edges) {
+				const { from, to, kind } = edge;
+				const retained =
+					retainedThoughtIds.has(from) &&
+					retainedThoughtIds.has(to) &&
+					(kind !== 'branch' || (retainedBranchThoughtIds?.has(to) ?? true));
+				if (!retained) this._removeEdge(session, edge);
+			}
 		};
-		for (const edge of retainedEdges) {
-			rebuilt.byId.set(edge.id, edge);
-			this._insertSorted(rebuilt.outgoing, edge.from, edge);
-			this._insertSorted(rebuilt.incoming, edge.to, edge);
+		if (droppedThoughtIds === undefined) check([...session.byId.values()]);
+		else check(session.unchecked);
+		session.unchecked = [];
+		for (const thoughtId of droppedThoughtIds ?? []) {
+			const outgoing = session.outgoing.get(thoughtId) ?? [];
+			const incoming = session.incoming.get(thoughtId) ?? [];
+			if (!retainedThoughtIds.has(thoughtId)) {
+				// All of its edges go, so its two lists need no removal one by one.
+				session.outgoing.delete(thoughtId);
+				session.incoming.delete(thoughtId);
+			}
+			check([...outgoing, ...incoming]);
 		}
-		this._sessions.set(sessionId, rebuilt);
-		return removed;
+		if (session.byId.size === 0) {
+			this._sessions.delete(sessionId);
+		}
+		return before - session.byId.size;
 	}
 
 	/**
@@ -239,10 +252,25 @@ export class EdgeStore implements IEdgeStore {
 				byId: new Map<EdgeId, Edge>(),
 				outgoing: new Map<ThoughtId, Edge[]>(),
 				incoming: new Map<ThoughtId, Edge[]>(),
+				unchecked: [],
 			};
 			this._sessions.set(sessionId, session);
 		}
 		return session;
+	}
+
+	/** Takes one edge out of every index and drops lists that become empty. */
+	private _removeEdge(session: SessionEdges, edge: Edge): void {
+		session.byId.delete(edge.id);
+		for (const [index, thoughtId] of [
+			[session.outgoing, edge.from],
+			[session.incoming, edge.to],
+		] as const) {
+			const bucket = index.get(thoughtId);
+			if (bucket === undefined) continue;
+			if (bucket.length > 1) bucket.splice(bucket.indexOf(edge), 1);
+			else index.delete(thoughtId);
+		}
 	}
 
 	/**
@@ -256,9 +284,9 @@ export class EdgeStore implements IEdgeStore {
 			index.set(key, bucket);
 		}
 
-		// Binary search for insertion index.
-		let lo = 0;
+		// A new edge is normally the newest. Otherwise, binary search for the insertion index.
 		let hi = bucket.length;
+		let lo = hi > 0 && bucket[hi - 1]!.createdAt <= edge.createdAt ? hi : 0;
 		while (lo < hi) {
 			const mid = (lo + hi) >>> 1;
 			if (bucket[mid]!.createdAt <= edge.createdAt) {

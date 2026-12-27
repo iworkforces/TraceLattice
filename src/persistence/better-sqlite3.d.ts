@@ -9,6 +9,7 @@
  */
 declare module 'better-sqlite3' {
 	interface Database {
+		readonly inTransaction: boolean;
 		exec(sql: string): void;
 		prepare(sql: string): Statement;
 		close(): void;

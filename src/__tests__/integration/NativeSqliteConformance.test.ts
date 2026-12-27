@@ -17,8 +17,18 @@ import type { Edge } from '../../core/graph/Edge.js';
 import type { ThoughtData } from '../../core/thought.js';
 import { createPersistenceBackend } from '../../persistence/PersistenceFactory.js';
 import type { SqliteDatabase, SqliteStatement } from '../../persistence/SqliteDriver.js';
+import { numberField } from '../../persistence/SqlitePayload.js';
 import { SqlitePersistence } from '../../persistence/SqlitePersistence.js';
 import { createTestThought } from '../helpers/factories.js';
+import {
+	CONCURRENT_PROCESSES,
+	CONCURRENT_TEST_TIMEOUT_MS,
+	concurrentStarts,
+	EVERY_START_SUCCEEDED,
+	startTogether,
+} from './SqliteProcessHarness.js';
+import { EXPECTED_HISTORY_READS, reportHistoryReads } from './SqliteSaveScenario.js';
+import { STARTUP_SCENARIOS } from './SqliteStartupScenarios.js';
 
 type NamespaceState = {
 	readonly history: ThoughtData;
@@ -77,6 +87,10 @@ class ObservedDatabase implements SqliteDatabase {
 				return rows;
 			},
 		};
+	}
+
+	public get inTransaction(): boolean {
+		return this._inner.inTransaction;
 	}
 
 	public close(): void {
@@ -315,6 +329,33 @@ describe('native SQLite conformance', () => {
 		}
 	});
 
+	it('reports the full disk itself after SQLite rolled the save back', async () => {
+		// Given
+		const dbPath = join(root, 'history.db');
+		const database = new Database(dbPath);
+		backend = SqlitePersistence.createWithDatabase(database, {}, dbPath);
+		const thought = createTestThought({ id: 'after-full-disk', session_id: sessionA });
+		const pages = numberField(database.prepare('PRAGMA page_count').get(), 'page_count', dbPath);
+		database.pragma(`max_page_count = ${pages + 2}`);
+
+		// When
+		const save = backend.saveThoughtForSession(
+			sessionA,
+			createTestThought({ id: 'oversized', session_id: sessionA, thought: 'x'.repeat(100_000) })
+		);
+
+		// Then
+		await expect(save).rejects.toMatchObject({
+			name: 'SqliteError',
+			code: 'SQLITE_FULL',
+			message: 'database or disk is full',
+		});
+		await expect(save).rejects.not.toHaveProperty('cause');
+		expect(database.inTransaction).toBe(false);
+		await backend.saveThoughtForSession(sessionA, thought);
+		expect(await backend.loadHistoryForSession(sessionA)).toEqual([thought]);
+	});
+
 	it('reads one consistent snapshot while a second connection commits between statements', async () => {
 		// Given
 		const dbPath = join(root, 'history.db');
@@ -371,4 +412,50 @@ describe('native SQLite conformance', () => {
 			await reader.close();
 		}
 	});
+});
+
+describe('native SQLite driver behavior', () => {
+	beforeEach(async () => {
+		root = await mkdtemp(join(tmpdir(), 'tracelattice-native-driver-'));
+	});
+
+	afterEach(async () => {
+		await rm(root, { recursive: true, force: true });
+	});
+
+	it.each(Object.entries(STARTUP_SCENARIOS))('%s', async (_name, { run, expected }) => {
+		expect(await run(root)).toEqual(expected);
+	});
+
+	it.each([true, false])(
+		'reads the history again only after a commit of another connection with WAL %s',
+		async (enableWAL) => {
+			expect(await reportHistoryReads(root, enableWAL)).toEqual(EXPECTED_HISTORY_READS);
+		}
+	);
+
+	it(
+		'brings up 12 processes that start together on a missing path, 20 times with and 20 times without WAL',
+		async () => {
+			// Given
+			const starts = concurrentStarts(root);
+
+			// When
+			const rounds = await startTogether('node', root, starts);
+
+			// Then
+			expect(rounds).toEqual(EVERY_START_SUCCEEDED);
+			for (const { dbPath, enableWAL } of starts) {
+				const inspection = new Database(dbPath, { readonly: true, fileMustExist: true });
+				expect(inspection.pragma('journal_mode')).toEqual([
+					{ journal_mode: enableWAL ? 'wal' : 'delete' },
+				]);
+				expect(inspection.prepare('SELECT COUNT(*) AS count FROM thoughts').get()).toEqual({
+					count: CONCURRENT_PROCESSES,
+				});
+				inspection.close();
+			}
+		},
+		CONCURRENT_TEST_TIMEOUT_MS
+	);
 });

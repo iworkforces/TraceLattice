@@ -1,5 +1,5 @@
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { getErrorMessage } from '../errors.js';
 import type { Logger } from '../logger/StructuredLogger.js';
 import type { SkillRegistry } from '../registry/SkillRegistry.js';
@@ -52,9 +52,9 @@ export class SkillWatcher {
 	}
 
 	private _handleEvent(event: WatchedEvent, path: string): Promise<void> {
-		if (!path.includes('.DS_Store')) {
-			this._log(`Skill ${EVENT_ACTIONS[event]}: ${path.split(/[/\\]/).pop()}`);
-		}
+		const fileName = basename(path);
+		if (!this._skillRegistry.readsFile(fileName)) return Promise.resolve();
+		this._log(`Skill ${EVENT_ACTIONS[event]}: ${fileName}`);
 		return this._scheduleRefresh(path);
 	}
 

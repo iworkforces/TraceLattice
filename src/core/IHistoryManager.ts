@@ -32,6 +32,11 @@ export interface ResolvedThoughtReferences {
 }
 
 export interface ThoughtAdmissionContext {
+	/**
+	 * New branch to register together with the thought: after the last check that can refuse it,
+	 * before the thought is added. A refused thought leaves no branch and evicts none.
+	 */
+	readonly registerBranchId?: BranchId;
 	readonly resolvedReferences?: ResolvedThoughtReferences;
 	readonly toolInvocationSourceThoughtId?: ThoughtId;
 }
@@ -73,6 +78,8 @@ export interface IHistoryManager {
 	 * Session is determined by the required `thought.session_id`.
 	 *
 	 * @param thought - The thought data to add
+	 * @param context - What the caller resolved for the thought, and a branch to register with it
+	 * @throws ValidationError if the branch to register is empty or already exists
 	 */
 	addThought(thought: ThoughtData, context?: ThoughtAdmissionContext): void;
 
@@ -130,10 +137,20 @@ export interface IHistoryManager {
 
 	/** Returns a non-mutating session snapshot without creating or binding state. */
 	inspectSession(sessionId: string): HistorySessionSnapshot;
+
+	/**
+	 * Checks that a thought may start on the session, without creating or claiming state.
+	 *
+	 * @throws {MaxSessionsReachedError} If a running reset can only evict this session.
+	 */
 	assertSessionAccessible(sessionId: string): void;
 	getVerificationTargets(sessionId: string): ReadonlyMap<ThoughtId, ThoughtId>;
 
-	/** Checks reset authorization without creating or claiming state; permits expired scopes. */
+	/**
+	 * Checks reset authorization without creating or claiming state; permits expired scopes.
+	 *
+	 * @throws {MaxSessionsReachedError} If another running reset can only evict this session.
+	 */
 	assertSessionResetAuthorized(sessionId: string): void;
 
 	/** Returns the currently materialized session identifiers without binding ownership. */

@@ -16,11 +16,11 @@ import {
 	compareCodePoint,
 	parsePersistenceBranchId,
 	type PersistedThoughtCollection,
-} from '../persistence/PersistenceScope.js';
+} from './PersistenceScope.js';
 import type { Edge } from './graph/Edge.js';
 import { EdgeStore } from './graph/EdgeStore.js';
 import type { ThoughtData } from './thought.js';
-import { repairRetainedBacktracks } from '../persistence/BacktrackPersistence.js';
+import { repairRetainedBacktracks } from './BacktrackPersistence.js';
 
 export type RestoredBranch = {
 	readonly branchId: BranchId;
@@ -33,6 +33,8 @@ export type RestoredSession = {
 	readonly branches: readonly RestoredBranch[];
 	readonly edges: readonly Edge[];
 	readonly summaries: readonly Summary[];
+	/** Branches whose restored copies differ from storage, because a retraction was reapplied. */
+	readonly repairedBranchIds: readonly BranchId[];
 };
 
 export type PersistenceRestoreSnapshot = {
@@ -97,6 +99,7 @@ function stageSession(sessionId: SessionId, record: PersistedSessionRecord): Res
 		branches: Object.freeze(repairedBranches),
 		edges: Object.freeze([...record.edges]),
 		summaries: Object.freeze([...record.summaries]),
+		repairedBranchIds: Object.freeze([...repaired.repairedBranchIds]),
 	});
 }
 

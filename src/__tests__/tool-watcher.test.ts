@@ -9,8 +9,9 @@ vi.mock('chokidar', async () => {
 
 vi.mock('node:os', () => ({ homedir: () => '/mock/home' }));
 
+import { join, resolve } from 'node:path';
 import { watch } from 'chokidar';
-import { emitOn, latestWatcher, resetChokidarMock } from './helpers/chokidar-mock.js';
+import { emitOn, isWatched, latestWatcher, resetChokidarMock } from './helpers/chokidar-mock.js';
 import { describeWatcherFaultRecovery } from './helpers/watcher-fault-suite.js';
 import type { Logger, LogLevel } from '../logger/StructuredLogger.js';
 import { ToolRegistry } from '../registry/ToolRegistry.js';
@@ -97,6 +98,40 @@ describe('ToolWatcher', () => {
 
 		// Then
 		expect(refresh).not.toHaveBeenCalled();
+		await watcher.stop();
+	});
+
+	it('stays out of every subdirectory of a watched directory', async () => {
+		// Given/When
+		const watcher = new ToolWatcher(registry, logger, ['/tools', 'relative/tools']);
+
+		// Then
+		expect(watch).toHaveBeenCalledWith(
+			['/tools', 'relative/tools'],
+			// The default backend subscribes to the whole tree on some systems, whatever is ignored.
+			expect.objectContaining({ backend: 'native' })
+		);
+		for (const root of ['/tools', 'relative/tools', resolve('relative/tools')]) {
+			expect(isWatched(root)).toBe(true);
+			expect(isWatched(root, 'directory')).toBe(true);
+			expect(isWatched(join(root, 'example.tool.md'))).toBe(true);
+			expect(isWatched(join(root, 'example.tool.md'), 'file')).toBe(true);
+			expect(isWatched(join(root, 'nested'), 'directory')).toBe(false);
+			expect(isWatched(join(root, 'named.tool.md'), 'directory')).toBe(false);
+			expect(isWatched(join(root, 'nested/example.tool.md'))).toBe(false);
+			expect(isWatched(join(root, 'nested/example.tool.md'), 'file')).toBe(false);
+		}
+		await watcher.stop();
+	});
+
+	it('watches a configured directory that lies inside another one', async () => {
+		// Given/When
+		const watcher = new ToolWatcher(registry, logger, ['/tools', '/tools/team']);
+
+		// Then
+		expect(isWatched('/tools/team', 'directory')).toBe(true);
+		expect(isWatched('/tools/team/example.tool.md', 'file')).toBe(true);
+		expect(isWatched('/tools/other/example.tool.md', 'file')).toBe(false);
 		await watcher.stop();
 	});
 

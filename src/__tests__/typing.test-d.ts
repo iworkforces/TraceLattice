@@ -149,6 +149,10 @@ const _schemaSessionIsRequired: _SchemaSessionIsRequired = true;
 void _thoughtSessionIsRequired;
 void _schemaSessionIsRequired;
 
+type _BacktrackTargetIsStoredOnly = 'backtrack_target_id' extends keyof SchemaOutput ? false : true;
+const _backtrackTargetIsStoredOnly: _BacktrackTargetIsStoredOnly = true;
+void _backtrackTargetIsStoredOnly;
+
 // ─── 4. DI ServiceRegistry key coverage ────────────────────────────────────
 //
 // Every service key resolved by `lib.ts` (and subsystem registrations) must
@@ -207,6 +211,7 @@ const _transportOptions: TransportOptions = {
 	port: 0,
 	host: '127.0.0.1',
 	enableRateLimit: false,
+	trustProxyHops: 1,
 };
 const _httpTransportOptions: HttpTransportOptions = {
 	..._transportOptions,
@@ -263,7 +268,9 @@ function _classifyRootError(caught: unknown): readonly unknown[] {
 	}
 	if (caught instanceof PersistenceDrainError) {
 		const failures: readonly PersistenceWorkFailure[] = caught.failures;
-		return [failures];
+		const heldWrites: number = caught.heldWrites;
+		const withheldSessions: readonly SessionId[] = caught.withheldSessions;
+		return [failures, heldWrites, withheldSessions];
 	}
 	if (caught instanceof SessionLifecycleClosedError) {
 		const phase: SessionLifecycleClosedPhase = caught.phase;

@@ -1,4 +1,5 @@
-import type { FSWatcher } from 'chokidar';
+import { statSync } from 'node:fs';
+import type { ChokidarOptions, FSWatcher } from 'chokidar';
 import { vi } from 'vitest';
 
 export type WatcherListener = (...args: unknown[]) => Promise<void> | void;
@@ -78,4 +79,15 @@ export function emitOn(
 	const listener = watcher.handlers.get(event);
 	if (!listener) throw new Error(`Missing ${event} handler`);
 	return listener(...args);
+}
+
+const fileStats = statSync(import.meta.filename);
+const directoryStats = statSync(import.meta.dirname);
+
+/** Asks the filter given to the latest `watch()` call about a path, as chokidar does. */
+export function isWatched(path: string, kind?: 'file' | 'directory'): boolean {
+	const options = (watchMock.mock.calls.at(-1) as unknown[] | undefined)?.[1] as
+		ChokidarOptions | undefined;
+	if (typeof options?.ignored !== 'function') throw new Error('No filter function was given');
+	return !options.ignored(path, kind && (kind === 'file' ? fileStats : directoryStats));
 }
